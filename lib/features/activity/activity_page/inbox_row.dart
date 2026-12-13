@@ -273,11 +273,12 @@ class _InboxRow extends HookConsumerWidget {
 
   /// Thread root that Follow acts on: the conversation's root for thread
   /// rows, the message itself for top-level rows (matching the message
-  /// actions sheet). Solo chats have no threads, and grouped DM conversations
-  /// have no single thread, so neither offers Follow.
+  /// actions sheet). A Solo chat is continuous at its top level, so only a
+  /// row already in one of its threads offers Follow, and grouped DM
+  /// conversations have no single thread, so they don't.
   String? get _followRootId {
-    if (channel?.isSolo ?? false) return null;
     if (item.conversationId.startsWith('dm:')) return null;
+    if ((channel?.isSolo ?? false) && item.threadRootId == null) return null;
     return item.conversationId;
   }
 

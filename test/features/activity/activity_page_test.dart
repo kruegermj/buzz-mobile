@@ -2263,32 +2263,37 @@ void main() {
     });
   });
 
-  testWidgets('long-press omits Follow in a Solo chat', (tester) async {
+  testWidgets('long-press offers Follow in a Solo chat only inside a thread', (
+    tester,
+  ) async {
+    Channel solo(String id) => Channel(
+      id: id,
+      name: 'Notes',
+      channelType: 'stream',
+      visibility: 'private',
+      description: '',
+      createdBy: 'x',
+      createdAt: DateTime(2025),
+      memberCount: 1,
+      isMember: true,
+      labels: const ['buzz.solo'],
+    );
     await tester.pumpWidget(
-      await buildTestable(
-        channels: [
-          Channel(
-            id: 'ch1',
-            name: 'Notes',
-            channelType: 'stream',
-            visibility: 'private',
-            description: '',
-            createdBy: 'x',
-            createdAt: DateTime(2025),
-            memberCount: 1,
-            isMember: true,
-            labels: const ['buzz.solo'],
-          ),
-          testChannels[1],
-        ],
-      ),
+      await buildTestable(channels: [solo('ch1'), solo('ch2')]),
     );
     await tester.pumpAndSettle();
 
+    // A top-level Solo message is part of the continuous chat.
     await tester.longPress(find.byKey(const ValueKey('inbox-row-m1')));
     await tester.pumpAndSettle();
     expect(find.text('Open conversation'), findsOneWidget);
     expect(find.text('Follow thread'), findsNothing);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+
+    await tester.longPress(find.byKey(const ValueKey('inbox-row-a1')));
+    await tester.pumpAndSettle();
+    expect(find.text('Follow thread'), findsOneWidget);
   });
 
   testWidgets('long-press hides reminders when signed out', (tester) async {
