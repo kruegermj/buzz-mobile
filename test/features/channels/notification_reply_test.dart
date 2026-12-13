@@ -101,7 +101,7 @@ void main() {
         _reply('1'),
         // A message inside a thread: the subthread keeps the thread's root.
         _reply('2', threadRootId: _root, replyRootId: _root, createdAt: 2000),
-        // A Solo chat takes no thread replies.
+        // A top-level Solo message: the reply stays at the chat's top level.
         _reply('3', channelId: 'solo', createdAt: 3000),
         // Another community's notification can't be answered without
         // switching; its text is kept as a draft in that community, in the
@@ -333,6 +333,18 @@ void main() {
         );
         await pumpEventQueue();
       }
+
+      // A message inside a Solo thread: the reply goes in that thread.
+      await signalReply(
+        _reply(
+          '22',
+          channelId: 'solo',
+          threadRootId: _root,
+          replyRootId: _root,
+        ),
+      );
+      expect(outcomes['22'], 'sent');
+      expect(sender.calls.last, ('solo', 'reply 22', _message, _root, _sender));
 
       // A reply arriving while the app runs is sent when iOS signals it.
       await signalReply(_reply('7', channelId: 'solo'));

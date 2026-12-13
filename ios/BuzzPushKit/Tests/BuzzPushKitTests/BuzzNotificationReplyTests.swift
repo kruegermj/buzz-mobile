@@ -148,6 +148,15 @@ func `Forum posts and other kinds offer no reply`(kind: Int) {
   buffer.expire(id: "4", mayHavePublished: false)
   #expect(!buffer.holds(id: "4"))
   buffer.expire(id: "5", mayHavePublished: false)
+  // Inside a Solo thread, the draft is kept in that thread.
+  buffer.add(
+    BuzzNotificationReplyRequest(
+      id: "7", text: "7", target: target,
+      context: BuzzNotificationReplyContext(
+        senderPubkey: "pk", threadRootID: "root", messageCreatedAt: 1, inSolo: true),
+      threadIdentifier: "t")
+  ) { outcomes["7", default: []].append($0) }
+  buffer.expire(id: "7", mayHavePublished: false)
   // One the app may already have published can't be called not sent.
   buffer.add(request("6")) { outcomes["6", default: []].append($0) }
   buffer.expire(id: "6", mayHavePublished: true)
@@ -159,7 +168,7 @@ func `Forum posts and other kinds offer no reply`(kind: Int) {
       // Expired, it opens the subthread under the notified message, where the
       // app keeps its draft.
       "4": [.notSent(draftThreadRootID: parent)], "5": [.notSent(draftThreadRootID: nil)],
-      "6": [.unknown],
+      "6": [.unknown], "7": [.notSent(draftThreadRootID: "root")],
     ])
 }
 

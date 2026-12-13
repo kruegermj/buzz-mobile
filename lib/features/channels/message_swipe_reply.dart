@@ -9,7 +9,6 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/theme/buzz_icons.dart';
 import '../../shared/theme/theme.dart';
-import 'channels_provider.dart';
 import 'thread_detail_page.dart';
 import 'message_reply_drag_target.dart';
 import 'message_reply_semantics.dart';
@@ -66,8 +65,7 @@ class MessageSwipeReply extends HookConsumerWidget {
     final cancelled = useRef(false);
     final reducedMotion = MediaQuery.disableAnimationsOf(context);
     final canReadMessages = allMessages != null || readAllMessages != null;
-    final startsThreads = ref.watch(channelStartsThreadsProvider(channelId));
-    if (!canReadMessages || message.isSystem || !startsThreads) return child;
+    if (!canReadMessages || message.isSystem) return child;
 
     void reset() {
       pulse.stop();

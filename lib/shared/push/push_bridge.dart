@@ -113,8 +113,8 @@ class BuzzNotificationReply {
   /// When iOS stops waiting for the reply and reports it as not sent.
   final DateTime deadline;
 
-  /// Whether the notification knew the message is in a Solo chat, which
-  /// takes no thread replies.
+  /// Whether the notification knew the message is in a Solo chat, where a
+  /// reply to a top-level message stays at the top level.
   final bool inSolo;
 
   /// Whether an earlier launch was given this reply and never finished it.

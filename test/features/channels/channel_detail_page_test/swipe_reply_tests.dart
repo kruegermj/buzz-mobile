@@ -1,7 +1,7 @@
 part of '../channel_detail_page_test.dart';
 
 void swipeReplyTests() {
-  // Solo agents answer at top level, so a Solo chat starts no threads.
+  // A Solo chat threads as a channel does.
   Channel soloChannel() => Channel(
     id: _channelId,
     name: 'Solo',
@@ -15,7 +15,7 @@ void swipeReplyTests() {
     isMember: true,
   );
 
-  testWidgets('Solo chat offers no reply by swipe or message actions', (
+  testWidgets('Solo chat offers Reply by swipe and message actions', (
     tester,
   ) async {
     final channel = soloChannel();
@@ -37,21 +37,25 @@ void swipeReplyTests() {
     final bubble = find
         .descendant(of: row, matching: find.byType(LocalSendBubbleSurface))
         .first;
-    final initial = tester.getTopLeft(row);
     final gesture = await tester.startGesture(tester.getCenter(bubble));
-    await gesture.moveBy(const Offset(25, 0));
-    await gesture.moveBy(const Offset(150, 0));
+    await gesture.moveBy(const Offset(-25, 0));
+    await gesture.moveBy(const Offset(-40, 0));
     await tester.pump();
-    expect(tester.getTopLeft(row), initial);
-    expect(find.byKey(const ValueKey('swipe-reply-circle')), findsNothing);
-    await gesture.up();
+    expect(find.byKey(const ValueKey('swipe-reply-circle')), findsOneWidget);
+    await gesture.cancel();
     await tester.pumpAndSettle();
-    expect(find.byType(ThreadDetailPage), findsNothing);
 
     await tester.longPress(bubble);
     await tester.pumpAndSettle();
-    expect(find.text('Copy link'), findsOneWidget);
-    expect(find.text('Reply'), findsNothing);
+    await tester.tap(find.text('Reply'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<ThreadDetailPage>(find.byType(ThreadDetailPage))
+          .threadHead
+          .id,
+      threadIdRoot,
+    );
   });
 
   for (final author in ['self', 'alice']) {
@@ -136,7 +140,7 @@ void swipeReplyTests() {
     semantics.dispose();
   });
 
-  testWidgets('Solo thread is read-only', (tester) async {
+  testWidgets('Solo thread takes replies', (tester) async {
     final channel = soloChannel();
     final events = [
       _textMsg(id: threadIdRoot, pubkey: 'self', content: 'Old thread head'),
@@ -161,7 +165,7 @@ void swipeReplyTests() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Old thread head'), findsOneWidget);
-    expect(find.byType(ComposeBar), findsNothing);
+    expect(find.byType(ComposeBar), findsOneWidget);
   });
 
   for (final thread in [false, true]) {

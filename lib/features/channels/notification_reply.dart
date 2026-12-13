@@ -263,9 +263,10 @@ Future<void> _send(
 }
 
 /// The thread [reply] goes in: the notified message's thread, or a new
-/// subthread under it. A Solo chat takes no thread replies, so null there.
+/// subthread under it. A Solo chat is continuous at its top level, so a
+/// top-level message there starts no thread: null.
 String? _replyHead(BuzzNotificationReply reply, Channel channel) =>
-    channel.isSolo ? null : reply.replyRootId ?? reply.link.messageId;
+    reply.replyRootId ?? (channel.isSolo ? null : reply.link.messageId);
 
 /// Whether [community] is still signed in as the account [reply] was typed
 /// for: the key it signs with. A notification from an earlier build doesn't
@@ -299,8 +300,9 @@ Future<NotificationReplyResult> _notSent(
 /// or is signed in as another account, nothing is kept and this returns
 /// null. It
 /// goes where the reply would have gone: the subthread under the notified
-/// message, or a Solo chat itself. Whether it's a Solo chat comes from the
-/// loaded channel, or else from the notification.
+/// message, or for a Solo chat the notified message's thread, else the chat
+/// itself. Whether it's a Solo chat comes from the loaded channel, or else
+/// from the notification.
 Future<({String? threadRootId})?> _keepDraft(
   Ref ref,
   BuzzNotificationReply reply,
@@ -315,7 +317,7 @@ Future<({String? threadRootId})?> _keepDraft(
             .firstOrNull
       : null;
   final solo = channel?.isSolo ?? reply.inSolo;
-  final threadHeadId = solo ? null : link.messageId;
+  final threadHeadId = solo ? reply.replyRootId : link.messageId;
   final communities = await ref.read(communityListProvider.future);
   final community = communities
       .where((community) => community.id == link.communityId)

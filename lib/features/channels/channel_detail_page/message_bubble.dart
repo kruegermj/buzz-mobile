@@ -40,9 +40,6 @@ class _MessageBubble extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final container = ProviderScope.containerOf(context, listen: false);
-    final startsThreads = ref.watch(
-      channelStartsThreadsProvider(currentChannelId),
-    );
     final messageSnapshotKey = useMemoized(GlobalKey.new, const []);
     final swipeContentKey = useMemoized(GlobalKey.new, const []);
     final mediaOffset = useMessageMediaOffset(message.content, message.tags);
@@ -366,9 +363,7 @@ class _MessageBubble extends HookConsumerWidget {
                                         scaleEmojiOnly: true,
                                         mediaCarouselTrailingOverflow:
                                             Grid.gutter,
-                                        onMediaReply:
-                                            readAllMessages == null ||
-                                                !startsThreads
+                                        onMediaReply: readAllMessages == null
                                             ? null
                                             : () {
                                                 if (!context.mounted) return;

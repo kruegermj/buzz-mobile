@@ -118,11 +118,7 @@ class _ThreadDetailView extends HookConsumerWidget {
     // signing identity instead of freezing that incomplete route snapshot.
     final currentPubkey =
         ref.watch(currentPubkeyProvider) ?? page.currentPubkey;
-    // A Solo chat's threads are read-only: its agents answer at top level.
-    final canReply =
-        isMember &&
-        !isArchived &&
-        ref.watch(channelStartsThreadsProvider(channelId));
+    final canReply = isMember && !isArchived;
     final appView = View.of(context);
     final geometry = useMemoized(_ThreadGeometry.new);
     useEffect(() => geometry.dispose, [geometry]);

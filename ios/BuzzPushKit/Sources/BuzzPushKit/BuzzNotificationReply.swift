@@ -17,8 +17,8 @@ public struct BuzzNotificationReplyContext: Codable, Equatable, Sendable {
   public let threadRootID: String?
   /// When the notified message was created; replying marks it read up to here.
   public let messageCreatedAt: Int
-  /// Whether channel metadata showed a Solo chat, which takes no thread
-  /// replies; nil when it was unknown.
+  /// Whether channel metadata showed a Solo chat, where a reply to a
+  /// top-level message stays at the top level; nil when it was unknown.
   public let inSolo: Bool?
   /// The account the notification was for, which the reply must be sent as,
   /// guarding against a community's credentials being replaced in place. nil
@@ -211,9 +211,10 @@ public struct BuzzNotificationReplyRequest: Equatable, Sendable {
   }
 
   /// Where an expired reply's draft is kept: the subthread under the notified
-  /// message, or a Solo chat itself (nil).
+  /// message, or for a Solo chat the notified message's thread, else the chat
+  /// itself (nil).
   var expiredDraftThreadRootID: String? {
-    context.inSolo == true ? nil : target.eventID
+    context.inSolo == true ? context.threadRootID : target.eventID
   }
 }
 

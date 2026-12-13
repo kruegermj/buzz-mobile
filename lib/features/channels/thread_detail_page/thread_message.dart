@@ -45,7 +45,6 @@ class _ThreadMessage extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final container = ProviderScope.containerOf(context, listen: false);
-    final startsThreads = ref.watch(channelStartsThreadsProvider(channelId));
     // This page is the head's thread, so replying to the head focuses its
     // composer rather than pushing another copy of the page. A head without a
     // composer offers no reply.
@@ -53,8 +52,7 @@ class _ThreadMessage extends HookConsumerWidget {
     final readReplyMessages = isThreadHead && onReply == null
         ? null
         : readAllMessages;
-    final VoidCallback? onMediaReply =
-        readReplyMessages == null || !startsThreads
+    final VoidCallback? onMediaReply = readReplyMessages == null
         ? null
         : onReply ??
               () {
