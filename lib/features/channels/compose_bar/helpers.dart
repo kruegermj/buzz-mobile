@@ -849,6 +849,10 @@ class _NonMemberMentionScan {
   /// are. The group's `g` tag still goes out; inviting adds them.
   final List<({String label, List<String> pubkeys})> groupsOutside;
 
+  /// Each picked group's members, by group id, as read for the reach check
+  /// ([checkReach]).
+  final Map<String, Set<String>> groupMembers;
+
   const _NonMemberMentionScan({
     required this.mentions,
     required this.channelId,
@@ -856,7 +860,16 @@ class _NonMemberMentionScan {
     required this.canAddMembers,
     required this.isDm,
     this.groupsOutside = const [],
+    this.groupMembers = const {},
   });
+
+  /// Throws [MentionTagException] when the people [outgoing] notifies, its
+  /// direct recipients and the members of its groups, are too many. Run
+  /// after the outside choice: someone sent as a reference notifies no one.
+  void checkReach(_OutgoingMentions outgoing) => checkMentionReach(
+    outgoing.pubkeys,
+    [for (final id in outgoing.groupIds) groupMembers[id] ?? const {}],
+  );
 
   bool get anyOutside => outside.isNotEmpty || groupsOutside.isNotEmpty;
 
@@ -898,7 +911,8 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   bool queuesOffline = false,
 }) async {
   // A group's `g` tag reaches its members; those outside the channel are
-  // asked about below, and every member counts toward the recipient limit.
+  // asked about below, and every member counts toward the recipient limit
+  // once the outside choice is made ([_NonMemberMentionScan.checkReach]).
   final requested = selectedMentions;
   selectedMentions = _withCurrentGroups(ref, selectedMentions);
   final groupPicks = [
@@ -929,9 +943,9 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
       throw _GroupReachUnknown(group.label);
     }
   }
-  checkMentionReach([
-    for (final candidate in selectedMentions) candidate.pubkey,
-  ], rosters);
+  final groupMembers = {
+    for (final (i, group) in groupPicks.indexed) group.groupId!: rosters[i],
+  };
   // Checked again after the reads: a group turned off meanwhile sends as
   // text.
   final mentions = _withCurrentGroups(ref, requested);
@@ -948,6 +962,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
           .toList(),
       canAddMembers: false,
       isDm: true,
+      groupMembers: groupMembers,
     );
   }
 
@@ -957,6 +972,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     outside: const [],
     canAddMembers: true,
     isDm: false,
+    groupMembers: groupMembers,
   );
   if (selectedMentions.isEmpty && groupPicks.isEmpty) return none;
 
@@ -1039,6 +1055,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     canAddMembers: channel.canAddMembers(selfRole),
     isDm: channel.isDm,
     groupsOutside: groupsOutside,
+    groupMembers: groupMembers,
   );
 }
 
@@ -1128,6 +1145,12 @@ class _OutgoingMentions {
         ['g', id],
     ]);
   }
+
+  /// The groups sent as `g` tags.
+  Iterable<String> get groupIds => [
+    for (final tag in referenceTags)
+      if (tag[0] == 'g') tag[1],
+  ];
 
   void demote(Iterable<String> demoted) {
     final excluded = {for (final pubkey in demoted) pubkey.toLowerCase()};

@@ -22,12 +22,16 @@ const _design = '33333333-3333-4333-8333-333333333333';
 const _random = '44444444-4444-4444-8444-444444444444';
 // A channel the phone is not in.
 const _launch = '66666666-6666-4666-8666-666666666666';
+// A mentionable group of 32, the phone among them.
+const _staff = '77777777-7777-4777-8777-777777777777';
 
 void main() {
   testWidgets('a teammate mentions a group the phone is in, and the phone '
       'mentions a group back', (tester) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
+    // In random with the phone, not in general and not in staff.
+    final quinn = nostr.Keys.generate();
     var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final launchedAt = clock;
     // When the relay's NIP-11 document arrives; the last step holds it back.
@@ -69,6 +73,33 @@ void main() {
             );
         app.relay.seed([
           group(_eng, 'eng'),
+          group(_staff, 'staff'),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            tags: [
+              ['d', _staff],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+              ['p', avery.public],
+              for (var i = 0; i < 30; i++) ['p', nostr.Keys.generate().public],
+            ],
+          ),
+          app.relay.sign(
+            kind: 39002,
+            createdAt: launchedAt + 5,
+            tags: [
+              ['d', _random],
+              ['p', app.relay.pubkey],
+              ['p', quinn.public],
+            ],
+          ),
+          app.relay.sign(
+            kind: 0,
+            author: quinn,
+            content: '{"name":"Quinn","display_name":"Quinn"}',
+            tags: const [],
+          ),
           // Not mentionable: never offered, never a chip.
           group(_design, 'design', mentionable: false),
           app.relay.sign(
@@ -255,6 +286,43 @@ void main() {
           .toList(),
       [
         ['g', _eng],
+      ],
+    );
+
+    // A group of 32 and one person outside the conversation: 33 if Quinn
+    // is notified, 32 if not. Doing nothing names Quinn without notifying,
+    // so the message is within the limit and goes.
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    String draft() => tester.widget<TextField>(composer).controller!.text;
+    await tester.enterText(composer, '@sta');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(
+      find.descendant(of: popover, matching: find.text('staff')),
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(composer, '${draft()}and @Qui');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(
+      find.descendant(of: popover, matching: find.text('Quinn')),
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(composer, '${draft()}standup moved');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    expect(app.sees('at most 32 people'), isFalse);
+    await app.tapText('Do nothing');
+    final within = app.sent(EventKind.streamMessage).last;
+    expect(within.content, '@staff and @Quinn standup moved');
+    expect(
+      within.tags
+          .where((tag) => const {'g', 'p', 'mention'}.contains(tag[0]))
+          .toList(),
+      [
+        ['g', _staff],
+        ['mention', quinn.public],
       ],
     );
 

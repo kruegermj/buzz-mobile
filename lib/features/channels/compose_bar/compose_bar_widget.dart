@@ -658,6 +658,18 @@ class ComposeBar extends HookConsumerWidget {
         if (choice == null) return; // Dismissed — keep the draft, send nothing.
         outgoing.resolveOutsideChoice(choice, scan);
       }
+      try {
+        scan.checkReach(outgoing);
+      } on MentionTagException catch (error) {
+        if (context.mounted) {
+          showBuzzToast(
+            context,
+            _scanFailureMessage(error),
+            kind: ToastKind.error,
+          );
+        }
+        return;
+      }
 
       if (!context.mounted || !attachments.current) return;
       if (outgoing.pubkeys.isEmpty && onMissingRecipient != null) {
