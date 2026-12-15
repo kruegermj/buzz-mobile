@@ -473,8 +473,8 @@ void main() {
     );
     await app.openTab('Messages');
     // Live work: the list of mentionable groups is read once per
-    // connection, and a group the phone joins costs one read and one
-    // subscription naming only it.
+    // connection, and a group the phone joins costs one subscription naming
+    // only it.
     bool metadataFilter(Map<dynamic, dynamic> filter) =>
         ((filter['kinds'] as List?)?.contains(39000) ?? false) &&
         ((filter['authors'] as List?)?.contains(relayKeys.public) ?? false);
@@ -528,7 +528,6 @@ void main() {
     await app.settle(const Duration(seconds: 1));
     expect(listReads(), 1);
     expect(namedMetadata().skip(namedBefore).toList(), [
-      [_design],
       [_design],
     ]);
     app.relay.deliver(

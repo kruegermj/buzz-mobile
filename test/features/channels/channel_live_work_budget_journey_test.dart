@@ -28,7 +28,11 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
+import 'package:buzz/shared/relay/relay_author_provider.dart';
+
 import '../../helpers/fake_relay.dart';
+import '../../journeys/app_journey.dart';
 
 const _channelId = '11111111-2222-4333-8444-555555555555';
 const _otherChannelId = '22222222-3333-4444-8555-666666666666';
@@ -58,6 +62,119 @@ typedef _BurstCase = ({
 });
 
 void main() {
+  testWidgets('group mention metadata: live messages cost nothing, and joins '
+      'and leaves keep subscriptions to current membership', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    const general = '11111111-1111-4111-8111-111111111111';
+    const eng = '22222222-2222-4222-8222-222222222222';
+    final joined = [
+      for (var i = 0; i < 5; i++) '3333333$i-3333-4333-8333-333333333333',
+    ];
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    NostrEvent metadata(
+      FakeRelay relay,
+      String id, {
+      bool mentionable = true,
+    }) => relay.sign(
+      kind: 39000,
+      author: relayKeys,
+      createdAt: clock - 100,
+      tags: [
+        ['d', id],
+        ['name', 'g$id'.substring(0, 6)],
+        ['t', 'group'],
+        if (mentionable) ['t', 'mentionable'],
+        ['handle', 'g${id.substring(7, 8)}'],
+        if (mentionable) ['mentionable'],
+      ],
+    );
+    NostrEvent notice(FakeRelay relay, String id, int kind) => relay.sign(
+      kind: kind,
+      createdAt: ++clock,
+      author: relayKeys,
+      tags: [
+        ['p', relay.pubkey],
+        ['h', id],
+        ['t', 'group'],
+      ],
+    );
+    final app = await AppJourney.start(
+      tester,
+      channels: {general: 'general'},
+      overrides: [
+        mentionableGroupsRelayProvider.overrideWith(
+          (ref) async => RelayInformation(
+            self: relayKeys.public,
+            extensions: const {'buzz-mentionable-groups'},
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          metadata(app.relay, eng),
+          // Groups nobody can mention: not in the list, so joining one opens
+          // its own subscription.
+          for (final id in joined) metadata(app.relay, id, mentionable: false),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            tags: [
+              ['d', eng],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+            ],
+          ),
+        ]);
+      },
+    );
+    await app.openTab('Messages');
+    List<String> metadataReqs() => [
+      for (final req in app.relay.reqs)
+        for (final filter in req.skip(2).whereType<Map>())
+          if (((filter['kinds'] as List?)?.contains(39000) ?? false) &&
+              ((filter['authors'] as List?)?.contains(relayKeys.public) ??
+                  false))
+            req[1] as String,
+    ];
+    final atStart = metadataReqs().length;
+
+    // A burst of live group mentions: no metadata work at all.
+    for (var i = 0; i < 20; i++) {
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng update $i',
+          createdAt: ++clock,
+          author: avery,
+          tags: [
+            ['h', general],
+            ['g', eng],
+          ],
+        ),
+      );
+    }
+    await app.settle();
+    expect(metadataReqs().length, atStart);
+
+    // Five groups joined and left one after another: one subscription each,
+    // each closed on leaving, so none outlives the membership.
+    for (final id in joined) {
+      app.relay.deliver(
+        notice(app.relay, id, EventKind.memberAddedNotification),
+      );
+      await app.settle(const Duration(seconds: 1));
+      app.relay.deliver(
+        notice(app.relay, id, EventKind.memberRemovedNotification),
+      );
+      await app.settle(const Duration(seconds: 1));
+    }
+    final perJoin = metadataReqs().skip(atStart).toList();
+    expect(perJoin, hasLength(joined.length));
+    expect(app.relay.closes.toSet().containsAll(perJoin), isTrue);
+    await app.quit();
+  });
+
   testWidgets(
     'loaded links and batched misses keep their bylines across scroll and reconnect',
     (tester) async {

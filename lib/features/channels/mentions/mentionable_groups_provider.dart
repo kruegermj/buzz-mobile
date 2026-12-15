@@ -262,84 +262,98 @@ class MentionableGroupsNotifier
 
     // Live: groups by id, which the relay routes like any named channel, so
     // turning one on or off or renaming it shows at once. Replayed from
-    // [since], so a change made meanwhile is not missed. With [read], their
-    // stored metadata is read first, for groups the list didn't hold. A
-    // refusal costs only live updates.
-    Future<void> follow(
-      List<String> ids,
-      int since, {
-      bool read = false,
-    }) async {
+    // [since], so a change made meanwhile is not missed; without it, the
+    // REQ replays the groups' stored metadata first. Returns how to stop
+    // it, or null when it was refused or the build is gone: a refusal
+    // costs only live updates.
+    Future<void Function()?> open(List<String> batch, int? since) async {
+      try {
+        final stop = await session.subscribe(
+          NostrFilter(
+            kinds: const [39000],
+            authors: [author],
+            tags: {'#d': batch},
+            since: since,
+            limit: batch.length,
+          ),
+          (event) {
+            if (!disposed && _note(event, author)) changed();
+          },
+        );
+        if (!disposed) return stop;
+        stop();
+      } catch (error) {
+        debugPrint('[MentionableGroups] live metadata refused: $error');
+      }
+      return null;
+    }
+
+    List<List<String>> batches(List<String> ids) => [
       for (
         var start = 0;
-        start < ids.length && !disposed;
+        start < ids.length;
         start += kMaxExplicitChannelValues
-      ) {
-        final batch = ids.sublist(
-          start,
-          min(start + kMaxExplicitChannelValues, ids.length),
-        );
-        final filter = NostrFilter(
-          kinds: const [39000],
-          authors: [author],
-          tags: {'#d': batch},
-          since: since,
-          limit: batch.length,
-        );
-        try {
-          if (read) {
-            final stored = await session.fetchHistory(
-              NostrFilter(
-                kinds: const [39000],
-                authors: [author],
-                tags: {'#d': batch},
-                limit: batch.length,
-              ),
-            );
-            if (disposed) return;
-            if (stored.fold(false, (any, e) => _note(e, author) || any)) {
-              changed();
-            }
-          }
-          final stop = await session.subscribe(filter, (event) {
-            if (!disposed && _note(event, author)) changed();
-          });
-          if (disposed) {
-            stop();
-            return;
-          }
-          unsubscribers.add(stop);
-        } catch (error) {
-          debugPrint('[MentionableGroups] live metadata refused: $error');
-        }
-      }
-    }
+      )
+        ids.sublist(start, min(start + kMaxExplicitChannelValues, ids.length)),
+    ];
 
     // The listed groups, and the viewer's own whether listed or not: the
     // relay routes a group's metadata live only to a REQ naming its id, so
     // this is how one the viewer is in turning mentionable while connected
-    // enters scope at once, as a person's mention would. A group the viewer
-    // joins later is read and followed on its own, so one made mentionable
-    // as it was created counts too; nothing else is read again. Another
-    // group turned on later shows after the next connection. Opened after
-    // this build's value lands, so a replayed change is never overwritten
-    // by it, and without holding the list back.
+    // enters scope at once, as a person's mention would. Opened after this
+    // build's value lands, so a replayed change is never overwritten by it,
+    // and without holding the list back. Another group turned on later
+    // shows after the next connection.
     final followed = {..._newest.keys, ...ref.read(myGroupsProvider).keys};
+    // Groups the viewer joins later: each join's own subscription, which
+    // replays their stored metadata (so one made mentionable as it was
+    // created counts too) and closes once the viewer has left every group
+    // it names, so these track current membership. Nothing else is read
+    // again.
+    final joinedFollows = <({List<String> ids, void Function() stop})>[];
+    bool inAny(List<String> ids, GroupMentionScope mine) =>
+        ids.any(mine.containsKey);
+    Future<void> followJoined(List<String> ids) async {
+      for (final batch in batches(ids)) {
+        final stop = await open(batch, null);
+        if (disposed) return;
+        if (stop == null) {
+          // Refused: a later change in the viewer's groups tries again.
+          followed.removeAll(batch);
+        } else if (!inAny(batch, ref.read(myGroupsProvider))) {
+          // Left while it opened.
+          stop();
+          followed.removeAll(batch);
+        } else {
+          joinedFollows.add((ids: batch, stop: stop));
+          unsubscribers.add(stop);
+        }
+      }
+    }
+
     ref.listen(myGroupsProvider, (_, mine) {
+      for (final follow in [...joinedFollows]) {
+        if (inAny(follow.ids, mine)) continue;
+        joinedFollows.remove(follow);
+        unsubscribers.remove(follow.stop);
+        follow.stop();
+        followed.removeAll(follow.ids);
+      }
       final joined = [
         for (final id in mine.keys)
           if (followed.add(id)) id,
       ];
-      if (joined.isEmpty) return;
-      unawaited(
-        follow(
-          joined,
-          DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5,
-          read: true,
-        ),
-      );
+      if (joined.isNotEmpty) unawaited(followJoined(joined));
     });
-    unawaited(Future(() => follow(followed.toList(), startedAt)));
+    unawaited(
+      Future(() async {
+        for (final batch in batches(followed.toList())) {
+          final stop = await open(batch, startedAt);
+          if (disposed) return;
+          if (stop != null) unsubscribers.add(stop);
+        }
+      }),
+    );
     return result;
   }
 
