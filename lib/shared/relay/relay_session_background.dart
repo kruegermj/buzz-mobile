@@ -105,6 +105,7 @@ extension _RelaySessionBackgroundWork on RelaySessionNotifier {
     void Function()? onConnect,
   ) async {
     await Future<void>.value();
+    if (_disposed) return false;
     if (_socketConnected) return true;
     // A connection the relay refused for good stays down until the app opens
     // or its settings change, as for any retry.

@@ -31,9 +31,9 @@ enum BackgroundRefreshOutcome {
   /// The app opened first, and its own refresh on open took over.
   opened,
 
-  /// No one is signed in, the session may not connect (an age-restricted
-  /// device), or no channel list is loaded, as after a launch in the
-  /// background, so there is nothing to refresh.
+  /// No one is signed in or sign-in state did not load in time, the session
+  /// may not connect (an age-restricted device), or no channel list is saved,
+  /// so there is nothing to refresh.
   signedOut,
 
   /// The relay session did not connect in time.
@@ -62,8 +62,8 @@ class BackgroundRefresh {
   final void Function({bool disconnect}) Function(Duration maxHold) holdSession;
 
   /// Returns whether there is a session to refresh: someone is signed in and
-  /// may connect, and a channel list is loaded. It builds nothing, so a run
-  /// that skips opens no socket.
+  /// may connect, and a channel list is saved or loaded. It waits only briefly
+  /// for sign-in state, and opens no socket.
   final Future<bool> Function() prepare;
 
   /// Connects the relay session, and returns whether it did within the time.
