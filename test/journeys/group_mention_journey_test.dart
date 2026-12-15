@@ -13,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 
+import '../helpers/fake_relay.dart';
 import 'app_journey.dart';
 
 const _general = '11111111-1111-4111-8111-111111111111';
@@ -408,6 +409,118 @@ void main() {
     relayInfo.complete();
     await app.settle();
     expect(random(), 'Needs your attention');
+    await app.quit();
+  });
+
+  testWidgets('a group the phone is in turns mentionable while it is '
+      'connected, and its mentions count at once', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    // The relay stamps metadata when it changes: now, so the live replay
+    // window (opened at the connection) includes it.
+    var metadataClock = clock;
+    NostrEvent metadata(
+      FakeRelay relay,
+      String id,
+      String handle, {
+      required bool mentionable,
+    }) => relay.sign(
+      kind: 39000,
+      author: relayKeys,
+      createdAt: metadataClock = max(
+        metadataClock + 1,
+        DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      ),
+      tags: [
+        ['d', id],
+        ['name', handle],
+        ['t', 'group'],
+        if (mentionable) ['t', 'mentionable'],
+        ['handle', handle],
+        if (mentionable) ['mentionable'],
+      ],
+    );
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general', _random: 'random'},
+      overrides: [
+        mentionableGroupsRelayProvider.overrideWith(
+          (ref) async => RelayInformation(
+            self: relayKeys.public,
+            extensions: const {'buzz-mentionable-groups', 'buzz-live-mentions'},
+            liveMentionsMaxGroups: 32,
+            liveMentionsMaxSubscriptions: 4,
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          // The phone is in eng, which nobody can mention yet.
+          metadata(app.relay, _eng, 'eng', mentionable: false),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            tags: [
+              ['d', _eng],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+              ['p', avery.public],
+            ],
+          ),
+        ]);
+      },
+    );
+    await app.openTab('Messages');
+
+    // An admin turns eng on; a teammate mentions it. No reconnect.
+    app.relay.deliver(metadata(app.relay, _eng, 'eng', mentionable: true));
+    await app.settle(const Duration(seconds: 1));
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng standup moved',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _general],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['general'], 'Needs your attention');
+
+    // A teammate creates design, mentionable from the start, with the phone
+    // in it, and mentions it. No reconnect.
+    app.relay.seed([metadata(app.relay, _design, 'design', mentionable: true)]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _design],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(const Duration(seconds: 1));
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@design mocks are up',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _random],
+          ['g', _design],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['random'], 'Needs your attention');
     await app.quit();
   });
 }

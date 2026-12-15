@@ -211,6 +211,12 @@ class MentionableGroupsNotifier
       ),
     );
     if (!connected) return memo.groups ?? const {};
+    // The groups the viewer is in are followed live too, listed or not: the
+    // relay routes a group's metadata live only to a REQ naming its id, so
+    // this is how one turning mentionable while connected enters scope at
+    // once, as a person's mention would. Joining a group reads the list
+    // again, so one made mentionable as it was created does too.
+    final mine = ref.watch(myGroupsProvider.select(_groupIdsKey));
     final author = (await ref.watch(
       mentionableGroupsRelayProvider.future,
     ))?.self;
@@ -248,14 +254,17 @@ class MentionableGroupsNotifier
         ? previous
         : groups;
     memo.groups = result;
-    // Live: the listed groups by id, which the relay routes like any named
-    // channel, so turning one off or renaming it shows at once. Replayed
-    // from just before the read, so a change made meanwhile is not missed.
-    // Opened after this build's value lands, so a replayed change is never
-    // overwritten by it, and without holding the list back. A group turned
-    // on later shows after the next connection. A refusal costs only live
-    // updates.
-    final ids = _newest.keys.toList();
+    // Live: the listed groups and the viewer's own by id, which the relay
+    // routes like any named channel, so turning one on or off or renaming it
+    // shows at once. Replayed from just before the read, so a change made
+    // meanwhile is not missed. Opened after this build's value lands, so a
+    // replayed change is never overwritten by it, and without holding the
+    // list back. Another group turned on later shows after the next
+    // connection. A refusal costs only live updates.
+    final ids = {
+      ..._newest.keys,
+      if (mine.isNotEmpty) ...mine.split(','),
+    }.toList();
     var publishing = false;
     unawaited(
       Future(() async {
@@ -324,6 +333,10 @@ class MentionableGroupsNotifier
     state = AsyncData(next);
   }
 }
+
+/// The viewer's group ids, sorted and joined: equal while the set is.
+String _groupIdsKey(GroupMentionScope groups) =>
+    (groups.keys.toList()..sort()).join(',');
 
 final mentionableGroupsProvider =
     AsyncNotifierProvider<
