@@ -310,9 +310,14 @@ class _ChannelBotRoleSubscription
     final session = ref.read(relaySessionProvider.notifier);
     var subscriptionStatus = RelaySubscriptionStatus.retrying;
     try {
+      // Only the relay's own lists can change the membership, so only they
+      // should trigger a re-read.
+      final relay = await readRelaySigner(ref);
+      if (!_isCurrent(subscriptionVersion)) return;
       final unsubscribe = await session.subscribeWithStatus(
         NostrFilter(
           kinds: const [39002],
+          authors: [relay],
           tags: {
             '#d': [channelId],
           },

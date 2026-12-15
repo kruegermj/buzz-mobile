@@ -182,6 +182,8 @@ part 'channel_detail_page_test/conversation_path_tests.dart';
 part 'channel_detail_page_test/conversation_path_work_tests.dart';
 part 'channel_detail_page_test/joined_typing_tests.dart';
 
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
 const _channelId = '11111111-2222-4333-8444-555555555555';
 const _huddleChannelId = '8d764100-fd8f-44cf-9c98-6d8fbd739b8c';
 const _otherChannelId = '22222222-3333-4444-8555-666666666666';
@@ -626,6 +628,7 @@ Widget _buildTestable({
         ),
       if (huddleHumanCountLoader != null)
         huddleHumanCountProvider.overrideWithValue(huddleHumanCountLoader),
+      relaySignerProvider.overrideWith((ref) async => _relayKey),
       relayAuthorProvider.overrideWith(
         (ref, url) async =>
             loadRelayAuthor == null ? huddleRelayAuthor : loadRelayAuthor(url),

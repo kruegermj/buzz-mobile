@@ -25,20 +25,26 @@ import 'package:nostr/nostr.dart' as nostr;
 /// with the relay and socket tests. A request it cannot answer faithfully is
 /// recorded and fails the test at teardown, because app code often catches
 /// relay errors and falls back.
+/// Kinds a Buzz relay signs itself (NIP-29 group state).
+const _relayAuthoredKinds = {39000, 39001, 39002, 39003};
+
 class FakeRelay {
   /// [now] is the session's wall clock, so a test can model OS suspension:
   /// time passes while no timer runs. [elapsed] is its monotonic clock for
   /// durations, by default the test's fake time, which [now] does not move.
   ///
-  /// [keys] signs the app user in as an existing identity, so a second relay
-  /// can stand in for the same account after a restart.
+  /// [keys] signs the app user in as an existing identity, and [relayKeys]
+  /// keeps the relay's own key, so a second relay can stand in for the same
+  /// account and relay after a restart.
   FakeRelay({
     DateTime Function()? now,
     Duration Function()? elapsed,
     nostr.Keys? keys,
+    nostr.Keys? relayKeys,
   }) : _now = now,
        _elapsed = elapsed,
-       keys = keys ?? nostr.Keys.generate() {
+       keys = keys ?? nostr.Keys.generate(),
+       relayKeys = relayKeys ?? nostr.Keys.generate() {
     addTearDown(() {
       expect(unanswerable, isEmpty, reason: 'requests FakeRelay cannot answer');
     });
@@ -47,6 +53,9 @@ class FakeRelay {
   /// Other destinations reachable by this same session on a community switch.
   final otherHosts = <String, FakeRelay>{};
   final nostr.Keys keys;
+
+  /// The relay's own key (NIP-11 `self`): it signs relay-authored kinds.
+  final nostr.Keys relayKeys;
   final stored = <NostrEvent>[];
   final published = <NostrEvent>[];
   final reqs = <List<dynamic>>[];
@@ -98,6 +107,7 @@ class FakeRelay {
     relaySessionProvider.overrideWith(() => session),
     relayConfigProvider.overrideWith(() => _FixedRelayConfig(keys.nsec)),
     authProvider.overrideWith(_SignedInAuth.new),
+    relaySignerProvider.overrideWith((ref) async => relayKeys.public),
   ];
 
   /// Answers the next REQ with a filter [match] accepts with CLOSED [message]
@@ -158,7 +168,9 @@ class FakeRelay {
     _fanOut(event);
   }
 
-  /// Signs an event as [author] (default: a fresh member, not the app user).
+  /// Signs an event as [author]. By default a relay-authored kind (channel
+  /// metadata, admins, members) is signed by the relay, and anything else by
+  /// a fresh member, not the app user.
   NostrEvent sign({
     required int kind,
     required List<List<String>> tags,
@@ -171,7 +183,12 @@ class FakeRelay {
       tags: tags,
       content: content,
       createdAt: createdAt,
-      secretKey: (author ?? nostr.Keys.generate()).secret,
+      secretKey:
+          (author ??
+                  (_relayAuthoredKinds.contains(kind)
+                      ? relayKeys
+                      : nostr.Keys.generate()))
+              .secret,
       verify: false,
     );
     return NostrEvent.fromJson(event.toMap());
@@ -690,6 +707,8 @@ const _filterKeys = {
   'limit',
   'before_id',
   'page',
+  // One store, so every read is already as fresh as a strong one.
+  'consistency',
 };
 const _windowKeys = {
   'top_level',

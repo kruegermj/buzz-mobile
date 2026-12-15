@@ -19,6 +19,7 @@ void main() {
         retry: (_, _) => null,
         overrides: [
           relaySessionProvider.overrideWith(() => session),
+          relaySignerProvider.overrideWith((ref) async => _relayKey),
           myPubkeyProvider.overrideWithValue(keys.public),
         ],
       );
@@ -147,6 +148,9 @@ void main() {
 }
 
 const _dmId = 'dm-id';
+
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
 const _peer =
     '1111111111111111111111111111111111111111111111111111111111111111';
 
@@ -262,7 +266,7 @@ class _DmSession extends RelaySessionNotifier {
 NostrEvent _event(int kind, int createdAt, List<List<String>> tags) =>
     NostrEvent(
       id: '$kind-$createdAt',
-      pubkey: 'relay',
+      pubkey: _relayKey,
       createdAt: createdAt,
       kind: kind,
       tags: [

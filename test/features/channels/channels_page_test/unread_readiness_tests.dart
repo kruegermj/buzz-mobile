@@ -93,7 +93,7 @@ class _UnreadDeadlineLandingSession extends RelaySessionNotifier {
 
   NostrEvent event(int kind, List<List<String>> tags) => NostrEvent(
     id: '$kind-${communities.activeId}',
-    pubkey: 'pk',
+    pubkey: kind == 39002 ? _relayKey : 'pk',
     createdAt: 1,
     kind: kind,
     tags: tags,

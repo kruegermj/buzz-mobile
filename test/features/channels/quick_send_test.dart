@@ -74,6 +74,9 @@ class _Storage extends CommunityStorage {
 class _Relay extends RelaySessionNotifier {
   _Relay(this.owner);
   final nostr.Keys owner;
+
+  /// The relay's own key, which signs the group state it serves.
+  final relayKeys = nostr.Keys.generate();
   final published = <NostrEvent>[];
 
   /// Rejects the next message the way an over-quota relay does.
@@ -111,7 +114,7 @@ class _Relay extends RelaySessionNotifier {
     nostr.Event.from(
       kind: kind,
       content: '',
-      secretKey: owner.secret,
+      secretKey: (kind == 39000 || kind == 39002 ? relayKeys : owner).secret,
       tags: tags,
     ).toMap(),
   );
@@ -242,6 +245,9 @@ void main() {
           savedPrefsProvider.overrideWithValue(prefs),
           communityStorageProvider.overrideWithValue(storage),
           relaySessionProvider.overrideWith(() => relay),
+          relaySignerProvider.overrideWith(
+            (ref) async => relay.relayKeys.public,
+          ),
           defaultAgentProvider.overrideWith(
             (ref) => Stream.value(chosenBestie),
           ),

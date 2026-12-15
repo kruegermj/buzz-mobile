@@ -13,6 +13,9 @@ const _channelId = '11111111-1111-4111-8111-111111111111';
 final _human = 'c' * 64;
 final _bot = 'd' * 64;
 
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
+
 void main() {
   late _MembershipRelaySession session;
   late ProviderContainer container;
@@ -23,6 +26,7 @@ void main() {
       retry: (_, _) => null,
       overrides: [
         relaySessionProvider.overrideWith(() => session),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
         relayConfigProvider.overrideWith(_TestRelayConfigNotifier.new),
         myPubkeyProvider.overrideWith((ref) => ref.watch(_accountProvider)),
         channelsProvider.overrideWith(_EmptyChannelsNotifier.new),
@@ -128,7 +132,7 @@ final _scopeResets = <String, void Function(ProviderContainer)>{
 
 NostrEvent _membersEvent() => NostrEvent(
   id: 'members',
-  pubkey: 'owner',
+  pubkey: _relayKey,
   createdAt: 1,
   kind: 39002,
   tags: [

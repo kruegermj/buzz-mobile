@@ -24,6 +24,9 @@ class _HomeSnapshotWrites extends HomeFeedSnapshotStorage {
       written = io.run(() => super.prune(token, targets));
 }
 
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
+
 class _ReactionRelay extends RelaySessionNotifier {
   _ReactionRelay({
     this.serveThreadWindow = false,
@@ -173,7 +176,7 @@ class _SnapshotDeletionRelay extends _ReactionRelay {
         if (filter.kinds.contains(kind))
           NostrEvent(
             id: '$kind:$id',
-            pubkey: author,
+            pubkey: kind == 39002 ? _relayKey : author,
             kind: kind,
             createdAt: 1,
             tags: [

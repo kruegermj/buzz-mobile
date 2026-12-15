@@ -15,7 +15,10 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -47,7 +50,10 @@ void main() {
       _membershipEvent(role: 'bot'),
     ]);
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final members = container.listen(
@@ -81,7 +87,10 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -115,7 +124,10 @@ void main() {
       _membershipEvent(role: 'member'),
     ], subscribeError: StateError('subscription unavailable'));
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -137,7 +149,10 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -167,7 +182,10 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -205,7 +223,10 @@ void main() {
       _membershipEvent(role: 'bot'),
     ]);
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => relaySession),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -229,7 +250,10 @@ void main() {
         _membershipEvent(role: 'bot'),
       ]);
       final container = ProviderContainer(
-        overrides: [relaySessionProvider.overrideWith(() => relaySession)],
+        overrides: [
+          relaySessionProvider.overrideWith(() => relaySession),
+          relaySignerProvider.overrideWith((ref) async => _relayKey),
+        ],
       );
       addTearDown(container.dispose);
       final keepAlive = container.listen(
@@ -249,7 +273,10 @@ void main() {
   test('keeps the agent directory while the session reconnects', () async {
     final session = _DirectorySession();
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => session)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => session),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     final sub = container.listen(agentDirectoryProvider, (_, _) {});
@@ -297,7 +324,10 @@ void main() {
   test('a reconnect that rereads the same names does not notify', () async {
     final session = _DirectorySession();
     final container = ProviderContainer(
-      overrides: [relaySessionProvider.overrideWith(() => session)],
+      overrides: [
+        relaySessionProvider.overrideWith(() => session),
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
+      ],
     );
     addTearDown(container.dispose);
     var notifications = 0;
@@ -343,7 +373,10 @@ void main() {
     () async {
       final session = _DirectorySession();
       final container = ProviderContainer(
-        overrides: [relaySessionProvider.overrideWith(() => session)],
+        overrides: [
+          relaySessionProvider.overrideWith(() => session),
+          relaySignerProvider.overrideWith((ref) async => _relayKey),
+        ],
       );
       addTearDown(container.dispose);
       final agent = 'a' * 64;
@@ -404,12 +437,15 @@ void main() {
 }
 
 const _channelId = '11111111-1111-4111-8111-111111111111';
+
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
 const _agentPubkey =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
 NostrEvent _membershipEvent({required String role}) => NostrEvent(
   id: 'membership-$role',
-  pubkey: 'owner',
+  pubkey: _relayKey,
   createdAt: 1,
   kind: 39002,
   tags: [

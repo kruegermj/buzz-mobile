@@ -110,6 +110,7 @@ void main() {
         SharedPreferences.setMockInitialValues({});
         final prefs = await SharedPreferences.getInstance();
         final owner = nostr.Keys.generate(), agent = nostr.Keys.generate();
+        final relayKeys = nostr.Keys.generate();
         final digest = SHA256Digest()
             .process(
               Uint8List.fromList(
@@ -141,7 +142,7 @@ void main() {
                 nostr.Event.from(
                   kind: kind,
                   content: '',
-                  secretKey: owner.secret,
+                  secretKey: relayKeys.secret,
                   tags: [
                     ['d', channelId],
                     if (kind == 39000) ['name', 'Mobile Solo'],
@@ -234,6 +235,7 @@ void main() {
               customEmojiListProvider.overrideWithValue([]),
               meSyncProvider.overrideWithValue(sync),
               relaySessionProvider.overrideWith(() => relay),
+              relaySignerProvider.overrideWith((ref) async => relayKeys.public),
               // The relay's Solo record no longer holds this project.
               meGroupsProvider.overrideWith(
                 (ref) => Stream.value(

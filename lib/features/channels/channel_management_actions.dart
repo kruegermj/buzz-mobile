@@ -149,10 +149,11 @@ class ChannelActions {
     // One query per kind: stale kind:39000 revisions from before the relay's
     // d_tag backfill can linger and would crowd the roster out of a shared
     // limit.
-    Future<NostrEvent?> latest(int kind) async {
+    Future<NostrEvent?> latest(int kind, {String? author}) async {
       final events = await _session.fetchHistory(
         NostrFilter(
           kinds: [kind],
+          authors: author == null ? null : [author],
           tags: {
             '#d': [channelId],
           },
@@ -160,12 +161,19 @@ class ChannelActions {
         ),
       );
       return events
-          .where((e) => e.kind == kind && e.getTagValue('d') == channelId)
+          .where(
+            (e) =>
+                e.kind == kind &&
+                e.getTagValue('d') == channelId &&
+                (author == null || e.pubkey == author),
+          )
           .firstOrNull;
     }
 
+    final relay = await readRelaySigner(_ref);
+    _ensureCommunityValid();
     final metadataRequest = latest(39000);
-    final rosterRequest = latest(39002);
+    final rosterRequest = latest(39002, author: relay);
     // Future.wait rethrows the first failure unchanged.
     await Future.wait(eagerError: true, [metadataRequest, rosterRequest]);
     final metadata = await metadataRequest;
@@ -530,6 +538,13 @@ class ChannelActions {
     if (pubkey == null) {
       throw StateError('No signing identity available');
     }
+    final String relay;
+    try {
+      relay = await readRelaySigner(_ref);
+    } catch (error) {
+      debugPrint('Join confirmation needs the relay key: $error');
+      throw const ChannelJoinUnconfirmed();
+    }
     var confirmed = false;
     for (final delay in _joinConfirmationDelays) {
       if (delay > Duration.zero) await Future<void>.delayed(delay);
@@ -539,6 +554,7 @@ class ChannelActions {
         rosters = await _session.queryRelay([
           NostrFilter(
             kinds: const [39002],
+            authors: [relay],
             tags: {
               '#d': [channelId],
               '#p': [pubkey],
@@ -552,7 +568,9 @@ class ChannelActions {
         throw const ChannelJoinUnconfirmed();
       }
       confirmed = rosters.any(
-        (event) => event.kind == 39002 && event.getTagValue('d') == channelId,
+        (event) =>
+            isRelayMemberList(event, relay) &&
+            event.getTagValue('d') == channelId,
       );
       if (confirmed) break;
     }

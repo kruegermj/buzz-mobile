@@ -568,6 +568,7 @@ void main() {
         ProviderScope(
           overrides: [
             savedPrefsProvider.overrideWithValue(prefs),
+            relaySignerProvider.overrideWith((ref) async => 'relay'),
             defaultAgentProvider.overrideWith((ref) => bestie.stream),
             meSyncProvider.overrideWithValue(sync),
             meGroupsProvider.overrideWith(

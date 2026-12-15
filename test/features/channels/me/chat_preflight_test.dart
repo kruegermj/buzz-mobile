@@ -67,6 +67,7 @@ void main() {
           ProviderScope(
             overrides: [
               savedPrefsProvider.overrideWithValue(prefs),
+              relaySignerProvider.overrideWith((ref) async => 'relay'),
               agentDirectoryProvider.overrideWith((ref) async => []),
               agentOwnersProvider.overrideWith((ref) async => {}),
               customEmojiListProvider.overrideWithValue([]),

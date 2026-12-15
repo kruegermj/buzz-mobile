@@ -259,6 +259,7 @@ ProviderContainer _container(_HuddleRelaySession relay) {
     retry: (_, _) => null,
     overrides: [
       relaySessionProvider.overrideWith(() => relay),
+      relaySignerProvider.overrideWith((ref) async => _relayKey),
       myPubkeyProvider.overrideWith((ref) => ref.watch(_viewerOverride)),
     ],
   );
@@ -325,7 +326,7 @@ class _HuddleRelaySession extends RelaySessionNotifier {
       return [
         NostrEvent(
           id: 'membership',
-          pubkey: 'relay',
+          pubkey: _relayKey,
           createdAt: 1,
           kind: 39002,
           tags: [
@@ -382,6 +383,9 @@ NostrEvent _record(nostr.Keys author, String agent, {int kind = 30177}) {
 }
 
 const _channelId = '22222222-2222-4222-8222-222222222222';
+
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
 final _owner = nostr.Keys('1' * 64);
 final _viewer = nostr.Keys('2' * 64);
 final _stranger = nostr.Keys('3' * 64);

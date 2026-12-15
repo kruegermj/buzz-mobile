@@ -38,6 +38,7 @@ void _threadActivityCases() {
         await tester.pumpWidget(
           ProviderScope(
             overrides: [
+              relaySignerProvider.overrideWith((ref) async => _relayKey),
               savedPrefsProvider.overrideWithValue(prefs),
               myPubkeyProvider.overrideWithValue(self),
               relaySessionProvider.overrideWith(() => session),
@@ -172,6 +173,7 @@ void _threadActivityCases() {
     final prefs = await SharedPreferences.getInstance();
     final container = ProviderContainer(
       overrides: [
+        relaySignerProvider.overrideWith((ref) async => _relayKey),
         savedPrefsProvider.overrideWithValue(prefs),
         myPubkeyProvider.overrideWithValue(self),
         relaySessionProvider.overrideWith(() => session),

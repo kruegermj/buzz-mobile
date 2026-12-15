@@ -4871,6 +4871,9 @@ const _otherPk = 'someone-else';
 String _generatedChannelId(int index) =>
     '${index.toString().padLeft(8, '0')}-0000-4000-8000-000000000000';
 
+/// The relay's own key, which signs member lists.
+const _relayKey = 'relay';
+
 /// Build a kind:39002 membership event tagged with the channel id and member.
 NostrEvent _membership(
   String channelId,
@@ -4881,7 +4884,7 @@ NostrEvent _membership(
   String? eventId,
 }) => NostrEvent(
   id: eventId ?? 'mem-$channelId',
-  pubkey: 'creator',
+  pubkey: _relayKey,
   createdAt: createdAt,
   kind: 39002,
   tags: [
@@ -4959,6 +4962,7 @@ ProviderContainer _buildContainer({
       if (follows != null) threadFollowsProvider.overrideWith(() => follows),
       appLifecycleProvider.overrideWith(() => _FakeAppLifecycleNotifier()),
       relaySessionProvider.overrideWith(() => session),
+      relaySignerProvider.overrideWith((ref) async => _relayKey),
       // Route the pubkey through a mutable notifier so tests can switch the
       // signing identity mid-flight the way an account change does at runtime.
       myPubkeyProvider.overrideWith((ref) => ref.watch(_testPubkeyProvider)),

@@ -66,10 +66,13 @@ extension ChannelsNotifierJoins on ChannelsNotifier {
         for (final entry in _memberSnapshotsByChannelId.entries)
           if (entry.value.any((member) => member.pubkey == pubkey)) entry.key,
     }..removeAll(removedHere);
+    // Without the relay's key, nothing here can tell a real list from a
+    // forged one, so the read fails rather than purging on a guess.
+    final relay = await _fenced(fence, readRelaySigner(_lifecycleRef));
     Future<List<NostrEvent>> read(bool strong) async => _latestChannelEvents(
       await _fenced(
         fence,
-        _fetchChannelMemberships(session, pubkey, strong: strong),
+        _fetchChannelMemberships(session, pubkey, relay: relay, strong: strong),
       ),
       kind: 39002,
     );

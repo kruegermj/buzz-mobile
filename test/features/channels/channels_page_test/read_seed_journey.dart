@@ -167,7 +167,11 @@ class _ReadSeedSession extends RelaySessionNotifier {
   NostrEvent event(int kind, String channel, List<List<String>> tags) =>
       NostrEvent(
         id: '$kind-$channel-$now',
-        pubkey: kind == 9 ? 'other-member' : pubkey,
+        pubkey: switch (kind) {
+          9 => 'other-member',
+          39002 => _relayKey,
+          _ => pubkey,
+        },
         createdAt: now,
         kind: kind,
         tags: tags,

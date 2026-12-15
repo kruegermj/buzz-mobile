@@ -64,9 +64,16 @@ final huddleHumanCountProvider = Provider<HuddleHumanCountLoader>((ref) {
     // The UI-facing provider intentionally preserves cached members through
     // reconnects, but that cache can lag a leave event and must not decide
     // whether the room ends for everyone.
-    final events = await ref
-        .read(relaySessionProvider.notifier)
-        .fetchHistory(NostrFilters.channelMembers(channelId));
+    final relay = await readRelaySigner(ref);
+    final events = [
+      for (final event
+          in await ref
+              .read(relaySessionProvider.notifier)
+              .fetchHistory(
+                NostrFilters.channelMembers(channelId, relay: relay),
+              ))
+        if (isRelayMemberList(event, relay)) event,
+    ];
     if (ref.read(relaySessionProvider).status != SessionStatus.connected) {
       throw StateError('Relay disconnected during Huddle member lookup.');
     }

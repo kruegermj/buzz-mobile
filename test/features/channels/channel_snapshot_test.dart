@@ -434,6 +434,7 @@ ProviderContainer _container(
   overrides: [
     savedPrefsProvider.overrideWithValue(prefs),
     relaySessionProvider.overrideWith(() => session),
+    relaySignerProvider.overrideWith((ref) async => 'relay'),
     myPubkeyProvider.overrideWithValue(pubkey),
     relayConfigProvider.overrideWith(() => _Config(relay)),
   ],

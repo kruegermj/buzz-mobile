@@ -82,9 +82,17 @@ class AppJourney {
       ProviderScope(
         key: UniqueKey(),
         overrides: [
-          if (useSavedCommunities)
-            relaySessionProvider.overrideWith(() => relay.session)
-          else
+          if (useSavedCommunities) ...[
+            relaySessionProvider.overrideWith(() => relay.session),
+            // Each saved community's relay signs its member lists with its
+            // own key, as NIP-11 `self` would say.
+            relaySignerProvider.overrideWith((ref) async {
+              final host = Uri.parse(
+                ref.watch(relayConfigProvider.select((c) => c.baseUrl)),
+              ).host;
+              return (relay.otherHosts[host] ?? relay).relayKeys.public;
+            }),
+          ] else
             ...relay.overrides,
           savedPrefsProvider.overrideWithValue(_prefs),
           ageSignalProvider.overrideWith(_AllowedAge.new),
@@ -102,7 +110,8 @@ class AppJourney {
     await settle();
     _semantics?.dispose();
     _semantics = null;
-    final next = FakeRelay(keys: relay.keys)..seed(relay.stored);
+    final next = FakeRelay(keys: relay.keys, relayKeys: relay.relayKeys)
+      ..seed(relay.stored);
     relay = next;
   }
 
