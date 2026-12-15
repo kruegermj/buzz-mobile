@@ -260,7 +260,12 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         if (groupIds.isNotEmpty) {
           _groupMentionsSafetyNet = Timer.periodic(
             groupMentionsSafetyNetInterval,
-            (_) => _scheduleLiveRefresh(generation),
+            // Only in the foreground; the first tick after a resume catches up.
+            (_) {
+              if (ref.read(appForegroundProvider)) {
+                _scheduleLiveRefresh(generation);
+              }
+            },
           );
         }
       }
