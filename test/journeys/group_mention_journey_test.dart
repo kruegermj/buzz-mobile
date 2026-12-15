@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' show max;
 
 import 'package:buzz/shared/relay/relay.dart';
+import 'package:buzz/features/activity/activity_provider.dart'
+    show groupMentionsSafetyNetInterval;
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
 import 'package:buzz/shared/mentions/mention_tags.dart';
@@ -123,6 +125,23 @@ void main() {
     expect(app.relay.sockets.length, greaterThan(1), reason: 'reconnected');
     expect(app.badges['general'], 'Needs your attention');
 
+    // An admin re-adds the phone to eng while it is already in it. The relay
+    // sends a fresh join notice; the mention from before it still counts.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _eng],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['general'], 'Needs your attention');
+
     // A group mention in a channel the phone isn't in reaches Activity.
     app.relay.deliver(
       app.relay.sign(
@@ -152,6 +171,40 @@ void main() {
     ];
     expect(liveGroupReqs, isNotEmpty);
     expect(liveGroupReqs.first['kinds'], containsAll([9, 40002, 45001, 45003]));
+
+    // With Activity open, a new one arrives live.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng launch moved to monday',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _launch],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    app.expectSees(['launch moved to monday']);
+    // One the relay dropped without saying so still shows, from the periodic
+    // read of history.
+    app.relay.seed([
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng retro at four',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _launch],
+          ['g', _eng],
+        ],
+      ),
+    ]);
+    await app.settle();
+    expect(app.sees('retro at four'), isFalse);
+    await app.settle(groupMentionsSafetyNetInterval);
+    app.expectSees(['retro at four']);
     await app.openTab('Messages');
 
     await app.tapText('general');

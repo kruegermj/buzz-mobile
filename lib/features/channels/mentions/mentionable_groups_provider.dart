@@ -422,7 +422,10 @@ class MyGroupsNotifier extends Notifier<GroupMentionScope> {
         ),
         session.fetchHistory(
           NostrFilter(
-            kinds: const [EventKind.memberAddedNotification],
+            kinds: const [
+              EventKind.memberAddedNotification,
+              EventKind.memberRemovedNotification,
+            ],
             tags: {
               '#p': [myPk],
               '#t': const ['group'],
@@ -432,12 +435,17 @@ class MyGroupsNotifier extends Notifier<GroupMentionScope> {
         ),
       ).wait;
       if (disposed()) return;
+      // The earliest join since the last leave: the relay also sends a join
+      // notice when an admin re-adds someone already in the group, which
+      // must not move the time mentions count from.
       final joinedAt = <String, int>{};
-      for (final notice in notices) {
+      for (final notice in [...notices]..sort(_noticeOrder)) {
         final id = notice.channelId;
         if (id == null) continue;
-        if (notice.createdAt > (joinedAt[id] ?? -1)) {
-          joinedAt[id] = notice.createdAt;
+        if (notice.kind == EventKind.memberRemovedNotification) {
+          joinedAt.remove(id);
+        } else if (notice.kind == EventKind.memberAddedNotification) {
+          joinedAt.putIfAbsent(id, () => notice.createdAt);
         }
       }
       final base = <String, int?>{};
@@ -456,6 +464,12 @@ class MyGroupsNotifier extends Notifier<GroupMentionScope> {
     }
   }
 
+  /// Oldest first; at the same second a leave before a join.
+  static int _noticeOrder(NostrEvent a, NostrEvent b) {
+    final time = a.createdAt.compareTo(b.createdAt);
+    return time != 0 ? time : b.kind.compareTo(a.kind);
+  }
+
   static bool _listsMember(NostrEvent roster, String myPk) => roster.tags.any(
     (tag) => tag.length >= 2 && tag[0] == 'p' && tag[1].toLowerCase() == myPk,
   );
@@ -465,13 +479,12 @@ class MyGroupsNotifier extends Notifier<GroupMentionScope> {
     List<NostrEvent> notices,
   ) {
     final next = Map<String, int?>.of(base);
-    for (final notice in [
-      ...notices,
-    ]..sort((a, b) => a.createdAt.compareTo(b.createdAt))) {
+    for (final notice in [...notices]..sort(_noticeOrder)) {
       final id = notice.channelId;
       if (id == null) continue;
       if (notice.kind == EventKind.memberAddedNotification) {
-        next[id] = notice.createdAt;
+        // A re-add while already in the group keeps the join time.
+        if (!next.containsKey(id)) next[id] = notice.createdAt;
       } else if (notice.kind == EventKind.memberRemovedNotification) {
         next.remove(id);
       }

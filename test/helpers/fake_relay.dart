@@ -534,7 +534,14 @@ class FakeRelay {
         ? _threadPage(filters.single)
         : filters.length == 1 && filters.single['resolve_thread_roots'] == true
         ? _threadRoots(filters.single)
-        : _query(filters);
+        : _query([
+            // Only a WebSocket REQ understands the live-mentions marker
+            // (NIP-LM); over HTTP it is an ordinary `#t` that matches nothing.
+            for (final filter in filters)
+              if (!((filter['#t'] as List?)?.contains('buzz:mentions') ??
+                  false))
+                filter,
+          ]);
     if (events == null) return http.Response('unanswerable', 501);
     return http.Response(jsonEncode([for (final e in events) e.toJson()]), 200);
   }
