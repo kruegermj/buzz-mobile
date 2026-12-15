@@ -294,6 +294,11 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     ended.complete();
   }
 
+  /// The current connection and background stint, which a list read is
+  /// stamped with.
+  (int, int) get _listReadMark =>
+      (_connections, _lifecycleRef.read(relaySessionProvider.notifier).pauses);
+
   /// Whether a fetchFresh read is in flight on the current connection.
   bool get _freshReadRunning =>
       _freshRead != null && _freshReadConnection == _connections;
@@ -325,6 +330,7 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     _backgroundRefreshConnection = connection;
     Future<void> read() =>
         _needsSnapshotRevalidation ? refresh() : _readListInBackground();
+    _listReadOn = _listReadMark;
     try {
       await (runRead == null ? read() : run.start(runRead, read));
     } finally {
@@ -623,10 +629,6 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
   /// Whether a list is loaded, read or restored from the saved copy.
   bool get hasList => _hasLoaded || _hasCachedSnapshot;
 
-  /// How many times the session has connected. Background work notes it
-  /// before connecting, for [settleListForBackgroundWork].
-  int get connections => _connections;
-
   /// Starts telling the list read a background run starts, and the unread
   /// catch-up that read starts, apart from reads the app starts itself.
   void beginBackgroundRun() => _refreshCoordinator.backgroundRun.begin();
@@ -647,11 +649,13 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
     run.end();
   }
 
-  /// Reads the list once over a socket that stayed open since background work
-  /// noted [connectionsBefore]: what that connection settled may be out of
-  /// date. A new connection read it on connect. A fetchFresh read already
-  /// running on the socket, as Quick Send's DM open starts, is joined instead:
-  /// a new read would retire it.
+  /// Reads the list once, unless a read already started on the current
+  /// connection since the app went to the background. A launch in the
+  /// background does that on its own connect, and a new connection reads on
+  /// connect. A socket that stayed open from before the app left may be out
+  /// of date, so it is read again. A fetchFresh read already running on the
+  /// socket, as Quick Send's DM open starts, is joined instead: a new read
+  /// would retire it.
   ///
   /// Then waits for the running list reads to end, and returns whether the
   /// list is current: every change read and no revalidation pending. A read
@@ -660,8 +664,7 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
   ///
   /// Once this returns true, [waitForUnreadCatchUp] waits for the catch-up
   /// that read started.
-  Future<bool> settleListForBackgroundWork(
-    int connectionsBefore, {
+  Future<bool> settleListForBackgroundWork({
     required bool Function() stopped,
   }) async {
     final ref = _lifecycleRef;
@@ -669,7 +672,7 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
         ref.read(relaySessionProvider).status != SessionStatus.connected) {
       return false;
     }
-    if (_connections <= connectionsBefore && !_freshReadRunning) {
+    if (_listReadOn != _listReadMark && !_freshReadRunning) {
       _channelListChanges++;
       unawaited(_refreshInBackground(queueIfBusy: true, forRun: true));
     }

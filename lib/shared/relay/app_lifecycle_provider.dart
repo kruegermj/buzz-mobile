@@ -12,11 +12,6 @@ class AppLifecycleNotifier extends Notifier<AppLifecycleState> {
   AppLifecycleListener? _listener;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
 
-  /// Whether the app has been in the foreground since this was built. A
-  /// launch in the background that never opened has not.
-  bool get beenInForeground => _beenInForeground;
-  bool _beenInForeground = false;
-
   @override
   AppLifecycleState build() {
     _listener = AppLifecycleListener(onStateChange: _onStateChange);
@@ -55,10 +50,7 @@ class AppLifecycleNotifier extends Notifier<AppLifecycleState> {
     // starts in a background state, and no later event reports it. The
     // platform tells the binding its initial state; it is null only before
     // the platform has reported one, as in tests.
-    final initial =
-        WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
-    if (initial == AppLifecycleState.resumed) _beenInForeground = true;
-    return initial;
+    return WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed;
   }
 
   void _onStateChange(AppLifecycleState newState) {
@@ -70,7 +62,6 @@ class AppLifecycleNotifier extends Notifier<AppLifecycleState> {
       // before the session does.
       Future.microtask(() {
         if (!ref.mounted || !isSettledResume()) return;
-        _beenInForeground = true;
         state = AppLifecycleState.resumed;
         ref.read(relaySessionProvider.notifier).onAppResumed();
       });

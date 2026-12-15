@@ -5,7 +5,6 @@ import 'package:buzz/features/age_gate/age_signal_provider.dart';
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_unread.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
-import 'package:buzz/features/channels/unread_badge/unread_badge_provider.dart';
 import 'package:buzz/features/profile/profile_provider.dart';
 import 'package:buzz/shared/background_refresh/background_refresh.dart';
 import 'package:buzz/shared/background_refresh/background_refresh_provider.dart';
@@ -1709,119 +1708,6 @@ void main() {
       final channels = container.listen(channelsProvider, (_, _) {});
       async.elapse(const Duration(milliseconds: 300));
       expect(channels.read().value?.map((c) => c.name), ['general']);
-    });
-  });
-
-  test('a background refresh on a launch in the background skips even once '
-      'the icon badge restored the saved list, and opening Buzz makes the next '
-      'one run', () async {
-    SharedPreferences.setMockInitialValues({});
-    final prefs = await SharedPreferences.getInstance();
-    final relay = FakeRelay();
-    void addChannel(String id, String name) => relay.seed([
-      relay.sign(
-        kind: 39002,
-        tags: [
-          ['d', id],
-          ['p', relay.pubkey],
-        ],
-      ),
-      relay.sign(
-        kind: 39000,
-        tags: [
-          ['d', id],
-          ['name', name],
-          ['t', 'stream'],
-          ['public'],
-        ],
-      ),
-    ]);
-    addChannel(_channel, 'general');
-    // Buzz loaded the list in an earlier process.
-    final storage = ChannelListSnapshotStorage(prefs);
-    await storage.write(
-      storage.capture(relay.pubkey, 'https://relay.test'),
-      ChannelListSnapshot(
-        channels: [
-          Channel(
-            id: _channel,
-            name: 'general',
-            channelType: 'stream',
-            visibility: 'open',
-            description: '',
-            createdBy: relay.pubkey,
-            createdAt: DateTime.utc(2026),
-            memberCount: 1,
-            isMember: true,
-          ).toJson(),
-        ],
-        hiddenDmIds: {},
-      ),
-    );
-    fakeAsync((async) {
-      void lifecycle(AppLifecycleState state) =>
-          binding.handleAppLifecycleStateChanged(state);
-      int membershipReads() => relay.queries
-          .expand((filters) => filters)
-          .where(
-            (f) =>
-                f.containsKey('#p') &&
-                f['kinds'].contains(39002) &&
-                f['until'] == null,
-          )
-          .length;
-      // iOS launches Buzz in the background for the refresh.
-      lifecycle(AppLifecycleState.inactive);
-      lifecycle(AppLifecycleState.hidden);
-      lifecycle(AppLifecycleState.paused);
-      addTearDown(() => lifecycle(AppLifecycleState.resumed));
-      final container = ProviderContainer(
-        overrides: [
-          ...relay.overrides,
-          savedPrefsProvider.overrideWithValue(prefs),
-          ageSignalProvider.overrideWith(_AgeSignal.new),
-          activeCommunityProvider.overrideWith((ref) async => null),
-        ],
-      );
-      addTearDown(container.dispose);
-      // What the app starts with no frame: the session, and the icon badge,
-      // which reads the channel list and so restores the saved copy.
-      container.listen(relaySessionProvider, (_, _) {});
-      container.listen(unreadBadgeProvider, (_, _) {});
-      final background = container.read(backgroundRefreshRunProvider);
-      async.elapse(const Duration(milliseconds: 50));
-      expect(container.read(channelsProvider.notifier).hasList, isTrue);
-
-      BackgroundRefreshOutcome? outcome;
-      void runRefresh() {
-        outcome = null;
-        unawaited(background.run().then((value) => outcome = value));
-        async.elapse(const Duration(milliseconds: 250));
-      }
-
-      runRefresh();
-      expect(outcome, BackgroundRefreshOutcome.signedOut);
-      // Only the launch's own connect and list read.
-      async.elapse(const Duration(seconds: 2));
-      expect(relay.sockets, hasLength(1));
-      expect(membershipReads(), 1);
-
-      // Once Buzz has been opened, a refresh after it is left runs.
-      lifecycle(AppLifecycleState.hidden);
-      lifecycle(AppLifecycleState.inactive);
-      lifecycle(AppLifecycleState.resumed);
-      async.elapse(const Duration(milliseconds: 300));
-      lifecycle(AppLifecycleState.inactive);
-      lifecycle(AppLifecycleState.hidden);
-      lifecycle(AppLifecycleState.paused);
-      async.elapse(const Duration(minutes: 3));
-      addChannel(_added, 'added');
-      runRefresh();
-      expect(outcome, BackgroundRefreshOutcome.completed);
-      expect(
-        container.read(channelsProvider).requireValue.map((c) => c.name),
-        unorderedEquals(['general', 'added']),
-      );
     });
   });
 

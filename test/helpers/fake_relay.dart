@@ -7,6 +7,7 @@ import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/relay/read_state_snapshot.dart';
 import 'package:buzz/shared/relay/relay_query_response.dart';
 import 'package:clock/clock.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/misc.dart';
 import 'package:http/http.dart' as http;
@@ -32,12 +33,18 @@ class FakeRelay {
   ///
   /// [keys] signs the app user in as an existing identity, so a second relay
   /// can stand in for the same account after a restart.
+  ///
+  /// [lifecycleState] is what the session reads when it is built, as the app
+  /// reads the binding's: a session built while it says the app is in the
+  /// background starts in the background.
   FakeRelay({
     DateTime Function()? now,
     Duration Function()? elapsed,
     nostr.Keys? keys,
+    AppLifecycleState? Function()? lifecycleState,
   }) : _now = now,
        _elapsed = elapsed,
+       _lifecycleState = lifecycleState,
        keys = keys ?? nostr.Keys.generate() {
     addTearDown(() {
       expect(unanswerable, isEmpty, reason: 'requests FakeRelay cannot answer');
@@ -68,6 +75,7 @@ class FakeRelay {
   bool Function(Map<String, dynamic> filter)? _queryHoldMatch;
   final DateTime Function()? _now;
   final Duration Function()? _elapsed;
+  final AppLifecycleState? Function()? _lifecycleState;
 
   String get pubkey => keys.public;
 
@@ -86,12 +94,16 @@ class FakeRelay {
         _elapsed ??
         () => Duration(microseconds: clock.now().microsecondsSinceEpoch),
     random: _MidpointRandom(),
+    lifecycleState: _lifecycleState ?? () => null,
   );
 
-  List<Override> get overrides => [
+  List<Override> get overrides => overridesWith();
+
+  /// [overrides], with [auth] in place of the signed-in user.
+  List<Override> overridesWith({AuthNotifier Function()? auth}) => [
     relaySessionProvider.overrideWith(() => session),
     relayConfigProvider.overrideWith(() => _FixedRelayConfig(keys.nsec)),
-    authProvider.overrideWith(_SignedInAuth.new),
+    authProvider.overrideWith(auth ?? _SignedInAuth.new),
   ];
 
   /// Answers the next REQ with a filter [match] accepts with CLOSED [message]

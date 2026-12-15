@@ -94,16 +94,21 @@ extension _RelaySessionBackgroundWork on RelaySessionNotifier {
   /// can publish. Returns whether it can, and calls [onConnect] when it opens
   /// the connection itself. Hold the session with
   /// [_holdForBackgroundWork] first, or the grace period may disconnect it.
+  ///
+  /// Joins a connect that is under way instead of adding one. A session built
+  /// a moment ago, as at a launch in the background, queues its own connect,
+  /// so this lets that run before it looks.
   Future<bool> _connectForBackgroundWork(
     Duration timeout,
-    SessionStatus status,
+    SessionStatus Function() status,
     Ref ref,
     void Function()? onConnect,
   ) async {
+    await Future<void>.value();
     if (_socketConnected) return true;
     if (_paused ||
         _reconnectTimer?.isActive == true ||
-        status == SessionStatus.disconnected) {
+        status() == SessionStatus.disconnected) {
       _paused = false;
       _endNetworkReconnect();
       _reconnectTimer?.cancel();

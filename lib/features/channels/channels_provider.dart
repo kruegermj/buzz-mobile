@@ -150,6 +150,8 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   // The newest fetchFresh read in flight, and the connection it started on.
   Object? _freshRead;
   int? _freshReadConnection;
+  // The connection and background stint the latest list read started on.
+  (int, int)? _listReadOn;
   // Completes when a background or fetchFresh list read ends, then is
   // replaced.
   var _listReadEnded = Completer<void>();
@@ -250,6 +252,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     _backgroundRefreshConnection = null;
     _backgroundRefreshQueued = false;
     _freshRead = null;
+    _listReadOn = null;
     _endListRead();
     _refreshCoordinator.retireInFlight();
     final relayBaseUrl = ref.watch(relayConfigProvider).baseUrl;
@@ -1032,6 +1035,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     // start one that would retire it.
     final read = _freshRead = Object();
     _freshReadConnection = _connections;
+    _listReadOn = _listReadMark;
     try {
       final channels = await _fetch(
         subscribeLive: true,

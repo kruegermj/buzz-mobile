@@ -125,17 +125,13 @@ void _unreadReadinessCases() {
 
       // Unread history settled on the previous connection says nothing about
       // posts sent while the socket was down, even when the list is unchanged.
-      final connectionsBefore = notifier.connections;
       session.setStatus(SessionStatus.reconnecting);
       session.pauseNextUnreadCatchUpQuery();
       final catchingUp = session.nextUnreadCatchUpQueryStarted;
       final memberships = session.membershipRequestCount;
       session.setStatus(SessionStatus.connected);
       expect(
-        await notifier.settleListForBackgroundWork(
-          connectionsBefore,
-          stopped: () => false,
-        ),
+        await notifier.settleListForBackgroundWork(stopped: () => false),
         isTrue,
       );
       expect(session.membershipRequestCount, greaterThan(memberships));
@@ -159,14 +155,15 @@ void _unreadReadinessCases() {
     final notifier = container.read(channelsProvider.notifier);
     await notifier.waitForUnreadCatchUp();
 
+    // The app left with the socket open, so what the connection settled
+    // while it was in the foreground may be out of date.
+    session.onAppPaused();
+    addTearDown(session.onAppResumed);
     final memberships = session.membershipRequestCount;
     session.pauseNextUnreadCatchUpQuery();
     final catchingUp = session.nextUnreadCatchUpQueryStarted;
     expect(
-      await notifier.settleListForBackgroundWork(
-        notifier.connections,
-        stopped: () => false,
-      ),
+      await notifier.settleListForBackgroundWork(stopped: () => false),
       isTrue,
     );
     expect(session.membershipRequestCount, greaterThan(memberships));
@@ -179,12 +176,10 @@ void _unreadReadinessCases() {
     await landing;
 
     // A read that fails reports it, so the refresh is not called complete.
+    session.onAppPaused();
     session.membershipFailures = 1;
     expect(
-      await notifier.settleListForBackgroundWork(
-        notifier.connections,
-        stopped: () => false,
-      ),
+      await notifier.settleListForBackgroundWork(stopped: () => false),
       isFalse,
     );
   });
