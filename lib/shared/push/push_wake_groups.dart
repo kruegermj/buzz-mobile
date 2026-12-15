@@ -4,7 +4,7 @@ import 'push_wake_eligibility.dart';
 
 /// Most of the viewer's group join and leave notices one wake reads. A
 /// group whose last notice is older is not known to the wake.
-const pushWakeMaxGroupNotices = 200;
+const pushWakeMaxGroupNotices = 500;
 
 /// Most groups one wake reads metadata or members for.
 const pushWakeMaxGroups = 100;
@@ -55,28 +55,17 @@ class PushWakeGroups {
         event.createdAt >= joined[tag[1]]!,
   );
 
-  /// These groups with [mentionable] set from the [trusted] metadata in
-  /// [events].
+  /// These groups with [mentionable] set from the metadata in [events].
   PushWakeGroups withMetadata(
     Iterable<NostrEvent> events,
-    bool Function(NostrEvent event) trusted,
-  ) {
-    final newest = <String, NostrEvent>{};
-    for (final event in events) {
-      if (event.kind != 39000 || !trusted(event)) continue;
-      final id = event.getTagValue('d');
-      if (id == null || !joined.containsKey(id)) continue;
-      final seen = newest[id];
-      if (seen == null || event.createdAt > seen.createdAt) newest[id] = event;
-    }
-    return PushWakeGroups(
-      joined: joined,
-      mentionable: {
-        for (final MapEntry(key: id, value: event) in newest.entries)
-          if (_mentionable(event)) id,
-      },
-    );
-  }
+    PushWakeGroupAuthority authority,
+  ) => PushWakeGroups(
+    joined: joined,
+    mentionable: pushWakeMentionableGroups(
+      events,
+      authority,
+    ).intersection(joined.keys.toSet()),
+  );
 }
 
 /// The read that says which groups the viewer is in: its group join and
@@ -91,31 +80,76 @@ Map<String, dynamic> pushWakeGroupNoticeFilter(String mine) => {
   'limit': pushWakeMaxGroupNotices,
 };
 
+/// Who group state must come from: the relay's [key], and a valid
+/// signature, checked only on the records that decide something.
+class PushWakeGroupAuthority {
+  final String key;
+  final bool Function(NostrEvent event) verify;
+
+  const PushWakeGroupAuthority(this.key, this.verify);
+
+  bool signs(NostrEvent event) => event.pubkey.toLowerCase() == key;
+}
+
 /// The viewer's groups in [events], the answer to
-/// [pushWakeGroupNoticeFilter]: each group whose newest [trusted] notice is
-/// a join, with that join's time.
+/// [pushWakeGroupNoticeFilter]: each group it is in, with the time it joined
+/// since it last left. A join notice for someone already in the group (a
+/// re-add) doesn't move that time.
 PushWakeGroups pushWakeGroupsFromNotices(
   Iterable<NostrEvent> events,
-  bool Function(NostrEvent event) trusted,
+  PushWakeGroupAuthority authority,
 ) {
-  final newest = <String, NostrEvent>{};
-  for (final event in events) {
-    if (event.kind != EventKind.memberAddedNotification &&
-        event.kind != EventKind.memberRemovedNotification) {
-      continue;
+  final notices = [
+    for (final event in events)
+      if ((event.kind == EventKind.memberAddedNotification ||
+              event.kind == EventKind.memberRemovedNotification) &&
+          event.channelId != null &&
+          authority.signs(event))
+        event,
+  ]..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  final joinedBy = <String, NostrEvent>{};
+  final left = <String>{};
+  for (final notice in notices) {
+    final id = notice.channelId!;
+    if (notice.kind == EventKind.memberRemovedNotification) {
+      joinedBy.remove(id);
+      left.add(id);
+    } else if (!joinedBy.containsKey(id)) {
+      joinedBy[id] = notice;
     }
-    final id = event.channelId;
-    if (id == null || !trusted(event)) continue;
-    final seen = newest[id];
-    if (seen == null || event.createdAt >= seen.createdAt) newest[id] = event;
   }
   return PushWakeGroups(
     joined: {
-      for (final MapEntry(key: id, value: event) in newest.entries)
-        if (event.kind == EventKind.memberAddedNotification)
-          id: event.createdAt,
+      for (final MapEntry(key: id, value: notice) in joinedBy.entries)
+        if (authority.verify(notice)) id: notice.createdAt,
     },
   );
+}
+
+/// The groups in [events] (kind 39000) that are mentionable now, from each
+/// group's newest metadata.
+Set<String> pushWakeMentionableGroups(
+  Iterable<NostrEvent> events,
+  PushWakeGroupAuthority authority,
+) {
+  final newest = _newestBy(
+    events.where((event) => event.kind == 39000 && authority.signs(event)),
+  );
+  return {
+    for (final MapEntry(key: id, value: event) in newest.entries)
+      if (_mentionable(event) && authority.verify(event)) id,
+  };
+}
+
+Map<String, NostrEvent> _newestBy(Iterable<NostrEvent> events) {
+  final newest = <String, NostrEvent>{};
+  for (final event in events) {
+    final id = event.getTagValue('d');
+    if (id == null) continue;
+    final seen = newest[id];
+    if (seen == null || event.createdAt > seen.createdAt) newest[id] = event;
+  }
+  return newest;
 }
 
 /// The viewer's groups a wake reads metadata and mentions for: at most
@@ -213,64 +247,84 @@ Set<String> pushWakeMentionedGroups(Iterable<NostrEvent> events) => {
       if (tag.length >= 2 && tag[0] == 'g' && tag[1].isNotEmpty) tag[1],
 };
 
-/// The read of the members of [ids] (at most [pushWakeMaxGroups]).
-Map<String, dynamic> pushWakeGroupMembersFilter(Iterable<String> ids) {
+/// The read of the metadata and members of [ids] (at most
+/// [pushWakeMaxGroups]): which of them count, and who is in them.
+List<Map<String, dynamic>> pushWakeGroupReachFilters(Iterable<String> ids) {
   final list = (ids.toList()..sort()).take(pushWakeMaxGroups).toList();
-  return {
-    'kinds': [39002],
-    '#d': list,
-    '#t': ['group'],
-    'limit': list.length,
-  };
+  return [
+    for (final kind in [39000, 39002])
+      {
+        'kinds': [kind],
+        '#d': list,
+        '#t': ['group'],
+        'limit': list.length,
+      },
+  ];
 }
 
-/// Each group's members in [events], from its newest [trusted] roster.
-Map<String, Set<String>> pushWakeGroupMembers(
+/// Who the groups a message names reach, the answer to
+/// [pushWakeGroupReachFilters]: which are mentionable now, and the members
+/// of those whose roster was read.
+typedef PushWakeGroupReach = ({
+  Set<String> mentionable,
+  Map<String, Set<String>> members,
+});
+
+PushWakeGroupReach pushWakeGroupReach(
   Iterable<NostrEvent> events,
-  bool Function(NostrEvent event) trusted,
+  PushWakeGroupAuthority authority,
 ) {
-  final newest = <String, NostrEvent>{};
-  for (final event in events) {
-    if (event.kind != 39002) continue;
-    final id = event.getTagValue('d');
-    if (id == null || !trusted(event)) continue;
-    final seen = newest[id];
-    if (seen == null || event.createdAt > seen.createdAt) newest[id] = event;
-  }
-  return {
-    for (final MapEntry(key: id, value: roster) in newest.entries)
-      id: {
-        for (final tag in roster.tags)
-          if (tag.length >= 2 && tag[0] == 'p') tag[1].toLowerCase(),
-      },
-  };
+  final mentionable = pushWakeMentionableGroups(events, authority);
+  final rosters = _newestBy(
+    events.where(
+      (event) =>
+          event.kind == 39002 &&
+          authority.signs(event) &&
+          mentionable.contains(event.getTagValue('d')),
+    ),
+  );
+  return (
+    mentionable: mentionable,
+    members: {
+      for (final MapEntry(key: id, value: roster) in rosters.entries)
+        if (authority.verify(roster))
+          id: {
+            for (final tag in roster.tags)
+              if (tag.length >= 2 && tag[0] == 'p') tag[1].toLowerCase(),
+          },
+    },
+  );
 }
 
 /// Whether [event] reaches no more people than [subscription] allows: its
-/// `p` tags and every member of each group it names, each once, as the relay
-/// counts them against `p_tags_max`. A group whose members aren't in
-/// [members] couldn't be read; its message counts as over any limit, as a
-/// roster too big to read is past any limit anyway.
+/// `p` tags and every member of each mentionable group it names, each once,
+/// as the relay counts them against `p_tags_max`; a group that isn't
+/// mentionable now reaches nobody. [reach] is null when it couldn't be read.
+/// A group whose reach is unknown counts as within the limit when [unknown]
+/// is true (a message the lease also matched by its `p` tags, which showed
+/// before group mentions) and as over it otherwise.
 bool pushWakeWithinReach(
   BuzzPushSubscription subscription,
   NostrEvent event,
-  Map<String, Set<String>> members,
-) {
+  PushWakeGroupReach? reach, {
+  required bool unknown,
+}) {
   final maximum = subscription.suppress?.pTagsMax;
   if (maximum == null) return true;
-  final groups = [
+  final groups = {
     for (final tag in event.tags)
       if (tag.length >= 2 && tag[0] == 'g') tag[1],
-  ];
+  };
   if (groups.isEmpty) return true;
+  if (reach == null) return unknown;
   final reached = <String>{
     for (final tag in event.tags)
       if (tag.length >= 2 && tag[0] == 'p') tag[1].toLowerCase(),
   };
-  for (final id in groups) {
-    final group = members[id];
-    if (group == null) return false;
-    reached.addAll(group);
+  for (final id in groups.where(reach.mentionable.contains)) {
+    final members = reach.members[id];
+    if (members == null) return unknown;
+    reached.addAll(members);
   }
   return reached.length <= maximum;
 }

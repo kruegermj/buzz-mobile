@@ -183,6 +183,31 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     XCTAssertFalse(bodies.contains { $0.contains("323e4567") && $0.contains("#g") })
   }
 
+  func testWithoutTheRelayKeyGroupStateIsNotRead() throws {
+    let lock = NSLock()
+    var bodies: [String] = []
+    URLProtocolStub.handler = { request in
+      lock.lock()
+      bodies.append(String(decoding: Self.body(of: request), as: UTF8.self))
+      lock.unlock()
+      return Self.response(request, status: 200, data: Data("[]".utf8))
+    }
+    let community = PushLeaseCommunity(
+      id: "community-id", name: "Community", relayUrl: "https://relay.example",
+      relayMetadataPubkey: nil, pubkey: Self.ownPubkey,
+      policies: [
+        PushResolutionPolicy(
+          filter: PushLeaseFilter(kinds: [9], pTags: [Self.ownPubkey]),
+          suppress: PushLeaseSuppression(pTagsMax: 20))
+      ],
+      notificationSessionID: "test-session")
+    XCTAssertNil(resolve(makeResolver(communitiesData: try snapshotData([community]))))
+    lock.lock()
+    defer { lock.unlock() }
+    XCTAssertEqual(bodies.count, 1)
+    XCTAssertFalse(bodies.contains { $0.contains("44100") })
+  }
+
   func testResolveReturnsNilForNon2xxRelayResponse() throws {
     URLProtocolStub.handler = { request in
       Self.response(request, status: 503, data: Data())

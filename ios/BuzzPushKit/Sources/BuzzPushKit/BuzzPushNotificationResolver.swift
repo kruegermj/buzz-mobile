@@ -198,10 +198,12 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     }
     // A mention lease could have been woken by a group mention, which tags the
     // viewer's group (`g`) instead of the viewer: the first request also reads
-    // the viewer's group notices (see PushWakeGroups).
-    let readsGroups = community.policies.contains {
-      PushWakeGroups.isMentionLease($0, mine: mine)
-    }
+    // the viewer's group notices (see PushWakeGroups). Group state counts only
+    // when the relay signed it, so without the relay's key there are no groups.
+    let authority = community.relayMetadataPubkey.map { PushWakeGroupAuthority(key: $0) }
+    let readsGroups =
+      authority != nil
+      && community.policies.contains { PushWakeGroups.isMentionLease($0, mine: mine) }
     guard
       !community.policies.isEmpty,
       let relayURL = community.relayURL,
@@ -232,11 +234,6 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
         completion([], assertion)
         return
       }
-      // Group state routes a message only when the relay signed it.
-      let authority = community.relayMetadataPubkey?.lowercased()
-      let trusted: (VerifiedNostrEvent) -> Bool = { event in
-        (authority == nil || event.pubkey.lowercased() == authority) && event.hasValidIDAndSignature()
-      }
       // Each later read is short and not retried, so the messages already
       // found still show inside the extension's time.
       func read(_ filters: [[String: Any]], then: @escaping ([VerifiedNostrEvent]?) -> Void) {
@@ -260,33 +257,39 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
                   && groups.matches(event: event, policy: policy))
             }
         }
-        func select(_ members: [String: Set<String>]) {
+        func select(_ reach: PushWakeGroups.Reach?) {
           completion(
             Self.messages(
               events: candidates.filter { event in
                 community.policies.contains { policy in
-                  (PushLeaseMatcher.matches(event: event, policy: policy)
+                  let byP = PushLeaseMatcher.matches(event: event, policy: policy)
+                  return
+                    (byP
                     || (PushWakeGroups.isMentionLease(policy, mine: mine)
                       && groups.matches(event: event, policy: policy)))
-                    && PushWakeGroups.withinReach(event, policy: policy, members: members)
+                    && PushWakeGroups.withinReach(
+                      event, policy: policy, reach: reach, unknown: byP)
                 }
               },
               community: community
             ), assertion)
         }
-        // A message that names groups reaches their members too, and a lease's
-        // `p_tags_max` counts them all, as the relay does: their rosters are read
-        // once, for just those groups. One that can't be read counts as over.
+        // A message that names groups reaches the members of those that are
+        // mentionable now, and a lease's `p_tags_max` counts them all, as the
+        // relay does: their metadata and rosters are read once, for just those
+        // groups.
         let named = PushWakeGroups.mentionedGroups(candidates)
-        guard !named.isEmpty, community.policies.contains(where: { $0.suppress != nil }) else {
-          select([:])
+        guard !named.isEmpty, let authority,
+          community.policies.contains(where: { $0.suppress != nil })
+        else {
+          select(nil)
           return
         }
-        read([PushWakeGroups.membersFilter(named)]) { rosters in
-          select(PushWakeGroups.members(rosters ?? [], trusted: trusted))
+        read(PushWakeGroups.reachFilters(named)) { events in
+          select(events.map { PushWakeGroups.reach($0, authority: authority) })
         }
       }
-      let joined = readsGroups ? PushWakeGroups(notices: events, trusted: trusted) : .none
+      let joined = authority.map { PushWakeGroups(notices: events, authority: $0) } ?? .none
       guard joined.hasCandidates else {
         finish(events, .none)
         return
@@ -302,7 +305,7 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
           finish(events, .none)
           return
         }
-        finish(events + more, joined.withMetadata(more, trusted: trusted))
+        finish(events + more, authority.map { joined.withMetadata(more, authority: $0) } ?? .none)
       }
     }
   }

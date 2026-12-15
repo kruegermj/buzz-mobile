@@ -521,19 +521,24 @@ Future<void> _resolveCommunity(
   // A read that fails or hasn't finished means no key, so the channel title
   // falls back and the sender names don't depend on it.
   String? relayKey;
-  if (relayMetadataKey != null) {
-    unawaited(
-      Future.sync(() => relayMetadataKey(community)).then<void>(
-        (key) => relayKey = key?.toLowerCase(),
-        onError: (Object _) {},
-      ),
-    );
+  final relayKeyRead = relayMetadataKey == null
+      ? Future<void>.value()
+      : Future.sync(() => relayMetadataKey(community)).then<void>(
+          (key) => relayKey = key?.toLowerCase(),
+          onError: (Object _) {},
+        );
+  // Group state routes a message only when the relay signed it, so groups
+  // are used only once the relay's key is known: the group steps wait for it
+  // briefly, and without it the wake reads as it did before group mentions.
+  Future<PushWakeGroupAuthority?> groupAuthority() async {
+    if (relayKey == null) {
+      await relayKeyRead.timeout(const Duration(seconds: 2), onTimeout: () {});
+    }
+    final key = relayKey;
+    return key == null
+        ? null
+        : PushWakeGroupAuthority(key, _hasValidIdAndSignature);
   }
-  // Group state routes a message only when the relay signed it: a verified
-  // signature, and the relay's key once it is known.
-  bool trusted(NostrEvent event) =>
-      (relayKey == null || event.pubkey.toLowerCase() == relayKey) &&
-      _hasValidIdAndSignature(event);
 
   // What the fetch reads: each subscription's own filter and, once the
   // viewer's groups are known, each mention lease's filter over those groups
@@ -592,9 +597,9 @@ Future<void> _resolveCommunity(
           if (metadata) pushWakeGroupMetadataFilter(groups),
         ], timeout: timeouts.request);
       } on Object catch (error) {
-        // Group reads never cost the messages: a page too big to take drops
-        // them first, and is then asked for again with half the events.
-        if (error is RelayResponseTooLarge && (notices || metadata)) {
+        // Group reads never cost the messages: a page that fails with them,
+        // too big to take or otherwise, is asked for again without them.
+        if (notices || metadata) {
           readGroupNotices = false;
           readGroupMetadata = false;
           continue;
@@ -610,11 +615,23 @@ Future<void> _resolveCommunity(
         return (events: found.values.toList(), complete: false);
       }
       if (metadata) {
-        groups = groups.withMetadata(page, trusted);
+        final authority = await groupAuthority();
+        groups = authority == null
+            ? PushWakeGroups.none
+            : groups.withMetadata(page, authority);
         readGroupMetadata = false;
       }
       if (notices) {
-        groups = pushWakeGroupsFromNotices(page, trusted);
+        // Waits for the relay's key only when there are notices to judge.
+        final any = page.any(
+          (event) =>
+              event.kind == EventKind.memberAddedNotification ||
+              event.kind == EventKind.memberRemovedNotification,
+        );
+        final authority = any ? await groupAuthority() : null;
+        groups = authority == null
+            ? PushWakeGroups.none
+            : pushWakeGroupsFromNotices(page, authority);
         // The next page reads which of them are mentionable, and each mention
         // lease's messages that name them.
         readGroupMetadata = groups.hasCandidates;
@@ -688,10 +705,10 @@ Future<void> _resolveCommunity(
     }
     candidates.add((event: event, matching: matching));
   }
-  // A message that names groups reaches their members too, and a lease's
-  // `p_tags_max` counts them all, as the relay does: their rosters are read
-  // once, for just those groups. One that can't be read counts as over.
-  var members = const <String, Set<String>>{};
+  // A message that names groups reaches the members of those that are
+  // mentionable now, and a lease's `p_tags_max` counts them all, as the relay
+  // does: their metadata and rosters are read once, for just those groups.
+  PushWakeGroupReach? reach;
   final named = pushWakeMentionedGroups([
     for (final candidate in candidates)
       if (candidate.matching.any((s) => s.suppress?.pTagsMax != null))
@@ -699,21 +716,31 @@ Future<void> _resolveCommunity(
   ]);
   if (named.isNotEmpty && !run.expired(timeouts)) {
     try {
-      members = pushWakeGroupMembers(
-        await query([
-          pushWakeGroupMembersFilter(named),
-        ], timeout: timeouts.request),
-        trusted,
-      );
+      final authority = await groupAuthority();
+      if (authority != null) {
+        reach = pushWakeGroupReach(
+          await query(
+            pushWakeGroupReachFilters(named),
+            timeout: timeouts.request,
+          ),
+          authority,
+        );
+      }
     } on Object {
-      // Left unread: those messages count as over the limit.
+      // Unread: see [pushWakeWithinReach].
     }
   }
   final selected = <({NostrEvent event, PushWakeCategory category})>[];
   for (final (:event, :matching) in candidates) {
     final within = [
       for (final subscription in matching)
-        if (pushWakeWithinReach(subscription, event, members)) subscription,
+        if (pushWakeWithinReach(
+          subscription,
+          event,
+          reach,
+          unknown: pushSubscriptionMatches(subscription, event),
+        ))
+          subscription,
     ];
     if (within.isEmpty) continue;
     selected.add((

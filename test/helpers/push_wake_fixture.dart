@@ -193,8 +193,8 @@ class FakePushRelay {
   void mute(FakeChannel channel) => _muted.add(channel.id);
 
   /// A group with its relay-signed metadata and roster. The app user is in
-  /// it when [joinedAt] is given (its join notice is then), and leaves it at
-  /// [leftAt]. [mentionable] groups carry the relay's `["t", "mentionable"]`
+  /// it when [joinedAt] is given (its join notice is then), is added again
+  /// at [readdedAt] while still in it, and leaves it at [leftAt]. [mentionable] groups carry the relay's `["t", "mentionable"]`
   /// label and bare `["mentionable"]` flag; a [labelOnly] one carries the
   /// label alone, as an older channel may.
   String group(
@@ -202,6 +202,7 @@ class FakePushRelay {
     bool mentionable = true,
     bool labelOnly = false,
     DateTime? joinedAt,
+    DateTime? readdedAt,
     DateTime? leftAt,
     List<String> others = const [],
   }) {
@@ -249,6 +250,17 @@ class FakePushRelay {
           content: '',
           author: relayKey,
           createdAt: seconds(joinedAt),
+        ),
+      );
+    }
+    if (readdedAt != null) {
+      events.add(
+        _sign(
+          kind: EventKind.memberAddedNotification,
+          tags: notice(),
+          content: '',
+          author: relayKey,
+          createdAt: seconds(readdedAt),
         ),
       );
     }

@@ -15,9 +15,27 @@ import Foundation
 /// in and since when (`joined`); those groups' metadata says which are
 /// mentionable (`mentionable`); and for the group-tagged messages a wake
 /// found, the groups' members count who each message reaches.
+/// Who group state must come from: the relay's key, and a valid signature,
+/// checked only on the records that decide something.
+public struct PushWakeGroupAuthority: Sendable {
+  public let key: String
+  private let verifies: @Sendable (VerifiedNostrEvent) -> Bool
+
+  public init(
+    key: String,
+    verify: @escaping @Sendable (VerifiedNostrEvent) -> Bool = { $0.hasValidIDAndSignature() }
+  ) {
+    self.key = key.lowercased()
+    self.verifies = verify
+  }
+
+  func signs(_ event: VerifiedNostrEvent) -> Bool { event.pubkey.lowercased() == key }
+  func verify(_ event: VerifiedNostrEvent) -> Bool { verifies(event) }
+}
+
 public struct PushWakeGroups: Equatable, Sendable {
   /// Most of the viewer's group join and leave notices one wake reads.
-  public static let maxNotices = 200
+  public static let maxNotices = 500
   /// Most groups one wake reads metadata, mentions or members for.
   public static let maxGroups = 100
 
@@ -43,16 +61,25 @@ public struct PushWakeGroups: Equatable, Sendable {
   }
 
   /// The viewer's groups in `events`, the answer to `noticeFilter`: each group
-  /// whose newest `trusted` notice is a join, with that join's time.
-  public init(notices events: [VerifiedNostrEvent], trusted: (VerifiedNostrEvent) -> Bool) {
-    var newest: [String: VerifiedNostrEvent] = [:]
-    for event in events where event.kind == 44100 || event.kind == 44101 {
-      guard let id = Self.tag("h", in: event), trusted(event) else { continue }
-      if let seen = newest[id], seen.createdAt > event.createdAt { continue }
-      newest[id] = event
+  /// it is in, with the time it joined since it last left. A join notice for
+  /// someone already in the group (a re-add) doesn't move that time. Only
+  /// notices `authority` signed count; the deciding ones are verified.
+  public init(notices events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority) {
+    let notices = events.filter { event in
+      (event.kind == 44100 || event.kind == 44101) && Self.tag("h", in: event) != nil
+        && authority.signs(event)
+    }.sorted { $0.createdAt < $1.createdAt }
+    var joinedBy: [String: VerifiedNostrEvent] = [:]
+    for notice in notices {
+      guard let id = Self.tag("h", in: notice) else { continue }
+      if notice.kind == 44101 {
+        joinedBy.removeValue(forKey: id)
+      } else if joinedBy[id] == nil {
+        joinedBy[id] = notice
+      }
     }
     var joined: [String: Int] = [:]
-    for (id, event) in newest where event.kind == 44100 { joined[id] = event.createdAt }
+    for (id, notice) in joinedBy where authority.verify(notice) { joined[id] = notice.createdAt }
     self.init(joined: joined, mentionable: [])
   }
 
@@ -67,22 +94,34 @@ public struct PushWakeGroups: Equatable, Sendable {
     ["kinds": [39000], "#d": ids, "#t": ["group"], "limit": ids.count]
   }
 
-  /// These groups with `mentionable` set from the `trusted` metadata in
-  /// `events`.
+  /// These groups with `mentionable` set from the metadata in `events`.
   public func withMetadata(
-    _ events: [VerifiedNostrEvent], trusted: (VerifiedNostrEvent) -> Bool
+    _ events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority
   ) -> PushWakeGroups {
+    PushWakeGroups(
+      joined: joined,
+      mentionable: Self.mentionableGroups(events, authority: authority)
+        .intersection(joined.keys))
+  }
+
+  /// The groups in `events` (kind 39000) that are mentionable now, from each
+  /// group's newest metadata.
+  public static func mentionableGroups(
+    _ events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority
+  ) -> Set<String> {
+    let newest = newestByID(events.filter { $0.kind == 39000 && authority.signs($0) })
+    return Set(
+      newest.filter { isMentionable($0.value) && authority.verify($0.value) }.keys)
+  }
+
+  private static func newestByID(_ events: [VerifiedNostrEvent]) -> [String: VerifiedNostrEvent] {
     var newest: [String: VerifiedNostrEvent] = [:]
-    for event in events where event.kind == 39000 {
-      guard let id = Self.tag("d", in: event), joined[id] != nil, trusted(event) else {
-        continue
-      }
+    for event in events {
+      guard let id = tag("d", in: event) else { continue }
       if let seen = newest[id], seen.createdAt >= event.createdAt { continue }
       newest[id] = event
     }
-    return PushWakeGroups(
-      joined: joined,
-      mentionable: Set(newest.filter { Self.isMentionable($0.value) }.keys))
+    return newest
   }
 
   private static func tag(_ name: String, in event: VerifiedNostrEvent) -> String? {
@@ -152,42 +191,54 @@ public struct PushWakeGroups: Equatable, Sendable {
     })
   }
 
-  /// The read of the members of `ids` (at most `maxGroups`).
-  public static func membersFilter(_ ids: Set<String>) -> [String: Any] {
+  /// The read of the metadata and members of `ids` (at most `maxGroups`):
+  /// which of them count, and who is in them.
+  public static func reachFilters(_ ids: Set<String>) -> [[String: Any]] {
     let list = Array(ids.sorted().prefix(maxGroups))
-    return ["kinds": [39002], "#d": list, "#t": ["group"], "limit": list.count]
+    return [39000, 39002].map { ["kinds": [$0], "#d": list, "#t": ["group"], "limit": list.count] }
   }
 
-  /// Each group's members in `events`, from its newest `trusted` roster.
-  public static func members(
-    _ events: [VerifiedNostrEvent], trusted: (VerifiedNostrEvent) -> Bool
-  ) -> [String: Set<String>] {
-    var newest: [String: VerifiedNostrEvent] = [:]
-    for event in events where event.kind == 39002 {
-      guard let id = tag("d", in: event), trusted(event) else { continue }
-      if let seen = newest[id], seen.createdAt >= event.createdAt { continue }
-      newest[id] = event
-    }
-    return newest.mapValues { roster in
-      Set(roster.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
-    }
+  /// Who the groups a message names reach, the answer to `reachFilters`:
+  /// which are mentionable now, and the members of those whose roster was read.
+  public struct Reach: Equatable, Sendable {
+    public let mentionable: Set<String>
+    public let members: [String: Set<String>]
+  }
+
+  public static func reach(
+    _ events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority
+  ) -> Reach {
+    let mentionable = mentionableGroups(events, authority: authority)
+    let rosters = newestByID(
+      events.filter { event in
+        event.kind == 39002 && authority.signs(event)
+          && tag("d", in: event).map(mentionable.contains) == true
+      })
+    return Reach(
+      mentionable: mentionable,
+      members: rosters.filter { authority.verify($0.value) }.mapValues { roster in
+        Set(roster.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
+      })
   }
 
   /// Whether `event` reaches no more people than `policy` allows: its `p` tags
-  /// and every member of each group it names, each once, as the relay counts
-  /// them against `p_tags_max`. A group whose members aren't in `members`
-  /// couldn't be read; its message counts as over any limit.
+  /// and every member of each mentionable group it names, each once, as the
+  /// relay counts them against `p_tags_max`; a group that isn't mentionable now
+  /// reaches nobody. `reach` is nil when it couldn't be read. A group whose
+  /// reach is unknown counts as within the limit when `unknown` is true (a
+  /// message the lease also matched by its `p` tags) and as over it otherwise.
   public static func withinReach(
-    _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, members: [String: Set<String>]
+    _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, reach: Reach?, unknown: Bool
   ) -> Bool {
     guard let maximum = policy.suppress?.pTagsMax else { return true }
-    let groups = event.tags.filter { $0.count >= 2 && $0[0] == "g" }.map { $0[1] }
+    let groups = Set(event.tags.filter { $0.count >= 2 && $0[0] == "g" }.map { $0[1] })
     guard !groups.isEmpty else { return true }
+    guard let reach else { return unknown }
     var reached = Set(
       event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
-    for id in groups {
-      guard let group = members[id] else { return false }
-      reached.formUnion(group)
+    for id in groups where reach.mentionable.contains(id) {
+      guard let members = reach.members[id] else { return unknown }
+      reached.formUnion(members)
     }
     return reached.count <= maximum
   }

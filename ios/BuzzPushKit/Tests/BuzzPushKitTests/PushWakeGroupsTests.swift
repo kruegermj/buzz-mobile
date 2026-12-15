@@ -6,7 +6,10 @@ final class PushWakeGroupsTests: XCTestCase {
   private let mine = String(repeating: "a", count: 64)
   private let friend = String(repeating: "b", count: 64)
   private let relay = String(repeating: "c", count: 64)
-  private let trustAll: (VerifiedNostrEvent) -> Bool = { _ in true }
+  // Placeholder signatures: the resolver test covers real verification.
+  private var authority: PushWakeGroupAuthority {
+    PushWakeGroupAuthority(key: relay, verify: { _ in true })
+  }
 
   private func event(
     kind: Int, createdAt: Int = 1_000, pubkey: String? = nil, tags: [[String]]
@@ -53,8 +56,10 @@ final class PushWakeGroupsTests: XCTestCase {
       notices: [
         notice("eng", at: 1_500), notice("design", at: 1_500), notice("legacy", at: 1_500),
         notice("left", at: 1_200), notice("left", joined: false, at: 1_300),
+        // A re-add while in the group doesn't move the join time.
+        notice("eng", at: 1_900),
       ],
-      trusted: trustAll)
+      authority: authority)
     XCTAssertEqual(Set(joined.ids), ["eng", "design", "legacy"])
 
     let groups = joined.withMetadata(
@@ -62,8 +67,9 @@ final class PushWakeGroupsTests: XCTestCase {
         metadata("eng"), metadata("design", mentionable: false),
         metadata("legacy", mentionable: false, labelOnly: true), metadata("ops"),
       ],
-      trusted: trustAll)
+      authority: authority)
     XCTAssertEqual(groups.mentionable, ["eng"])
+    XCTAssertEqual(groups.joined["eng"], 1_500)
     XCTAssertTrue(groups.matches(event: mention(["eng"]), policy: lease))
     XCTAssertFalse(groups.matches(event: mention(["eng"], at: 1_000), policy: lease))
     for id in ["design", "legacy", "ops", "left"] {
@@ -71,27 +77,34 @@ final class PushWakeGroupsTests: XCTestCase {
     }
   }
 
-  func testUntrustedStateIsIgnored() {
+  func testStateNotSignedByTheRelayIsIgnored() {
     let joined = PushWakeGroups(
-      notices: [notice("eng", at: 1_500)], trusted: { $0.pubkey == self.friend })
+      notices: [notice("eng", at: 1_500)], authority: PushWakeGroupAuthority(key: friend, verify: { _ in true }))
     XCTAssertFalse(joined.hasCandidates)
   }
 
-  func testReachCountsEveryNamedGroupsMembers() {
+  func testReachCountsTheMembersOfMentionableNamedGroups() {
     let crowd = (0..<20).map { String(format: "%064x", $0 + 100) }
-    let members = PushWakeGroups.members(
-      [roster("eng", [mine]), roster("others", crowd)], trusted: trustAll)
-    XCTAssertTrue(PushWakeGroups.withinReach(mention(["eng"]), policy: lease, members: members))
+    let reach = PushWakeGroups.Reach(
+      mentionable: ["eng", "others"], members: ["eng": [mine], "others": Set(crowd)])
+    func within(_ ids: [String], unknown: Bool = false, reach: PushWakeGroups.Reach?) -> Bool {
+      PushWakeGroups.withinReach(mention(ids), policy: lease, reach: reach, unknown: unknown)
+    }
+    XCTAssertTrue(within(["eng"], reach: reach))
     // With the viewer, 21 people.
-    XCTAssertFalse(
-      PushWakeGroups.withinReach(mention(["eng", "others"]), policy: lease, members: members))
-    // A roster that couldn't be read counts as over.
-    XCTAssertFalse(
-      PushWakeGroups.withinReach(mention(["unknown"]), policy: lease, members: members))
+    XCTAssertFalse(within(["eng", "others"], reach: reach))
+    // A group that isn't mentionable reaches nobody.
+    XCTAssertTrue(within(["eng", "retired"], reach: reach))
+    // Unknown reach: within only for a message the lease matched by `p`.
+    let unread = PushWakeGroups.Reach(mentionable: ["eng"], members: [:])
+    XCTAssertFalse(within(["eng"], reach: unread))
+    XCTAssertTrue(within(["eng"], unknown: true, reach: unread))
+    XCTAssertFalse(within(["eng"], reach: nil))
+    XCTAssertTrue(within(["eng"], unknown: true, reach: nil))
   }
 
   func testGroupQueryReplacesTheViewerWithItsGroups() {
-    let groups = PushWakeGroups(notices: [notice("eng", at: 1_500)], trusted: trustAll)
+    let groups = PushWakeGroups(notices: [notice("eng", at: 1_500)], authority: authority)
     XCTAssertTrue(PushWakeGroups.isMentionLease(lease, mine: mine))
     let channelLease = PushResolutionPolicy(
       filter: PushLeaseFilter(kinds: [9], hTags: ["dm"]))

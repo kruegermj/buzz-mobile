@@ -419,8 +419,18 @@ void main() {
     final dm = relay.dmChannel();
     final friend = relay.person('Friend');
     final joined = pushWakeClock.subtract(const Duration(minutes: 10));
-    final eng = relay.group('eng', joinedAt: joined);
-    final design = relay.group('design', mentionable: false, joinedAt: joined);
+    // Added again later while already in it: the join time stays.
+    final eng = relay.group(
+      'eng',
+      joinedAt: joined,
+      readdedAt: pushWakeClock.subtract(const Duration(minutes: 2)),
+    );
+    final design = relay.group(
+      'design',
+      mentionable: false,
+      joinedAt: joined,
+      others: List.generate(30, (_) => nostr.Keys.generate().public),
+    );
     final legacy = relay.group(
       'legacy',
       mentionable: false,
@@ -477,6 +487,15 @@ void main() {
       at: joined.subtract(const Duration(minutes: 1)),
     );
     final direct = relay.message(dm, friend, 'hi');
+    // A mention of the user that also names a group that isn't mentionable:
+    // that group reaches nobody, so the mention shows.
+    final named = relay.message(
+      room,
+      friend,
+      'look @design',
+      mention: relay.me,
+      extraTags: g(design),
+    );
 
     final result = await fixture.wake();
 
@@ -486,6 +505,7 @@ void main() {
       {
         mention.id: PushWakeCategory.mention,
         direct.id: PushWakeCategory.directMessage,
+        named.id: PushWakeCategory.mention,
       },
     );
     expect(
