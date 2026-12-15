@@ -472,6 +472,24 @@ void main() {
       },
     );
     await app.openTab('Messages');
+    // Live work: the list of mentionable groups is read once per
+    // connection, and a group the phone joins costs one read and one
+    // subscription naming only it.
+    bool metadataFilter(Map<dynamic, dynamic> filter) =>
+        ((filter['kinds'] as List?)?.contains(39000) ?? false) &&
+        ((filter['authors'] as List?)?.contains(relayKeys.public) ?? false);
+    Iterable<Map<dynamic, dynamic>> metadataFilters() => [
+      for (final query in app.relay.queries) ...query,
+      for (final req in app.relay.reqs) ...req.skip(2).whereType<Map>(),
+    ].where(metadataFilter);
+    int listReads() => metadataFilters()
+        .where((f) => (f['#t'] as List?)?.contains('mentionable') ?? false)
+        .length;
+    List<List<dynamic>> namedMetadata() => [
+      for (final filter in metadataFilters())
+        if (filter['#d'] != null) filter['#d'] as List,
+    ];
+    expect(listReads(), 1);
 
     // An admin turns eng on; a teammate mentions it. No reconnect.
     app.relay.deliver(metadata(app.relay, _eng, 'eng', mentionable: true));
@@ -493,6 +511,7 @@ void main() {
 
     // A teammate creates design, mentionable from the start, with the phone
     // in it, and mentions it. No reconnect.
+    final namedBefore = namedMetadata().length;
     app.relay.seed([metadata(app.relay, _design, 'design', mentionable: true)]);
     app.relay.deliver(
       app.relay.sign(
@@ -507,6 +526,11 @@ void main() {
       ),
     );
     await app.settle(const Duration(seconds: 1));
+    expect(listReads(), 1);
+    expect(namedMetadata().skip(namedBefore).toList(), [
+      [_design],
+      [_design],
+    ]);
     app.relay.deliver(
       app.relay.sign(
         kind: EventKind.streamMessage,

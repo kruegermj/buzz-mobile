@@ -211,12 +211,6 @@ class MentionableGroupsNotifier
       ),
     );
     if (!connected) return memo.groups ?? const {};
-    // The groups the viewer is in are followed live too, listed or not: the
-    // relay routes a group's metadata live only to a REQ naming its id, so
-    // this is how one turning mentionable while connected enters scope at
-    // once, as a person's mention would. Joining a group reads the list
-    // again, so one made mentionable as it was created does too.
-    final mine = ref.watch(myGroupsProvider.select(_groupIdsKey));
     final author = (await ref.watch(
       mentionableGroupsRelayProvider.future,
     ))?.self;
@@ -254,59 +248,98 @@ class MentionableGroupsNotifier
         ? previous
         : groups;
     memo.groups = result;
-    // Live: the listed groups and the viewer's own by id, which the relay
-    // routes like any named channel, so turning one on or off or renaming it
-    // shows at once. Replayed from just before the read, so a change made
-    // meanwhile is not missed. Opened after this build's value lands, so a
-    // replayed change is never overwritten by it, and without holding the
-    // list back. Another group turned on later shows after the next
-    // connection. A refusal costs only live updates.
-    final ids = {
-      ..._newest.keys,
-      if (mine.isNotEmpty) ...mine.split(','),
-    }.toList();
+
     var publishing = false;
-    unawaited(
-      Future(() async {
-        for (
-          var start = 0;
-          start < ids.length && !disposed;
-          start += kMaxExplicitChannelValues
-        ) {
-          final batch = ids.sublist(
-            start,
-            min(start + kMaxExplicitChannelValues, ids.length),
-          );
-          try {
-            final stop = await session.subscribe(
+    void changed() {
+      if (disposed || publishing) return;
+      // A replay or flush of several changes publishes once.
+      publishing = true;
+      scheduleMicrotask(() {
+        publishing = false;
+        if (!disposed) _publish(memo, _groups());
+      });
+    }
+
+    // Live: groups by id, which the relay routes like any named channel, so
+    // turning one on or off or renaming it shows at once. Replayed from
+    // [since], so a change made meanwhile is not missed. With [read], their
+    // stored metadata is read first, for groups the list didn't hold. A
+    // refusal costs only live updates.
+    Future<void> follow(
+      List<String> ids,
+      int since, {
+      bool read = false,
+    }) async {
+      for (
+        var start = 0;
+        start < ids.length && !disposed;
+        start += kMaxExplicitChannelValues
+      ) {
+        final batch = ids.sublist(
+          start,
+          min(start + kMaxExplicitChannelValues, ids.length),
+        );
+        final filter = NostrFilter(
+          kinds: const [39000],
+          authors: [author],
+          tags: {'#d': batch},
+          since: since,
+          limit: batch.length,
+        );
+        try {
+          if (read) {
+            final stored = await session.fetchHistory(
               NostrFilter(
                 kinds: const [39000],
                 authors: [author],
                 tags: {'#d': batch},
-                since: startedAt,
                 limit: batch.length,
               ),
-              (event) {
-                if (disposed || !_note(event, author) || publishing) return;
-                // A replay or flush of several changes publishes once.
-                publishing = true;
-                scheduleMicrotask(() {
-                  publishing = false;
-                  if (!disposed) _publish(memo, _groups());
-                });
-              },
             );
-            if (disposed) {
-              stop();
-              break;
+            if (disposed) return;
+            if (stored.fold(false, (any, e) => _note(e, author) || any)) {
+              changed();
             }
-            unsubscribers.add(stop);
-          } catch (error) {
-            debugPrint('[MentionableGroups] live metadata refused: $error');
           }
+          final stop = await session.subscribe(filter, (event) {
+            if (!disposed && _note(event, author)) changed();
+          });
+          if (disposed) {
+            stop();
+            return;
+          }
+          unsubscribers.add(stop);
+        } catch (error) {
+          debugPrint('[MentionableGroups] live metadata refused: $error');
         }
-      }),
-    );
+      }
+    }
+
+    // The listed groups, and the viewer's own whether listed or not: the
+    // relay routes a group's metadata live only to a REQ naming its id, so
+    // this is how one the viewer is in turning mentionable while connected
+    // enters scope at once, as a person's mention would. A group the viewer
+    // joins later is read and followed on its own, so one made mentionable
+    // as it was created counts too; nothing else is read again. Another
+    // group turned on later shows after the next connection. Opened after
+    // this build's value lands, so a replayed change is never overwritten
+    // by it, and without holding the list back.
+    final followed = {..._newest.keys, ...ref.read(myGroupsProvider).keys};
+    ref.listen(myGroupsProvider, (_, mine) {
+      final joined = [
+        for (final id in mine.keys)
+          if (followed.add(id)) id,
+      ];
+      if (joined.isEmpty) return;
+      unawaited(
+        follow(
+          joined,
+          DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5,
+          read: true,
+        ),
+      );
+    });
+    unawaited(Future(() => follow(followed.toList(), startedAt)));
     return result;
   }
 
@@ -333,10 +366,6 @@ class MentionableGroupsNotifier
     state = AsyncData(next);
   }
 }
-
-/// The viewer's group ids, sorted and joined: equal while the set is.
-String _groupIdsKey(GroupMentionScope groups) =>
-    (groups.keys.toList()..sort()).join(',');
 
 final mentionableGroupsProvider =
     AsyncNotifierProvider<
