@@ -67,7 +67,59 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       changed.forEach(_observedUnreadRevisions.touch);
       state = state.whenData((channels) => List<Channel>.of(channels));
     });
+    // Joining or leaving a mentionable group changes which kept messages
+    // mention the viewer. Their priority was judged when they arrived, so
+    // only the kept messages that mention a group are judged again.
+    // Listening also keeps the groups read while the channel list lives.
+    ref.listen(myMentionableGroupsProvider, (previous, next) {
+      if (previous == null || identical(previous, next)) return;
+      if (_rejudgeGroupMentions()) {
+        state = state.whenData((channels) => List<Channel>.of(channels));
+      }
+      // Catch-up skipped what the new groups now admit (a reply outside the
+      // viewer's threads, a muted channel's mention), as for a widened follow:
+      // read the channels again. This runs once the groups first load on a
+      // cold start, and when the viewer joins one.
+      if (next.keys.any((id) => !previous.containsKey(id))) {
+        _unreadCaughtUpByChannel.clear();
+        unawaited(_refreshInBackground(queueIfBusy: true));
+      }
+    });
   }
+
+  /// Records again every kept unread message that names a group, with the
+  /// viewer's current groups. Returns whether any was.
+  bool _rejudgeGroupMentions() {
+    final myPk = ref.read(myPubkeyProvider);
+    final channels = state.value;
+    if (myPk == null || channels == null) return false;
+    final byId = {for (final channel in channels) channel.id: channel};
+    var changed = false;
+    for (final MapEntry(key: channelId, value: events)
+        in _observedUnreadEventsByChannel.entries.toList()) {
+      final channel = byId[channelId];
+      if (channel == null) continue;
+      for (final observed in events.values.toList()) {
+        final event = observed.recapEvent ?? observed.activityEvent;
+        if (event == null || readGroupMentionTags(event.tags).isEmpty) continue;
+        events.remove(observed.id);
+        // Kept again only if catch-up would keep it now: a reply outside
+        // the viewer's threads that only a group made a mention goes.
+        if (admitsUnread(event, channelId, isDm: channel.isDm)) {
+          _recordUnreadEvent(channel, event, myPk);
+        }
+        _observedUnreadRevisions.touch(channelId);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  Set<String> _mutedChannelIds() =>
+      mutedChannelIdsOf(ref.read(channelMutesProvider));
+
+  /// The viewer's mentionable groups, whose `g` mentions address it.
+  GroupMentionScope _mentionGroups() => ref.read(myMentionableGroupsProvider);
 
   static String _mutedChannelKey(ChannelMutesState mutes) =>
       (mutedChannelIdsOf(mutes).toList()..sort()).join(',');
@@ -83,6 +135,7 @@ extension _ChannelThreadFollows on ChannelsNotifier {
   }) => shouldNotifyForEvent(
     event,
     myPk,
+    groups: _mentionGroups(),
     participatedRootIds: _participatedRootIds,
     followedRootIds: followed,
     authoredRootIds: _authoredRootIds,

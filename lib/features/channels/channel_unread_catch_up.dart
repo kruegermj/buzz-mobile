@@ -424,6 +424,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
         if (!shouldNotifyForEvent(
           event,
           myPk,
+          groups: _mentionGroups(),
           participatedRootIds: _participatedRootIds,
           followedRootIds: follows.followedRootIds,
           authoredRootIds: _authoredRootIds,
@@ -731,6 +732,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
             !shouldNotifyForEvent(
               event,
               myPk,
+              groups: _mentionGroups(),
               participatedRootIds: _participatedRootIds,
               followedRootIds: follows.followedRootIds,
               authoredRootIds: _authoredRootIds,

@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/fake_relay.dart';
@@ -20,11 +21,12 @@ import '../helpers/fake_relay.dart';
 /// holding the phone taps, then reads the screen the way a screen reader
 /// would.
 class AppJourney {
-  AppJourney._(this.tester, this._prefs, this.relay);
+  AppJourney._(this.tester, this._prefs, this.relay, this._overrides);
 
   final WidgetTester tester;
   final SharedPreferences _prefs;
   FakeRelay relay;
+  final List<Override> _overrides;
   SemanticsHandle? _semantics;
 
   /// The phone's own preferences, for saving state only this phone holds.
@@ -33,13 +35,15 @@ class AppJourney {
   /// A signed-in phone whose community has [channels] (id to name), all
   /// joined and all read. Channels in [private] are private, the rest public.
   /// [beforeLaunch] runs once the channels exist and before the first launch,
-  /// to set up what the relay already holds.
+  /// to set up what the relay already holds. [overrides] replace other
+  /// process boundaries, such as the relay's NIP-11 document.
   static Future<AppJourney> start(
     WidgetTester tester, {
     required Map<String, String> channels,
     Set<String> private = const {},
     void Function(AppJourney app)? beforeLaunch,
     bool useSavedCommunities = false,
+    List<Override> overrides = const [],
   }) async {
     SharedPreferences.setMockInitialValues({});
     tester.view.physicalSize = const Size(390, 844);
@@ -49,6 +53,7 @@ class AppJourney {
       tester,
       await SharedPreferences.getInstance(),
       FakeRelay(),
+      overrides,
     );
     for (final MapEntry(key: id, value: name) in channels.entries) {
       journey.relay.seed([
@@ -86,6 +91,7 @@ class AppJourney {
             relaySessionProvider.overrideWith(() => relay.session)
           else
             ...relay.overrides,
+          ..._overrides,
           savedPrefsProvider.overrideWithValue(_prefs),
           ageSignalProvider.overrideWith(_AllowedAge.new),
         ],

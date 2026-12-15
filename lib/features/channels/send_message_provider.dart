@@ -250,12 +250,20 @@ class SendMessage {
       for (final tag in additionalTags)
         if (isReference(tag)) tag[1],
     ];
+    // `g` tags name mentioned groups. The composer checked how many people
+    // they reach before the send; a queued send is not refused for it later.
+    bool isGroupMention(List<String> tag) =>
+        tag.length == 2 && tag[0] == 'g' && tag[1].isNotEmpty;
     final mentionTags = writeMentionTags(
       recipients: normalizedMentions,
       references: references,
       members: normalizedMentions.isEmpty
           ? const {}
           : await _recipientMembers(channelId, dmRecipientPubkeys, selfLower),
+      groups: [
+        for (final tag in additionalTags)
+          if (isGroupMention(tag)) tag[1],
+      ],
     );
 
     return <List<String>>[
@@ -263,7 +271,7 @@ class SendMessage {
       if (parentEventId != null) ..._buildReplyTags(parentEventId, rootEventId),
       ...mentionTags,
       for (final tag in additionalTags)
-        if (!isReference(tag)) tag,
+        if (!isReference(tag) && !isGroupMention(tag)) tag,
     ];
   }
 

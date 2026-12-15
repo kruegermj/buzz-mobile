@@ -11,10 +11,68 @@ final relayInformationClientProvider = Provider<http.Client>((ref) {
   return client;
 });
 
+/// The parts of a relay's NIP-11 document the app reads.
+class RelayInformation {
+  /// NIP-11 `self`: the relay's signing key, or null when absent or invalid.
+  final String? self;
+
+  /// NIP-11 `supported_extensions`.
+  final Set<String> extensions;
+
+  /// NIP-11 `live_mentions.max_g_values`: the most group ids one live
+  /// mentions subscription may name, or null when not advertised.
+  final int? liveMentionsMaxGroups;
+
+  /// NIP-11 `live_mentions.max_subscriptions_per_connection`, or null.
+  final int? liveMentionsMaxSubscriptions;
+
+  const RelayInformation({
+    this.self,
+    this.extensions = const {},
+    this.liveMentionsMaxGroups,
+    this.liveMentionsMaxSubscriptions,
+  });
+
+  factory RelayInformation.fromJson(Object? info) {
+    if (info is! Map) return const RelayInformation();
+    final author = info['self'];
+    final extensions = info['supported_extensions'];
+    final live = info['live_mentions'];
+    int? positive(String key) {
+      final value = live is Map ? live[key] : null;
+      return value is int && value > 0 ? value : null;
+    }
+
+    return RelayInformation(
+      liveMentionsMaxGroups: positive('max_g_values'),
+      liveMentionsMaxSubscriptions: positive(
+        'max_subscriptions_per_connection',
+      ),
+
+      self: author is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(author)
+          ? author
+          : null,
+      extensions: extensions is List
+          ? extensions.whereType<String>().toSet()
+          : const {},
+    );
+  }
+}
+
 /// NIP-11 `self` identifies the relay signer; `pubkey` is only a contact key.
-final relayAuthorProvider = FutureProvider.autoDispose.family<String?, String>((
-  ref,
-  relayUrl,
+final relayAuthorProvider = FutureProvider.autoDispose.family<String?, String>(
+  (ref, relayUrl) async => (await fetchRelayInformation(
+    ref.watch(relayInformationClientProvider),
+    relayUrl,
+  ))?.self,
+);
+
+/// Reads [relayUrl]'s NIP-11 document once, or null when it answers with an
+/// error status. Throws when it can't be read or parsed. Not cached: each
+/// caller decides how long an answer, or a failure, holds.
+Future<RelayInformation?> fetchRelayInformation(
+  http.Client client,
+  String relayUrl,
 ) async {
   final source = Uri.parse(relayUrl);
   final uri = source.replace(
@@ -24,7 +82,6 @@ final relayAuthorProvider = FutureProvider.autoDispose.family<String?, String>((
       final scheme => scheme,
     },
   );
-  final client = ref.watch(relayInformationClientProvider);
   // Completed on every exit, so a dropped, refused or timed-out response
   // stops downloading on a shared session instead of staying in flight.
   final abort = Completer<void>();
@@ -66,9 +123,5 @@ final relayAuthorProvider = FutureProvider.autoDispose.family<String?, String>((
   } finally {
     if (!abort.isCompleted) abort.complete();
   }
-  final info = jsonDecode(utf8.decode(bytes));
-  final author = info is Map ? info['self'] : null;
-  return author is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(author)
-      ? author
-      : null;
-});
+  return RelayInformation.fromJson(jsonDecode(utf8.decode(bytes)));
+}

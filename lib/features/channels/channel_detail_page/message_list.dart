@@ -714,15 +714,12 @@ class _MessageList extends HookConsumerWidget {
           (relayHistoryReady || _showsAllUnread(ref, readState, visible));
       // Displaying a row ends its device-local unread before it is read.
       final endCatchUp = clearCovered(visible);
-      final marks = readingMarks(
-        readState: ref.read(readStateProvider),
-        channelId: channelId,
+      final marks = _readingMarks(
+        ref,
         isDm: isDm,
-        currentPubkey: currentPubkey,
         loaded: allMessages,
         visible: visible,
         bottom: atBottom ? latest : null,
-        flat: flat,
         onCatchUp: endCatchUp,
       );
       final notifier = ref.read(readStateProvider.notifier);

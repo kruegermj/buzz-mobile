@@ -572,7 +572,16 @@ List<TimelineMessage> _formatTimeline(
         );
         continue;
       }
-      final effectiveTags = edit?.tags ?? event.tags;
+      // An edit carries no `g` tags, so a group mentioned when the message
+      // was sent stays mentioned through edits, as its handle stays in the
+      // text.
+      final effectiveTags = edit == null
+          ? event.tags
+          : [
+              ...edit.tags,
+              for (final tag in event.tags)
+                if (tag.length >= 2 && tag[0] == 'g') tag,
+            ];
       // Include both notify (`p`) and reference-only (`mention`) tags —
       // mirrors desktop's resolveMentionNames, so names in messages sent
       // "without inviting" still render as mentions.

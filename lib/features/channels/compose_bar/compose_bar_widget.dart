@@ -587,7 +587,7 @@ class ComposeBar extends HookConsumerWidget {
                 if (m.candidate.requiresRevalidation)
                   ?userCache[m.candidate.pubkey],
             ],
-          ),
+          )..addAll(_restoredGroupCandidates(ref, mentions)),
         );
       } on FormatException catch (error) {
         messenger?.showFeedbackSnackBar(
@@ -611,7 +611,6 @@ class ComposeBar extends HookConsumerWidget {
         text,
         fingerprint,
       );
-      final outgoing = _OutgoingMentions(selectedMentions);
       // Read before any await. These actions belong to this community and
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
@@ -627,12 +626,12 @@ class ComposeBar extends HookConsumerWidget {
           queuesOffline:
               retry == null && onQueueText != null && attachments.value.isEmpty,
         );
-      } catch (_) {
+      } catch (error) {
         // Nothing was sent and the draft is untouched, so Retry sends it again.
         if (context.mounted) {
           showBuzzToast(
             context,
-            'Not sent. Couldn’t check members.',
+            _scanFailureMessage(error),
             kind: ToastKind.error,
             onRetry: () => unawaited(send(retry)),
           );
@@ -640,23 +639,24 @@ class ComposeBar extends HookConsumerWidget {
         return;
       }
 
+      final outgoing = _OutgoingMentions(scan.mentions);
       // Mentioning anyone outside the channel, person or agent, prompts
       // "Invite" / "Do nothing" (portable mention rules, section 7). Nobody
       // can be added to a DM, so a DM sends them as references without asking.
-      if (scan.outside.isNotEmpty && scan.isDm) {
+      if (scan.anyOutside && scan.isDm) {
         outgoing.resolveOutsideChoice(
           _NonMemberMentionChoice.sendWithoutInviting,
-          scan.outside,
+          scan,
         );
-      } else if (scan.outside.isNotEmpty) {
+      } else if (scan.anyOutside) {
         if (!context.mounted) return;
         final choice = await _promptNonMemberMention(
           context,
-          names: [for (final candidate in scan.outside) candidate.label],
+          names: scan.promptNames,
           canInvite: scan.canAddMembers,
         );
         if (choice == null) return; // Dismissed — keep the draft, send nothing.
-        outgoing.resolveOutsideChoice(choice, scan.outside);
+        outgoing.resolveOutsideChoice(choice, scan);
       }
 
       if (!context.mounted || !attachments.current) return;

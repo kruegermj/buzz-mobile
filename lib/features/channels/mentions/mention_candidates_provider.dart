@@ -16,6 +16,8 @@ import '../channel_management_provider.dart';
 import '../channels_provider.dart';
 import 'mention_candidates.dart';
 import 'mention_ranking.dart';
+import 'mentionable_groups_provider.dart';
+import '../../../shared/mentions/name_match.dart';
 import '../../../shared/mentions/mention_rules.dart';
 import '../../../shared/mentions/mention_tags.dart';
 import '../../profile/presence_cache_provider.dart';
@@ -193,7 +195,7 @@ final mentionCandidatesProvider = Provider.family
       // Archived channels take no mentions.
       final channel = ref.watch(channelByIdProvider(args.channelId));
       if (channel?.isArchived == true) return const [];
-      return _chooserCandidates(
+      final people = _chooserCandidates(
         ref,
         members: members,
         query: args.query,
@@ -203,7 +205,50 @@ final mentionCandidatesProvider = Provider.family
             channel != null && (channel.isStream || channel.isForum),
         historyKey: args.channelId,
       );
+      // A DM's people are fixed, so a group's other members could never be
+      // reached there: groups are offered only in channels.
+      if (channel == null || channel.isDm) return people;
+      final groups = mentionableGroupCandidates(
+        ref.watch(mentionableGroupsProvider).value?.values ??
+            const <MentionableGroup>[],
+        args.query,
+      );
+      if (groups.isEmpty) return people;
+      // The channel's members lead; groups follow them, then everyone else.
+      final split = people.indexWhere((candidate) => !candidate.isMember);
+      final at = split < 0 ? people.length : split;
+      return [...people.take(at), ...groups, ...people.skip(at)];
     });
+
+/// The mentionable [groups] a mention [query] names, as picks: a group
+/// whose handle, or a word of whose name, starts with the query, compared
+/// as names are (case and accents folded). Exact handles first, then by
+/// handle.
+List<MentionCandidate> mentionableGroupCandidates(
+  Iterable<MentionableGroup> groups,
+  String query,
+) {
+  final folded = normalizeName(query);
+  bool matches(MentionableGroup group) {
+    if (folded.isEmpty) return true;
+    if (normalizeName(group.handle).startsWith(folded)) return true;
+    final name = normalizeName(group.name);
+    return name.startsWith(folded) ||
+        name.split(RegExp(r'\s+')).any((word) => word.startsWith(folded));
+  }
+
+  final matched =
+      [
+        for (final group in groups)
+          if (matches(group)) group,
+      ]..sort((a, b) {
+        final exactA = normalizeName(a.handle) == folded;
+        final exactB = normalizeName(b.handle) == folded;
+        if (exactA != exactB) return exactA ? -1 : 1;
+        return a.handle.compareTo(b.handle);
+      });
+  return [for (final group in matched) MentionCandidate.group(group)];
+}
 
 /// [mentionHistoryProvider] key for choices made in the New DM picker.
 const newDmMentionHistoryKey = 'new-dm';

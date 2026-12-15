@@ -10,6 +10,7 @@ bool shouldNotifyForEvent(
   Set<String> mutedRootIds = const {},
   Set<String> mutedChannelIds = const {},
   String? channelId,
+  GroupMentionScope groups = const {},
 }) {
   if (!EventKind.channelMessageEventKinds.contains(event.kind)) return false;
 
@@ -23,7 +24,14 @@ bool shouldNotifyForEvent(
     }
   }
 
-  if (tagsAddress(event.tags, myPubkey)) return true;
+  if (tagsAddress(
+    event.tags,
+    myPubkey,
+    groups: groups,
+    createdAt: event.createdAt,
+  )) {
+    return true;
+  }
 
   // A thread keeps its own mute: a reply in one of the viewer's threads gets
   // through a muted channel, as on the relay, unless the thread is muted.

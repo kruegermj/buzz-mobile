@@ -293,7 +293,7 @@ _resolveComposerMentions(
 /// the send's one scan, from [_resolveComposerMentions]. One key under a
 /// name stays bare. No live mention sits inside code, where the controller
 /// keeps a binding dormant, so code is sent as typed. The composer itself
-/// never showed the key.
+/// never showed the key. A group is never qualified.
 String _qualifiedMentionContent(
   String text,
   List<_ComposerMention> mentions, {
@@ -307,6 +307,8 @@ String _qualifiedMentionContent(
   }
   var content = text;
   for (final mention in mentions.reversed) {
+    // A group is written as its handle alone: its `g` tag names it.
+    if (groupIdOfMentionKey(mention.pubkey) != null) continue;
     if (keysByName[foldMentionLabel(mention.label(text))]!.length < 2 &&
         (nameEnds[mention.start] ?? 0) <= mention.end) {
       continue;

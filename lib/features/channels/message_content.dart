@@ -59,6 +59,9 @@ import 'message_content/buzz_link_label.dart';
 import 'message_content/channel_token_pattern.dart';
 import 'message_mention_pill.dart';
 import 'mentions/mention_candidates_provider.dart';
+import 'mentions/mentionable_groups_provider.dart';
+import '../../shared/mentions/mention_tags.dart'
+    show groupIdOfMentionKey, groupMentionKey, readGroupMentionTags;
 import 'message_gallery.dart';
 import 'message_gallery_frame.dart';
 import 'message_long_press_region.dart';
@@ -294,7 +297,7 @@ class MessageContent extends HookConsumerWidget {
     final (resolvedMentionNames, mentionBindings) = _resolveTaggedMentions(
       ref,
       content,
-      mentionNames,
+      {...mentionNames, ..._groupMentionNames(ref, tags)},
       signedMentionPubkeys,
     );
     final resolvedAgentMentionPubkeys = {

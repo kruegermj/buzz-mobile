@@ -24,6 +24,7 @@ import 'channel_management_provider.dart'
     show ChannelMember, channelDetailsProvider;
 import 'channel_mutes/channel_mutes_provider.dart';
 import 'huddle_channel_filter.dart';
+import 'mentions/mentionable_groups_provider.dart';
 import 'saved_channel_page.dart';
 import '../../shared/read_state/read_state_provider.dart';
 import '../../shared/read_state/read_state_time.dart';
@@ -614,6 +615,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
           !shouldNotifyForEvent(
             event,
             myPk,
+            groups: _mentionGroups(),
             mutedChannelIds: mutedChannelIds,
             channelId: channelId,
           )) {
@@ -920,6 +922,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         shouldNotifyForEvent(
           event,
           myPk,
+          groups: _mentionGroups(),
           participatedRootIds: _participatedRootIds,
           followedRootIds: _followedRootIds(),
           authoredRootIds: _authoredRootIds,
@@ -944,9 +947,6 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     if (updatedChannel != null) updated[idx] = updatedChannel;
     state = AsyncData(updated);
   }
-
-  Set<String> _mutedChannelIds() =>
-      mutedChannelIdsOf(ref.read(channelMutesProvider));
 
   void _loadThreadInterestStores(String pubkey) {
     final normalizedPubkey = pubkey.toLowerCase();

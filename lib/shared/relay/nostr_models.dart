@@ -322,7 +322,8 @@ class ChannelData {
   final String name;
   final String channelType;
 
-  /// NIP-CL labels in `t` tags after the leading channel-type tag.
+  /// NIP-CL labels in `t` tags after the leading channel-type tag, without
+  /// the relay's `mentionable` marker on a mentionable group.
   final List<String> labels;
 
   /// Original channel creator from the relay-authored uppercase `P` tag.
@@ -432,10 +433,19 @@ class ChannelData {
       id: id,
       name: name,
       channelType: channelType,
+      // On a mentionable group (bare `["mentionable"]` flag),
+      // `["t", "mentionable"]` is the relay's marker for its query, not a
+      // label. Any other channel keeps a `mentionable` label it carries.
       labels: event.tags
           .where((t) => t.length >= 2 && t[0] == 't')
           .skip(1)
           .map((t) => t[1])
+          .where(
+            (label) =>
+                label != 'mentionable' ||
+                channelType != 'group' ||
+                !event.tags.any((t) => t.length == 1 && t[0] == 'mentionable'),
+          )
           .toList(),
       creator: event.getTagValue('P'),
       visibility: visibility,

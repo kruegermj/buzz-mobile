@@ -297,6 +297,148 @@ void main() {
     }
   });
 
+  test(
+    'a group mention addresses the members of that group from when they joined',
+    () {
+      final me = 'a' * 64;
+      const groups = <String, int?>{'g-eng': 100, 'g-ops': null};
+      for (final (tags, createdAt, addressed) in [
+        (
+          [
+            ['g', 'g-eng'],
+          ],
+          150,
+          true,
+        ),
+        // Written at the moment the viewer joined.
+        (
+          [
+            ['g', 'g-eng'],
+          ],
+          100,
+          true,
+        ),
+        // Written before the viewer joined: like `p`, not addressed.
+        (
+          [
+            ['g', 'g-eng'],
+          ],
+          99,
+          false,
+        ),
+        // ...unless the viewer is tagged by key too.
+        (
+          [
+            ['g', 'g-eng'],
+            ['p', me],
+          ],
+          99,
+          true,
+        ),
+        // No known join time: every mention counts.
+        (
+          [
+            ['g', 'g-ops'],
+          ],
+          1,
+          true,
+        ),
+        // A group the viewer is not in, or not mentionable.
+        (
+          [
+            ['g', 'g-other'],
+          ],
+          150,
+          false,
+        ),
+        (
+          [
+            ['g'],
+          ],
+          150,
+          false,
+        ),
+      ]) {
+        expect(
+          tagsAddress(tags, me, groups: groups, createdAt: createdAt),
+          addressed,
+          reason: '$tags at $createdAt',
+        );
+      }
+      // Without the viewer's groups a `g` tag addresses no one.
+      expect(
+        tagsAddress([
+          ['g', 'g-eng'],
+        ], me),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'group mentions write one g tag each and count the people they reach',
+    () {
+      final sender = 'a' * 64;
+      final bob = 'b' * 64;
+      Set<String> people(int n, String prefix) => {
+        for (var i = 0; i < n; i++)
+          '$prefix${i.toRadixString(16).padLeft(62, '0')}',
+      };
+      expect(
+        writeMentionTags(
+          recipients: [bob],
+          references: const [],
+          members: {sender, bob},
+          groups: ['g-eng', 'g-eng', 'g-ops'],
+        ),
+        [
+          ['p', bob],
+          ['g', 'g-eng'],
+          ['g', 'g-ops'],
+        ],
+      );
+      // 30 others, Bob, who is in the group too, and the sender: 32 people.
+      checkMentionReach(
+        [bob],
+        [
+          {...people(30, 'cc'), bob, sender},
+        ],
+      );
+      final tooMany = throwsA(
+        isA<MentionTagException>().having(
+          (e) => e.error,
+          'error',
+          MentionTagError.tooMany,
+        ),
+      );
+      // The sender counts like any member: 31 others and the sender are 33.
+      expect(
+        () => checkMentionReach(
+          [bob],
+          [
+            {...people(31, 'cc'), bob, sender},
+          ],
+        ),
+        tooMany,
+      );
+      // Two groups whose union passes 32 people.
+      expect(
+        () => checkMentionReach(const [], [people(20, 'cc'), people(13, 'dd')]),
+        tooMany,
+      );
+      expect(
+        readGroupMentionTags([
+          ['g', 'g-1'],
+          ['p', bob],
+          ['g', 'g-1'],
+          ['g', ''],
+          ['g', 'g-2'],
+        ]),
+        ['g-1', 'g-2'],
+      );
+    },
+  );
+
   test('order does not depend on input order', () {
     // Review case: owned Zed, unowned Alpha, human Mary.
     const zed = MentionChoice(

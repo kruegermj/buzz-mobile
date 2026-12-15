@@ -42,6 +42,8 @@ import '../../shared/mentions/bound_mentions.dart';
 import '../../shared/mentions/mention_bindings.dart';
 import '../../shared/mentions/mention_identity_links.dart';
 import '../../shared/mentions/mention_rules.dart';
+import '../../shared/mentions/mention_tags.dart'
+    show MentionTagException, checkMentionReach, groupIdOfMentionKey;
 import '../../shared/huddle/huddle_session.dart';
 import '../../shared/relay/relay.dart';
 import '../../shared/shortcuts/keyboard_shortcuts.dart';
@@ -78,6 +80,7 @@ import 'message_content/markdown_link_mentions.dart';
 import 'mentions/mention_candidates.dart';
 import 'mentions/mention_candidates_provider.dart';
 import 'mentions/mention_ranking.dart';
+import 'mentions/mentionable_groups_provider.dart';
 import 'mentions/stable_mention_rows.dart';
 import 'photo_library.dart';
 import 'voice_note_attachment.dart';

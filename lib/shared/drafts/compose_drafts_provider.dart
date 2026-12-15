@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 import 'draft_attachments.dart';
 import '../mentions/bound_mentions.dart';
 import '../mentions/mention_bindings.dart';
+import '../mentions/mention_tags.dart' show groupIdOfMentionKey;
 import '../relay/relay.dart';
 import '../theme/theme_provider.dart';
 import '../utils/string_utils.dart';
@@ -57,7 +58,7 @@ class ComposeDraftMention {
     if (start is! int ||
         end is! int ||
         pubkey is! String ||
-        !isHexPubkey(pubkey) ||
+        !(isHexPubkey(pubkey) || (groupIdOfMentionKey(pubkey) ?? '') != '') ||
         start < 0 ||
         end <= start + 1 ||
         end > text.length ||

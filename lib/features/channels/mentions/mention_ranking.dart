@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import '../../../shared/mentions/mention_rules.dart';
 import '../../../shared/utils/string_utils.dart';
 import '../../../shared/verified_profiles/verified_profile.dart';
+import 'mentionable_groups_provider.dart';
+import '../../../shared/mentions/mention_tags.dart' show groupMentionKey;
 
 /// A mention autocomplete candidate. Mirrors the desktop's
 /// `MentionCandidateForRanking` (desktop/src/features/messages/lib/mentionRanking.ts).
@@ -28,6 +30,12 @@ class MentionCandidate {
   /// candidate whose [displayName] is NIP-FI verified.
   final List<String> aliases;
 
+  /// The mentioned group's id when this candidate is a mentionable group
+  /// rather than a person or agent. Its [pubkey] is then
+  /// [groupMentionKey] of the id, so the composer binds it like any other
+  /// pick, and the send writes a `g` tag for it instead of a `p` tag.
+  final String? groupId;
+
   const MentionCandidate({
     required this.pubkey,
     this.requiresRevalidation = false,
@@ -40,7 +48,19 @@ class MentionCandidate {
     this.ownerPubkey,
     this.contextLabel,
     this.aliases = const [],
+    this.groupId,
   });
+
+  /// A mentionable group as a pick: written `@handle`, shown with its name.
+  factory MentionCandidate.group(MentionableGroup group) => MentionCandidate(
+    pubkey: groupMentionKey(group.id),
+    displayName: group.handle,
+    secondaryLabel: group.name,
+    aliases: [if (group.name != group.handle) group.name],
+    groupId: group.id,
+  );
+
+  bool get isGroup => groupId != null;
 
   /// The row label shown in the picker.
   String get pickerLabel => contextLabel ?? label;
@@ -57,6 +77,7 @@ class MentionCandidate {
     ownerPubkey: ownerPubkey,
     contextLabel: contextLabel,
     aliases: aliases,
+    groupId: groupId,
   );
 
   /// This candidate named by its NIP-FI [verified] display name, which it is
@@ -82,6 +103,7 @@ class MentionCandidate {
         for (final alias in [declared, ...verifiedAliases(verified)])
           if (alias != null && alias.isNotEmpty && alias != name) alias,
       ],
+      groupId: groupId,
     );
   }
 

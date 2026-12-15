@@ -384,10 +384,17 @@ class FakeRelay {
         event.id.compareTo(beforeId) <= 0) {
       return false;
     }
+    if (!_reachesGroupState(filter, event)) return false;
     for (final MapEntry(:key, :value) in filter.entries) {
       if (!key.startsWith('#')) continue;
       final name = key.substring(1);
-      final wanted = (value as List).cast<String>();
+      // The live-mentions opt-in (NIP-LM) is removed before matching:
+      // events don't carry it.
+      final wanted = [
+        for (final value in (value as List).cast<String>())
+          if (!(name == 't' && value == 'buzz:mentions')) value,
+      ];
+      if (wanted.isEmpty) continue;
       if (!event.tags.any(
         (tag) => tag.length > 1 && tag[0] == name && wanted.contains(tag[1]),
       )) {
@@ -395,6 +402,60 @@ class FakeRelay {
       }
     }
     return true;
+  }
+
+  /// `POST /profiles/search`: stored kind:0 profiles whose `name` or
+  /// `display_name` contains the query, ignoring case, newest first.
+  http.Response _searchProfiles(Map<String, dynamic> body) {
+    final query = (body['query'] as String).toLowerCase();
+    final limit = body['limit'] as int;
+    bool names(NostrEvent event) {
+      try {
+        final profile = jsonDecode(event.content);
+        if (profile is! Map) return false;
+        return [
+          profile['name'],
+          profile['display_name'],
+        ].any((name) => name is String && name.toLowerCase().contains(query));
+      } on FormatException {
+        return false;
+      }
+    }
+
+    final found = [
+      for (final event in stored)
+        if (event.kind == 0 && names(event)) event,
+    ]..sort(_newestFirst);
+    return http.Response(
+      jsonEncode([for (final e in found.take(limit)) e.toJson()]),
+      200,
+    );
+  }
+
+  /// A group's state (kind:39000-39003) and membership notices
+  /// (kind:44100/44101) reach only a filter that opts in to groups
+  /// (`#t: ["group"]`, or `["mentionable"]` for group metadata) or names
+  /// the group (`#d`), as on the relay (NIP-CL named-only channels).
+  static bool _reachesGroupState(
+    Map<String, dynamic> filter,
+    NostrEvent event,
+  ) {
+    final kind = event.kind;
+    if (!(kind >= 39000 && kind <= 39003) && kind != 44100 && kind != 44101) {
+      return true;
+    }
+    final type = event.tags
+        .where((tag) => tag.length >= 2 && tag[0] == 't')
+        .map((tag) => tag[1])
+        .firstOrNull;
+    if (type != 'group') return true;
+    final types = (filter['#t'] as List?)?.cast<String>() ?? const [];
+    if (types.contains('group') ||
+        (kind == 39000 && types.contains('mentionable'))) {
+      return true;
+    }
+    final named = (filter['#d'] as List?)?.cast<String>() ?? const [];
+    return named.contains(event.getTagValue('d'));
   }
 
   Future<http.Response> _handleHttp(http.Request request) async {
@@ -406,6 +467,11 @@ class FakeRelay {
         }),
         200,
       );
+    }
+    if (request.method == 'POST' &&
+        request.url.path == '/profiles/search' &&
+        request.headers['Authorization'] != null) {
+      return _searchProfiles(jsonDecode(request.body) as Map<String, dynamic>);
     }
     if (request.method != 'POST' ||
         request.url.path != '/query' ||

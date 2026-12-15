@@ -163,6 +163,7 @@ class _MessageEditSheet extends HookConsumerWidget {
       focusNode: focusNode,
       isModifyingText: isModifyingText,
       viewer: currentPubkey,
+      offerGroups: false,
     );
     useEffect(() {
       lastObservedEditingValue.value = controller.value;

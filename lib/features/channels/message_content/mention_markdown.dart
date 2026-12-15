@@ -18,6 +18,30 @@ part of '../message_content.dart';
   return (resolved, renderedMentionBindings(content, resolved, keys));
 }
 
+/// The handles of the mentionable groups [tags] mention, keyed by
+/// [groupMentionKey], so `@handle` draws as the group's chip. A group that
+/// is not mentionable here, or a relay without group mentions, leaves the
+/// handle as text. Rows without a `g` tag watch nothing.
+Map<String, String> _groupMentionNames(WidgetRef ref, List<List<String>> tags) {
+  final ids = readGroupMentionTags(tags);
+  if (ids.isEmpty) return const {};
+  // Handles never hold a NUL, so the joined string changes only when one
+  // of these groups' handles does.
+  final handles = ref
+      .watch(
+        mentionableGroupsProvider.select(
+          (groups) => [
+            for (final id in ids) groups.value?[id]?.handle ?? '',
+          ].join('\u0000'),
+        ),
+      )
+      .split('\u0000');
+  return {
+    for (final (i, id) in ids.indexed)
+      if (handles[i].isNotEmpty) groupMentionKey(id): handles[i],
+  };
+}
+
 class _MentionMd {
   final bool ownBubble;
   final Map<String, Set<String>> bindings;
@@ -85,7 +109,10 @@ class _MentionMd {
     return WidgetSpan(
       alignment: PlaceholderAlignment.baseline,
       baseline: TextBaseline.alphabetic,
-      child: pubkey != null && onMentionTap != null
+      child:
+          pubkey != null &&
+              onMentionTap != null &&
+              groupIdOfMentionKey(pubkey) == null
           ? GestureDetector(onTap: () => onMentionTap!(pubkey), child: pill)
           : pill,
     );

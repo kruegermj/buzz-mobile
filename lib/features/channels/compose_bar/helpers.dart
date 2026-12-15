@@ -841,13 +841,50 @@ class _NonMemberMentionScan {
   /// outside people are sent as references without a prompt.
   final bool isDm;
 
+  /// The send's mentions as of the end of the scan, with any group the
+  /// relay stopped offering meanwhile kept as text ([_withCurrentGroups]).
+  final List<MentionCandidate> mentions;
+
+  /// Each mentioned group with members outside the channel, and who they
+  /// are. The group's `g` tag still goes out; inviting adds them.
+  final List<({String label, List<String> pubkeys})> groupsOutside;
+
   const _NonMemberMentionScan({
+    required this.mentions,
     required this.channelId,
     required this.outside,
     required this.canAddMembers,
     required this.isDm,
+    this.groupsOutside = const [],
   });
+
+  bool get anyOutside => outside.isNotEmpty || groupsOutside.isNotEmpty;
+
+  /// Who the prompt names: each person or agent, then each group by how
+  /// many of its members are outside.
+  List<String> get promptNames => [
+    for (final candidate in outside) candidate.label,
+    for (final group in groupsOutside)
+      group.pubkeys.length == 1
+          ? '1 member of ${group.label}'
+          : '${group.pubkeys.length} members of ${group.label}',
+  ];
 }
+
+/// A mentioned group whose members can't be read offline.
+class _GroupReachUnknown implements Exception {
+  final String handle;
+  const _GroupReachUnknown(this.handle);
+}
+
+/// Why the members check before a send failed: too many people mentioned,
+/// a group whose members can't be read offline, or a roster that could not
+/// be read.
+String _scanFailureMessage(Object error) => switch (error) {
+  MentionTagException() => 'Not sent. $error.',
+  _GroupReachUnknown(:final handle) => 'Not sent. Connect to mention @$handle.',
+  _ => 'Not sent. Couldn’t check members.',
+};
 
 /// Resolves which mentioned identities are non-members, and whether this
 /// identity may add them (see [Channel.canAddMembers]). A DM's participant set
@@ -860,8 +897,47 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   List<ChannelMember>? draftMembers,
   bool queuesOffline = false,
 }) async {
+  // A group's `g` tag reaches its members; those outside the channel are
+  // asked about below, and every member counts toward the recipient limit.
+  final requested = selectedMentions;
+  selectedMentions = _withCurrentGroups(ref, selectedMentions);
+  final groupPicks = [
+    for (final candidate in selectedMentions)
+      if (candidate.isGroup) candidate,
+  ];
+  // A group pick kept as text (see [_restoredGroupCandidates]) is no one.
+  selectedMentions = [
+    for (final candidate in selectedMentions)
+      if (groupIdOfMentionKey(candidate.pubkey) == null) candidate,
+  ];
+  // Rosters in parallel. Offline, a group whose roster this phone never read
+  // reads as empty; its reach can't be checked, so the send waits for a
+  // connection rather than queueing a message that may reach too many.
+  final rosters = await Future.wait([
+    for (final group in groupPicks)
+      ref
+          .read(channelMembersProvider(group.groupId!).future)
+          .then(
+            (members) => {
+              for (final member in members) member.pubkey.toLowerCase(),
+            },
+          ),
+  ]);
+  for (final (i, group) in groupPicks.indexed) {
+    if (rosters[i].isEmpty &&
+        ref.read(relaySessionProvider).status != SessionStatus.connected) {
+      throw _GroupReachUnknown(group.label);
+    }
+  }
+  checkMentionReach([
+    for (final candidate in selectedMentions) candidate.pubkey,
+  ], rosters);
+  // Checked again after the reads: a group turned off meanwhile sends as
+  // text.
+  final mentions = _withCurrentGroups(ref, requested);
   if (draftMembers != null) {
     return _NonMemberMentionScan(
+      mentions: mentions,
       channelId: channelId,
       outside: selectedMentions
           .where(
@@ -876,12 +952,13 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   }
 
   final none = _NonMemberMentionScan(
+    mentions: mentions,
     channelId: channelId,
     outside: const [],
     canAddMembers: true,
     isDm: false,
   );
-  if (selectedMentions.isEmpty) return none;
+  if (selectedMentions.isEmpty && groupPicks.isEmpty) return none;
 
   // A DM opened ahead of a reloading list is found without waiting for it.
   final channel =
@@ -936,13 +1013,93 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     if (memberPubkeys.contains(pubkey) || !seen.add(pubkey)) continue;
     outside.add(candidate);
   }
+  // A group's members outside the channel, each asked about once, never the
+  // sender or someone already named on their own.
+  final self = currentPubkey?.toLowerCase();
+  final groupsOutside = <({String label, List<String> pubkeys})>[];
+  // Only groups still sent as groups: one turned off during the reads is
+  // text, and nobody is invited for it.
+  final stillGroups = {for (final m in mentions) ?m.groupId};
+  for (final (i, group) in groupPicks.indexed) {
+    if (!stillGroups.contains(group.groupId)) continue;
+    final missing = [
+      for (final pubkey in rosters[i])
+        if (!memberPubkeys.contains(pubkey) && pubkey != self)
+          if (seen.add(pubkey)) pubkey,
+    ];
+    if (missing.isNotEmpty) {
+      groupsOutside.add((label: '@${group.label}', pubkeys: missing));
+    }
+  }
 
   return _NonMemberMentionScan(
+    mentions: mentions,
     channelId: channelId,
     outside: outside,
     canAddMembers: channel.canAddMembers(selfRole),
     isDm: channel.isDm,
+    groupsOutside: groupsOutside,
   );
+}
+
+/// The mentionable groups a restored draft's group picks still name, so
+/// the send revalidates them as it does people. While the relay's document
+/// or the group list is still being read (or never was, offline since
+/// launch), a saved pick stands as saved. Once both are read, a pick for a
+/// group the relay no longer offers, or for a relay without group mentions,
+/// is kept as plain `@handle` text and sends no `g` tag.
+List<MentionCandidate> _restoredGroupCandidates(
+  WidgetRef ref,
+  List<_ComposerMention> mentions,
+) {
+  if (!mentions.any((m) => m.candidate.requiresRevalidation)) return const [];
+  final groups = ref.read(mentionableGroupsProvider);
+  final settled = _groupMentionsSettled(ref);
+  return [
+    for (final m in mentions)
+      if (m.candidate.requiresRevalidation)
+        if (groupIdOfMentionKey(m.candidate.pubkey) case final id?)
+          if (groups.value?[id] case final group?)
+            MentionCandidate.group(group)
+          else
+            MentionCandidate(
+              pubkey: m.candidate.pubkey,
+              displayName: m.candidate.displayName,
+              // Unsettled: sent as saved. Settled: text only.
+              groupId: settled ? null : id,
+            ),
+  ];
+}
+
+/// Whether the relay's document and, when it routes group mentions, the
+/// group list have been read, so a group missing from them is known gone.
+bool _groupMentionsSettled(WidgetRef ref) {
+  final relay = ref.read(mentionableGroupsRelayProvider);
+  final groups = ref.read(mentionableGroupsProvider);
+  return relay.hasValue &&
+      !relay.isLoading &&
+      (relay.value == null || (groups.hasValue && !groups.isLoading));
+}
+
+/// [mentions] with each group pick the relay no longer offers kept as
+/// plain `@handle` text, as a restored pick is (see
+/// [_restoredGroupCandidates]): a group turned off while its chip sat in
+/// the composer sends no `g` tag.
+List<MentionCandidate> _withCurrentGroups(
+  WidgetRef ref,
+  List<MentionCandidate> mentions,
+) {
+  if (!mentions.any((m) => m.isGroup) || !_groupMentionsSettled(ref)) {
+    return mentions;
+  }
+  final groups = ref.read(mentionableGroupsProvider).value ?? const {};
+  return [
+    for (final m in mentions)
+      if (m.groupId case final id? when !groups.containsKey(id))
+        MentionCandidate(pubkey: m.pubkey, displayName: m.displayName)
+      else
+        m,
+  ];
 }
 
 /// The p-tags and `mention` reference tags an outgoing message should carry.
@@ -954,11 +1111,23 @@ class _OutgoingMentions {
   List<String> pubkeys;
   final List<List<String>> referenceTags = [];
   List<MentionCandidate> _invited = const [];
+  List<String> _invitedGroupMembers = const [];
 
+  /// A picked group is no one's key: it is sent as its `g` tag, beside the
+  /// references, and counted with the recipients when the send writes them.
   _OutgoingMentions(List<MentionCandidate> selectedMentions)
-    : pubkeys = LinkedHashSet<String>.from(
-        selectedMentions.map((candidate) => candidate.pubkey.toLowerCase()),
-      ).toList();
+    : pubkeys = <String>{
+        for (final candidate in selectedMentions)
+          if (groupIdOfMentionKey(candidate.pubkey) == null)
+            candidate.pubkey.toLowerCase(),
+      }.toList() {
+    referenceTags.addAll([
+      for (final id in <String>{
+        for (final candidate in selectedMentions) ?candidate.groupId,
+      })
+        ['g', id],
+    ]);
+  }
 
   void demote(Iterable<String> demoted) {
     final excluded = {for (final pubkey in demoted) pubkey.toLowerCase()};
@@ -973,16 +1142,21 @@ class _OutgoingMentions {
   }
 
   /// Applies the mention prompt's outcome: invite everyone outside, or send
-  /// with them as references. Agents and people are treated the same.
+  /// with them as references. Agents and people are treated the same. A
+  /// group's members outside are invited too, or left out: its `g` tag goes
+  /// either way and adds no reference per member.
   void resolveOutsideChoice(
     _NonMemberMentionChoice choice,
-    List<MentionCandidate> outside,
+    _NonMemberMentionScan scan,
   ) {
     switch (choice) {
       case _NonMemberMentionChoice.invite:
-        _invited = outside;
+        _invited = scan.outside;
+        _invitedGroupMembers = [
+          for (final group in scan.groupsOutside) ...group.pubkeys,
+        ];
       case _NonMemberMentionChoice.sendWithoutInviting:
-        demote([for (final candidate in outside) candidate.pubkey]);
+        demote([for (final candidate in scan.outside) candidate.pubkey]);
     }
   }
 
@@ -1002,10 +1176,15 @@ class _OutgoingMentions {
       humanPubkeys: [
         for (final candidate in _invited)
           if (!candidate.isAgent) candidate.pubkey.toLowerCase(),
+        ..._invitedGroupMembers,
       ],
       canAddMembers: scan.canAddMembers,
     );
-    demote(outcome.notAdded);
+    final groupMembers = _invitedGroupMembers.toSet();
+    demote([
+      for (final pubkey in outcome.notAdded)
+        if (!groupMembers.contains(pubkey)) pubkey,
+    ]);
     if (outcome.errors.isNotEmpty) {
       messenger?.showFeedbackSnackBar(
         SnackBar(content: Text(outcome.errors.join(' '))),

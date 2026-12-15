@@ -20,16 +20,33 @@ bool isMentionKey(String key) => _key.hasMatch(key);
 /// workflow does mention its owner. This matches the relay's
 /// `is_workflow_owner_attribution`.
 ///
+/// A `["g", <group id>]` tag addresses the viewer too when the group is in
+/// [groups], the viewer's mentionable groups, and the message was written
+/// at or after the viewer joined it ([createdAt] against the group's join
+/// time; a group with no known join time, or a message with no time, counts).
+/// Like `p`, a group mention reaches its members from when they joined.
+///
 /// Unread catch-up asks this of every message it reads, most of which carry
 /// no `p` tag, so it is one pass that does nothing for the other tags.
-bool tagsAddress(Iterable<List<String>> tags, String pubkey) {
+bool tagsAddress(
+  Iterable<List<String>> tags,
+  String pubkey, {
+  GroupMentionScope groups = const {},
+  int? createdAt,
+}) {
   String? normalized;
   var workflow = false;
   var ownerAttribution = false;
   for (final tag in tags) {
     if (tag.length < 2) continue;
     final name = tag[0];
-    if (name == 'p') {
+    if (name == 'g') {
+      if (groups.isEmpty || !groups.containsKey(tag[1])) continue;
+      final joinedAt = groups[tag[1]];
+      if (joinedAt == null || createdAt == null || createdAt >= joinedAt) {
+        return true;
+      }
+    } else if (name == 'p') {
       if (tag[1].toLowerCase() != (normalized ??= pubkey.toLowerCase())) {
         continue;
       }
@@ -41,6 +58,33 @@ bool tagsAddress(Iterable<List<String>> tags, String pubkey) {
     }
   }
   return ownerAttribution && !workflow;
+}
+
+const _groupKeyPrefix = 'group:';
+
+/// The key a picked group is bound under in the composer, where every other
+/// pick is bound under a public key. It is never a valid public key, so no
+/// person path can mistake it for one.
+String groupMentionKey(String groupId) => '$_groupKeyPrefix$groupId';
+
+/// The group id [key] names, or null for a person's or agent's key.
+String? groupIdOfMentionKey(String key) => key.startsWith(_groupKeyPrefix)
+    ? key.substring(_groupKeyPrefix.length)
+    : null;
+
+/// The viewer's mentionable groups, by group id, each with the time in Unix
+/// seconds the viewer joined it, or null when that time is unknown.
+typedef GroupMentionScope = Map<String, int?>;
+
+/// The group ids a message's `["g", <id>]` tags name, in first-seen order.
+List<String> readGroupMentionTags(Iterable<List<String>> tags) {
+  final ids = <String>[];
+  for (final tag in tags) {
+    if (tag.length >= 2 && tag[0] == 'g' && tag[1].isNotEmpty) {
+      if (!ids.contains(tag[1])) ids.add(tag[1]);
+    }
+  }
+  return ids;
 }
 
 /// Why a writer refused a message's mention tags.
@@ -59,13 +103,16 @@ class MentionTagException implements Exception {
   };
 }
 
-/// The ordered `p` and `mention` tags for one message. [members] must hold
-/// the channel members, including the sender. Throws [MentionTagException]
-/// instead of dropping or converting a bad key.
+/// The ordered `p`, `g` and `mention` tags for one message. [members] must
+/// hold the channel members, including the sender. [groups] are the ids of
+/// the mentioned groups, one `g` tag each; the people they reach are counted
+/// where their rosters are known, by [checkMentionReach]. Throws
+/// [MentionTagException] instead of dropping or converting a bad key.
 List<List<String>> writeMentionTags({
   required Iterable<String> recipients,
   required Iterable<String> references,
   required Set<String> members,
+  Iterable<String> groups = const [],
 }) {
   List<String> unique(Iterable<String> keys) {
     final list = <String>[];
@@ -88,8 +135,26 @@ List<List<String>> writeMentionTags({
   }
   return [
     for (final key in p) ['p', key],
+    for (final id in {...groups}) ['g', id],
     for (final key in mention) ['mention', key],
   ];
+}
+
+/// Throws [MentionTagException] when [recipients] and the members of the
+/// mentioned groups, [groupMembers], are more than [maxMentionTagKeys]
+/// people together. Each person counts once, the sender included, as the
+/// relay counts them for push.
+void checkMentionReach(
+  Iterable<String> recipients,
+  Iterable<Set<String>> groupMembers,
+) {
+  final reached = {
+    for (final key in recipients) key.toLowerCase(),
+    for (final group in groupMembers) ...group,
+  };
+  if (reached.length > maxMentionTagKeys) {
+    throw const MentionTagException(MentionTagError.tooMany);
+  }
 }
 
 /// The keys a message addresses ([mentions]) and names without notifying

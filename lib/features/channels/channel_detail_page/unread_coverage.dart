@@ -37,4 +37,25 @@ extension on _MessageList {
           shown.contains(message.id);
     });
   }
+
+  /// [readingMarks] for this list: what reading [visible] marks read.
+  Map<String, int> _readingMarks(
+    WidgetRef ref, {
+    required bool isDm,
+    required List<TimelineMessage> loaded,
+    required Iterable<TimelineMessage> visible,
+    required TimelineMessage? bottom,
+    required void Function(String scope) onCatchUp,
+  }) => readingMarks(
+    readState: ref.read(readStateProvider),
+    channelId: channelId,
+    isDm: isDm,
+    currentPubkey: currentPubkey,
+    loaded: loaded,
+    visible: visible,
+    bottom: bottom,
+    flat: flat,
+    onCatchUp: onCatchUp,
+    mentionGroups: ref.read(myMentionableGroupsProvider),
+  );
 }

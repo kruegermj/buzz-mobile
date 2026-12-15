@@ -47,6 +47,10 @@ class MessagePreview extends HookConsumerWidget {
         baseStyle ??
         context.textTheme.bodyMedium?.copyWith(color: context.colors.onSurface);
     final mentionPubkeys = loadMentionProfiles(ref, tags, mentionNames);
+    final groupNames = _groupMentionNames(ref, tags);
+    final names = groupNames.isEmpty
+        ? mentionNames
+        : {...mentionNames, ...groupNames};
     final channelNames = ref.watch(channelIdsByNameProvider);
     final palette = ref.watch(customEmojiListProvider);
     final pieces = useMemoized(
@@ -58,10 +62,10 @@ class MessagePreview extends HookConsumerWidget {
           maxLines: maxLines,
           mentionBindings: renderedMentionBindings(
             source,
-            mentionNames,
+            names,
             mentionPubkeys,
           ),
-          mentionNames: mentionNames,
+          mentionNames: names,
           mentionLabels: mentionLabels,
           customEmoji: _referencedCustomEmoji(
             source,
@@ -80,6 +84,8 @@ class MessagePreview extends HookConsumerWidget {
         tags,
         maxLines,
         mentionNames,
+        // Group handles, as a value: the map itself is new on each build.
+        [for (final e in groupNames.entries) '${e.key}=${e.value}'].join(','),
         mentionLabels,
         channelNames,
         palette,

@@ -113,22 +113,32 @@ class _MentionSuggestions extends StatelessWidget {
             enabled: available,
             dense: true,
             visualDensity: VisualDensity.compact,
-            leading: AvatarImage(
-              imageUrl: avatarUrl,
-              radius: 18,
-              backgroundColor: context.controlSurface,
-              fallback: Text(
-                // Name-derived for named candidates; keyed to the hex
-                // public key for unnamed ones so the compact-npub label
-                // doesn't render `N` for everyone.
-                candidate.initial,
-                style: messageCaptionTextStyle.copyWith(
-                  color: context.colors.onPrimaryContainer,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              isAgent: candidate.isAgent,
-            ),
+            leading: candidate.isGroup
+                ? CircleAvatar(
+                    radius: 18,
+                    backgroundColor: context.controlSurface,
+                    child: Icon(
+                      BuzzIcons.users,
+                      size: 18,
+                      color: context.colors.onSurfaceVariant,
+                    ),
+                  )
+                : AvatarImage(
+                    imageUrl: avatarUrl,
+                    radius: 18,
+                    backgroundColor: context.controlSurface,
+                    fallback: Text(
+                      // Name-derived for named candidates; keyed to the hex
+                      // public key for unnamed ones so the compact-npub label
+                      // doesn't render `N` for everyone.
+                      candidate.initial,
+                      style: messageCaptionTextStyle.copyWith(
+                        color: context.colors.onPrimaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    isAgent: candidate.isAgent,
+                  ),
             title: Row(
               children: [
                 Flexible(
@@ -169,6 +179,19 @@ abstract final class _MentionSuggestionInfo {
     required String? currentPubkey,
     required Map<String, UserProfile> userCache,
   }) {
+    if (candidate.isGroup) {
+      final style = messageBylineTextStyle.copyWith(
+        color: context.colors.onSurfaceVariant,
+      );
+      final name = candidate.secondaryLabel;
+      return Text(
+        name == null || name == candidate.label
+            ? 'group'
+            : 'group \u00b7 $name',
+        style: style,
+        overflow: TextOverflow.ellipsis,
+      );
+    }
     final ownerLabel = candidate.isAgent
         ? formatOwnerLabel(candidate.ownerPubkey, currentPubkey, userCache)
         : null;

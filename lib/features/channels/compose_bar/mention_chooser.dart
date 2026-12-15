@@ -66,14 +66,18 @@ MentionCandidate? _spaceMention(
   required int opening,
   required _MentionRows shown,
   required String? viewer,
+  required bool offerGroups,
 }) {
-  final ranked = ref.read(
-    mentionCandidatesProvider((
-      channelId: channelId,
-      query: query,
-      opening: opening,
-    )),
-  );
+  final ranked = [
+    for (final candidate in ref.read(
+      mentionCandidatesProvider((
+        channelId: channelId,
+        query: query,
+        opening: opening,
+      )),
+    ))
+      if (offerGroups || !candidate.isGroup) candidate,
+  ];
   final key = exactMention([
     for (final candidate in ranked) mentionChoiceOf(candidate, viewer),
   ], query);
@@ -133,6 +137,9 @@ _MentionChooser _useMentionChooser(
   required FocusNode focusNode,
   required ObjectRef<bool> isModifyingText,
   required String? viewer,
+  // The edit sheet adds no tags, so it offers no group, which only its `g`
+  // tag names: neither as a row nor through Space.
+  bool offerGroups = true,
 }) {
   final query = useState<String?>(null);
   final startIdx = useState(-1);
@@ -200,6 +207,7 @@ _MentionChooser _useMentionChooser(
               opening: opening.value,
               shown: shown.value,
               viewer: viewerRef.value,
+              offerGroups: offerGroups,
             )
           : null;
       if (chosen != null) {
@@ -221,12 +229,24 @@ _MentionChooser _useMentionChooser(
   }
 
   // Ranked rows; shown rows hold still while the query stays.
-  final rows = _useMentionRows(
+  final ranked = _useMentionRows(
     ref,
     channelId: channelId,
     query: query.value,
     opening: opening.value,
   );
+  final rows = offerGroups || !ranked.rows.any((row) => row.isGroup)
+      ? ranked
+      : (
+          rows: [
+            for (final row in ranked.rows)
+              if (!row.isGroup) row,
+          ],
+          unavailable: ranked.unavailable,
+          searchFailed: ranked.searchFailed,
+          reserveHeight: ranked.reserveHeight,
+          searching: ranked.searching,
+        );
   shown.value = rows;
 
   // Resolve owner names for the visible "managed by …" subtitles.

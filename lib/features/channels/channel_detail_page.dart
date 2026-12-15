@@ -141,6 +141,7 @@ import 'reading_marks.dart';
 import 'message_row_cache.dart';
 import 'timeline_message.dart';
 import 'edit_authority.dart';
+import 'mentions/mentionable_groups_provider.dart';
 
 part 'channel_detail_page/message_list.dart';
 part 'channel_detail_page/initial_thread_route.dart';
