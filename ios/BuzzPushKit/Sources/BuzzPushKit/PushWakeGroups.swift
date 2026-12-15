@@ -68,12 +68,16 @@ public struct PushWakeGroups: Equatable, Sendable {
     let notices = events.filter { event in
       (event.kind == 44100 || event.kind == 44101) && Self.tag("h", in: event) != nil
         && authority.signs(event)
-    }.sorted { $0.createdAt < $1.createdAt }
+    }.sorted {
+      // Oldest first; at the same second a leave before a join, as on Android.
+      $0.createdAt != $1.createdAt ? $0.createdAt < $1.createdAt : $0.kind > $1.kind
+    }
     var joinedBy: [String: VerifiedNostrEvent] = [:]
     for notice in notices {
       guard let id = Self.tag("h", in: notice) else { continue }
       if notice.kind == 44101 {
-        joinedBy.removeValue(forKey: id)
+        // A leave changes membership, so it is verified too.
+        if joinedBy[id] != nil, authority.verify(notice) { joinedBy.removeValue(forKey: id) }
       } else if joinedBy[id] == nil {
         joinedBy[id] = notice
       }
@@ -109,9 +113,17 @@ public struct PushWakeGroups: Equatable, Sendable {
   public static func mentionableGroups(
     _ events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority
   ) -> Set<String> {
-    let newest = newestByID(events.filter { $0.kind == 39000 && authority.signs($0) })
-    return Set(
-      newest.filter { isMentionable($0.value) && authority.verify($0.value) }.keys)
+    Set(metadata(events, authority: authority).filter { $0.value }.keys)
+  }
+
+  /// Each group in `events` (kind 39000) whose newest metadata the relay
+  /// signed, and whether it is mentionable now.
+  private static func metadata(
+    _ events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority
+  ) -> [String: Bool] {
+    newestByID(events.filter { $0.kind == 39000 && authority.signs($0) })
+      .filter { authority.verify($0.value) }
+      .mapValues { isMentionable($0) }
   }
 
   private static func newestByID(_ events: [VerifiedNostrEvent]) -> [String: VerifiedNostrEvent] {
@@ -201,20 +213,32 @@ public struct PushWakeGroups: Equatable, Sendable {
   /// Who the groups a message names reach, the answer to `reachFilters`:
   /// which are mentionable now, and the members of those whose roster was read.
   public struct Reach: Equatable, Sendable {
+    /// Groups whose metadata was read.
+    public let described: Set<String>
     public let mentionable: Set<String>
     public let members: [String: Set<String>]
+
+    public init(
+      described: Set<String>? = nil, mentionable: Set<String>, members: [String: Set<String>]
+    ) {
+      self.described = described ?? mentionable
+      self.mentionable = mentionable
+      self.members = members
+    }
   }
 
   public static func reach(
     _ events: [VerifiedNostrEvent], authority: PushWakeGroupAuthority
   ) -> Reach {
-    let mentionable = mentionableGroups(events, authority: authority)
+    let described = metadata(events, authority: authority)
+    let mentionable = Set(described.filter { $0.value }.keys)
     let rosters = newestByID(
       events.filter { event in
         event.kind == 39002 && authority.signs(event)
           && tag("d", in: event).map(mentionable.contains) == true
       })
     return Reach(
+      described: Set(described.keys),
       mentionable: mentionable,
       members: rosters.filter { authority.verify($0.value) }.mapValues { roster in
         Set(roster.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
@@ -236,10 +260,17 @@ public struct PushWakeGroups: Equatable, Sendable {
     guard let reach else { return unknown }
     var reached = Set(
       event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
-    for id in groups where reach.mentionable.contains(id) {
-      guard let members = reach.members[id] else { return unknown }
-      reached.formUnion(members)
+    // People known to be reached already past the limit put it over; otherwise
+    // a group whose reach is unknown (no metadata or no roster) is `unknown`.
+    var unread = false
+    for id in groups {
+      if !reach.described.contains(id) {
+        unread = true
+      } else if reach.mentionable.contains(id) {
+        if let members = reach.members[id] { reached.formUnion(members) } else { unread = true }
+      }
     }
-    return reached.count <= maximum
+    if reached.count > maximum { return false }
+    return !unread || unknown
   }
 }

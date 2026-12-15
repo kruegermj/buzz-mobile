@@ -530,8 +530,12 @@ Future<void> _resolveCommunity(
   // Group state routes a message only when the relay signed it, so groups
   // are used only once the relay's key is known: the group steps wait for it
   // briefly, and without it the wake reads as it did before group mentions.
+  var keyWaited = false;
   Future<PushWakeGroupAuthority?> groupAuthority() async {
-    if (relayKey == null) {
+    // Waits once per wake: a key that didn't arrive in time isn't waited for
+    // again.
+    if (relayKey == null && !keyWaited) {
+      keyWaited = true;
       await relayKeyRead.timeout(const Duration(seconds: 2), onTimeout: () {});
     }
     final key = relayKey;
@@ -599,7 +603,8 @@ Future<void> _resolveCommunity(
       } on Object catch (error) {
         // Group reads never cost the messages: a page that fails with them,
         // too big to take or otherwise, is asked for again without them.
-        if (notices || metadata) {
+        // A timeout isn't asked again, so it costs no more time than before.
+        if ((notices || metadata) && error is! TimeoutException) {
           readGroupNotices = false;
           readGroupMetadata = false;
           continue;

@@ -129,6 +129,14 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
   }
 
   func testGroupOnlyMentionResolvesThroughTheMentionLease() throws {
+    try assertGroupOnlyMention(rosterReadable: true)
+  }
+
+  func testGroupOnlyMentionWithAnUnreadableRosterIsWithheld() throws {
+    try assertGroupOnlyMention(rosterReadable: false)
+  }
+
+  private func assertGroupOnlyMention(rosterReadable: Bool) throws {
     let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
     let groupID = "223e4567-e89b-42d3-a456-426614174001"
     func relayEvent(_ kind: Int, _ tags: [[String]]) throws -> VerifiedNostrEvent {
@@ -157,7 +165,8 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
       lock.unlock()
       let events: [VerifiedNostrEvent]
       if body.contains("39002") {
-        events = [roster]
+        // The reach read asks for the named groups' metadata and rosters.
+        events = rosterReadable ? [metadata, roster] : [metadata]
       } else if body.contains("#g") {
         events = [metadata, mention]
       } else {
@@ -176,6 +185,11 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
       notificationSessionID: "test-session")
     let result = resolve(makeResolver(communitiesData: try snapshotData([community])))
 
+    guard rosterReadable else {
+      // A group-only mention whose reach can't be counted doesn't show.
+      XCTAssertNil(result)
+      return
+    }
     XCTAssertEqual(result?.body, "@eng ship it")
     lock.lock()
     defer { lock.unlock() }

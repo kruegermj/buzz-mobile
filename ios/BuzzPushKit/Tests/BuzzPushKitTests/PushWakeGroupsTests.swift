@@ -93,8 +93,18 @@ final class PushWakeGroupsTests: XCTestCase {
     XCTAssertTrue(within(["eng"], reach: reach))
     // With the viewer, 21 people.
     XCTAssertFalse(within(["eng", "others"], reach: reach))
-    // A group that isn't mentionable reaches nobody.
-    XCTAssertTrue(within(["eng", "retired"], reach: reach))
+    // A group whose metadata says it isn't mentionable reaches nobody; one
+    // whose metadata wasn't read is unknown.
+    let described = PushWakeGroups.Reach(
+      described: ["eng", "others", "retired"], mentionable: ["eng", "others"],
+      members: ["eng": [mine], "others": Set(crowd)])
+    XCTAssertTrue(within(["eng", "retired"], reach: described))
+    XCTAssertFalse(within(["eng", "missing"], reach: described))
+    // Known people already past the limit put it over, even with a group unread.
+    let partial = PushWakeGroups.Reach(
+      described: ["others", "eng"], mentionable: ["others", "eng"],
+      members: ["others": Set(crowd + [mine])])
+    XCTAssertFalse(within(["others", "eng"], unknown: true, reach: partial))
     // Unknown reach: within only for a message the lease matched by `p`.
     let unread = PushWakeGroups.Reach(mentionable: ["eng"], members: [:])
     XCTAssertFalse(within(["eng"], reach: unread))
