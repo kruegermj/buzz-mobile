@@ -86,7 +86,13 @@ class ForegroundShownRecorder {
     if (!_isForeground()) return;
     if (event.pubkey.toLowerCase() == myPubkey.toLowerCase()) return;
     if (event.channelId == null) return;
-    if (!subscriptions.any((s) => pushSubscriptionMatches(s, event))) return;
+    // A message that names a group may mention the viewer through it, which
+    // the leases' `p` filters can't see; recording it as shown only keeps a
+    // later wake from showing it again.
+    if (!subscriptions.any((s) => pushSubscriptionMatches(s, event)) &&
+        !_namesGroup(event)) {
+      return;
+    }
     final id = event.id;
     if (!_eventId.hasMatch(id)) return;
     if (!_handled.add(id)) return;
@@ -165,3 +171,7 @@ final foregroundShownRecorderProvider = Provider.autoDispose<void>((ref) {
         .addLiveEventObserver(recorder.observe),
   );
 });
+
+bool _namesGroup(NostrEvent event) =>
+    EventKind.channelMessageEventKinds.contains(event.kind) &&
+    event.tags.any((tag) => tag.length >= 2 && tag[0] == 'g');

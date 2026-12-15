@@ -6,76 +6,98 @@ final class PushWakeGroupsTests: XCTestCase {
   private let mine = String(repeating: "a", count: 64)
   private let friend = String(repeating: "b", count: 64)
   private let relay = String(repeating: "c", count: 64)
+  private let trustAll: (VerifiedNostrEvent) -> Bool = { _ in true }
 
   private func event(
     kind: Int, createdAt: Int = 1_000, pubkey: String? = nil, tags: [[String]]
   ) -> VerifiedNostrEvent {
     VerifiedNostrEvent(
-      id: String(format: "%064x", tags.description.hashValue & 0xffff), pubkey: pubkey ?? relay,
+      id: String(repeating: "d", count: 64), pubkey: pubkey ?? relay,
       createdAt: createdAt, kind: kind, tags: tags, content: "",
       sig: String(repeating: "e", count: 128))
   }
 
-  private func group(
-    _ id: String, mentionable: Bool = true, labelOnly: Bool = false, member: Bool = true,
-    others: [String] = [], joinedAt: Int? = nil
-  ) -> [VerifiedNostrEvent] {
-    var metadata: [[String]] = [["d", id], ["t", "group"]]
-    if mentionable || labelOnly { metadata.append(["t", "mentionable"]) }
-    metadata.append(["handle", id])
-    if mentionable { metadata.append(["mentionable"]) }
-    var roster: [[String]] = [["d", id], ["t", "group"]]
-    if member { roster.append(["p", mine]) }
-    roster += others.map { ["p", $0] }
-    var events = [event(kind: 39000, tags: metadata), event(kind: 39002, tags: roster)]
-    if let joinedAt {
-      events.append(
-        event(kind: 44100, createdAt: joinedAt, tags: [["p", mine], ["h", id], ["t", "group"]]))
-    }
-    return events
+  private func notice(_ id: String, joined: Bool = true, at createdAt: Int) -> VerifiedNostrEvent
+  {
+    event(
+      kind: joined ? 44100 : 44101, createdAt: createdAt,
+      tags: [["p", mine], ["h", id], ["t", "group"]])
+  }
+
+  private func metadata(_ id: String, mentionable: Bool = true, labelOnly: Bool = false)
+    -> VerifiedNostrEvent
+  {
+    var tags: [[String]] = [["d", id], ["t", "group"]]
+    if mentionable || labelOnly { tags.append(["t", "mentionable"]) }
+    tags.append(["handle", id])
+    if mentionable { tags.append(["mentionable"]) }
+    return event(kind: 39000, tags: tags)
+  }
+
+  private func roster(_ id: String, _ people: [String]) -> VerifiedNostrEvent {
+    event(kind: 39002, tags: [["d", id], ["t", "group"]] + people.map { ["p", $0] })
   }
 
   private let lease = PushResolutionPolicy(
     filter: PushLeaseFilter(kinds: [9], pTags: [String(repeating: "a", count: 64)]),
     suppress: PushLeaseSuppression(pTagsMax: 20))
 
-  private func mention(_ id: String, at createdAt: Int = 2_000) -> VerifiedNostrEvent {
-    event(kind: 9, createdAt: createdAt, pubkey: friend, tags: [["h", "room"], ["g", id]])
+  private func mention(_ ids: [String], at createdAt: Int = 2_000) -> VerifiedNostrEvent {
+    event(
+      kind: 9, createdAt: createdAt, pubkey: friend,
+      tags: [["h", "room"]] + ids.map { ["g", $0] })
   }
 
-  func testOnlyTheViewersMentionableGroupsCount() {
-    let crowd = (0..<20).map { String(format: "%064x", $0 + 100) }
-    let groups = PushWakeGroups(
-      events: group("eng", joinedAt: 1_500)
-        + group("design", mentionable: false)
-        + group("legacy", mentionable: false, labelOnly: true)
-        + group("ops", member: false)
-        + group("crowd", others: crowd),
-      mine: mine)
+  func testOnlyTheViewersMentionableGroupsCountFromWhenItJoined() {
+    let joined = PushWakeGroups(
+      notices: [
+        notice("eng", at: 1_500), notice("design", at: 1_500), notice("legacy", at: 1_500),
+        notice("left", at: 1_200), notice("left", joined: false, at: 1_300),
+      ],
+      trusted: trustAll)
+    XCTAssertEqual(Set(joined.ids), ["eng", "design", "legacy"])
 
-    XCTAssertEqual(groups.ids, ["eng", "crowd"])
-    XCTAssertTrue(groups.matches(event: mention("eng"), policy: lease))
-    // Before the viewer joined, a group it isn't in or that isn't mentionable,
-    // and a group whose members pass the lease's limit.
-    XCTAssertFalse(groups.matches(event: mention("eng", at: 1_000), policy: lease))
-    XCTAssertFalse(groups.matches(event: mention("design"), policy: lease))
-    XCTAssertFalse(groups.matches(event: mention("legacy"), policy: lease))
-    XCTAssertFalse(groups.matches(event: mention("ops"), policy: lease))
-    XCTAssertFalse(groups.matches(event: mention("crowd"), policy: lease))
+    let groups = joined.withMetadata(
+      [
+        metadata("eng"), metadata("design", mentionable: false),
+        metadata("legacy", mentionable: false, labelOnly: true), metadata("ops"),
+      ],
+      trusted: trustAll)
+    XCTAssertEqual(groups.mentionable, ["eng"])
+    XCTAssertTrue(groups.matches(event: mention(["eng"]), policy: lease))
+    XCTAssertFalse(groups.matches(event: mention(["eng"], at: 1_000), policy: lease))
+    for id in ["design", "legacy", "ops", "left"] {
+      XCTAssertFalse(groups.matches(event: mention([id]), policy: lease), id)
+    }
+  }
+
+  func testUntrustedStateIsIgnored() {
+    let joined = PushWakeGroups(
+      notices: [notice("eng", at: 1_500)], trusted: { $0.pubkey == self.friend })
+    XCTAssertFalse(joined.hasCandidates)
+  }
+
+  func testReachCountsEveryNamedGroupsMembers() {
+    let crowd = (0..<20).map { String(format: "%064x", $0 + 100) }
+    let members = PushWakeGroups.members(
+      [roster("eng", [mine]), roster("others", crowd)], trusted: trustAll)
+    XCTAssertTrue(PushWakeGroups.withinReach(mention(["eng"]), policy: lease, members: members))
+    // With the viewer, 21 people.
+    XCTAssertFalse(
+      PushWakeGroups.withinReach(mention(["eng", "others"]), policy: lease, members: members))
+    // A roster that couldn't be read counts as over.
+    XCTAssertFalse(
+      PushWakeGroups.withinReach(mention(["unknown"]), policy: lease, members: members))
   }
 
   func testGroupQueryReplacesTheViewerWithItsGroups() {
-    let groups = PushWakeGroups(events: group("eng"), mine: mine)
+    let groups = PushWakeGroups(notices: [notice("eng", at: 1_500)], trusted: trustAll)
     XCTAssertTrue(PushWakeGroups.isMentionLease(lease, mine: mine))
-    let query = groups.query(for: lease, limit: 10)
+    let channelLease = PushResolutionPolicy(
+      filter: PushLeaseFilter(kinds: [9], hTags: ["dm"]))
+    XCTAssertFalse(PushWakeGroups.isMentionLease(channelLease, mine: mine))
+    let query = groups.query(for: lease, limit: 50)
     XCTAssertNil(query["#p"])
     XCTAssertEqual(query["#g"] as? [String], ["eng"])
-    XCTAssertEqual(query["kinds"] as? [Int], [9])
-  }
-
-  func testWithoutMentionableGroupsNothingChanges() {
-    let groups = PushWakeGroups(events: group("design", mentionable: false), mine: mine)
-    XCTAssertTrue(groups.isEmpty)
-    XCTAssertFalse(groups.matches(event: mention("design"), policy: lease))
   }
 }

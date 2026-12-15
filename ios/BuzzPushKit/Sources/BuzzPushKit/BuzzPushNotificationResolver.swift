@@ -197,8 +197,8 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       return
     }
     // A mention lease could have been woken by a group mention, which tags the
-    // viewer's mentionable group (`g`) instead of the viewer: the first request
-    // also reads those groups (see PushWakeGroups).
+    // viewer's group (`g`) instead of the viewer: the first request also reads
+    // the viewer's group notices (see PushWakeGroups).
     let readsGroups = community.policies.contains {
       PushWakeGroups.isMentionLease($0, mine: mine)
     }
@@ -208,7 +208,7 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       let url = URL(string: "/query", relativeTo: relayURL),
       let body = try? JSONSerialization.data(
         withJSONObject: community.policies.map { $0.filter.queryFilter(since: nil, limit: 10) }
-          + (readsGroups ? PushWakeGroups.filters(mine: mine) : [])
+          + (readsGroups ? [PushWakeGroups.noticeFilter(mine: mine)] : [])
       )
     else {
       completion([], nil)
@@ -227,57 +227,97 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       }
     } completion: { result, assertion in
       let (data, response) = result
-      guard self.matchingPrivateKey(for: community) != nil, self.isCurrent(assertion),
-        let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
-        let data, let events = try? JSONDecoder().decode([VerifiedNostrEvent].self, from: data)
+      guard let events = self.decode(data, response, community: community, assertion: assertion)
       else {
         completion([], assertion)
         return
       }
-      let groups = readsGroups ? PushWakeGroups(events: events, mine: mine) : .none
-      func finish(_ found: [VerifiedNostrEvent]) {
-        completion(
-          Self.messages(
-            events: found.filter { event in
-              event.hasValidIDAndSignature()
-                && community.policies.contains { policy in
-                  PushLeaseMatcher.matches(event: event, policy: policy)
-                    || groups.matches(event: event, policy: policy)
-                }
-            },
-            community: community
-          ), assertion)
+      // Group state routes a message only when the relay signed it.
+      let authority = community.relayMetadataPubkey?.lowercased()
+      let trusted: (VerifiedNostrEvent) -> Bool = { event in
+        (authority == nil || event.pubkey.lowercased() == authority) && event.hasValidIDAndSignature()
       }
-      // No mentionable groups (always so on a relay without group mentions):
-      // nothing more to read.
-      let groupQueries = community.policies
-        .filter { PushWakeGroups.isMentionLease($0, mine: mine) }
-        .map { groups.query(for: $0, limit: 10) }
-      guard !groups.isEmpty, !groupQueries.isEmpty,
-        let groupBody = try? JSONSerialization.data(withJSONObject: groupQueries)
-      else {
-        finish(events)
-        return
-      }
-      // The group mentions, read with the same identity. A read that fails
-      // still shows what the first one found.
-      self.send(
-        url: url, body: groupBody, privateKey: privateKey,
-        federatedIdentity: assertion?.header, session: self.session,
-        canRetry: {
-          self.matchingPrivateKey(for: community) == privateKey && self.isCurrent(assertion)
-        }
-      ) { data, response in
-        guard self.matchingPrivateKey(for: community) != nil, self.isCurrent(assertion),
-          let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
-          let data, let more = try? JSONDecoder().decode([VerifiedNostrEvent].self, from: data)
-        else {
-          finish(events)
+      // Each later read is short and not retried, so the messages already
+      // found still show inside the extension's time.
+      func read(_ filters: [[String: Any]], then: @escaping ([VerifiedNostrEvent]?) -> Void) {
+        guard let groupBody = try? JSONSerialization.data(withJSONObject: filters) else {
+          then(nil)
           return
         }
-        finish(events + more)
+        self.send(
+          url: url, body: groupBody, privateKey: privateKey,
+          federatedIdentity: assertion?.header, session: self.session, timeout: 4, canRetry: nil
+        ) { data, response in
+          then(self.decode(data, response, community: community, assertion: assertion))
+        }
+      }
+      func finish(_ found: [VerifiedNostrEvent], _ groups: PushWakeGroups) {
+        let candidates = found.filter { event in
+          event.hasValidIDAndSignature()
+            && community.policies.contains { policy in
+              PushLeaseMatcher.matches(event: event, policy: policy)
+                || (PushWakeGroups.isMentionLease(policy, mine: mine)
+                  && groups.matches(event: event, policy: policy))
+            }
+        }
+        func select(_ members: [String: Set<String>]) {
+          completion(
+            Self.messages(
+              events: candidates.filter { event in
+                community.policies.contains { policy in
+                  (PushLeaseMatcher.matches(event: event, policy: policy)
+                    || (PushWakeGroups.isMentionLease(policy, mine: mine)
+                      && groups.matches(event: event, policy: policy)))
+                    && PushWakeGroups.withinReach(event, policy: policy, members: members)
+                }
+              },
+              community: community
+            ), assertion)
+        }
+        // A message that names groups reaches their members too, and a lease's
+        // `p_tags_max` counts them all, as the relay does: their rosters are read
+        // once, for just those groups. One that can't be read counts as over.
+        let named = PushWakeGroups.mentionedGroups(candidates)
+        guard !named.isEmpty, community.policies.contains(where: { $0.suppress != nil }) else {
+          select([:])
+          return
+        }
+        read([PushWakeGroups.membersFilter(named)]) { rosters in
+          select(PushWakeGroups.members(rosters ?? [], trusted: trusted))
+        }
+      }
+      let joined = readsGroups ? PushWakeGroups(notices: events, trusted: trusted) : .none
+      guard joined.hasCandidates else {
+        finish(events, .none)
+        return
+      }
+      // Which of the viewer's groups are mentionable, and each mention lease's
+      // messages that name them. A read that fails still shows what the first
+      // one found.
+      let groupQueries = community.policies
+        .filter { PushWakeGroups.isMentionLease($0, mine: mine) }
+        .map { joined.query(for: $0, limit: 50) }
+      read([joined.metadataFilter] + groupQueries) { more in
+        guard let more else {
+          finish(events, .none)
+          return
+        }
+        finish(events + more, joined.withMetadata(more, trusted: trusted))
       }
     }
+  }
+
+  /// `data` as events, when the account and its assertion are still current
+  /// and the relay answered with success.
+  private func decode(
+    _ data: Data?, _ response: URLResponse?, community: PushLeaseCommunity,
+    assertion: BuzzRelayAssertion?
+  ) -> [VerifiedNostrEvent]? {
+    guard matchingPrivateKey(for: community) != nil, isCurrent(assertion),
+      let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+      let data
+    else { return nil }
+    return try? JSONDecoder().decode([VerifiedNostrEvent].self, from: data)
   }
 
   /// Runs `attempt` with the relay's NIP-FI assertion, if any. A hosted relay is tried without
@@ -346,13 +386,14 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
 
   private func send(
     url: URL, body: Data, privateKey: String, federatedIdentity: String?, session: URLSession,
+    timeout: TimeInterval = 8,
     canRetry: (() -> Bool)?,
     completion: @escaping (Data?, URLResponse?) -> Void
   ) {
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.httpBody = body
-    request.timeoutInterval = 8
+    request.timeoutInterval = timeout
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     guard
       let auth = try? NostrHTTPAuth.authorizationHeader(

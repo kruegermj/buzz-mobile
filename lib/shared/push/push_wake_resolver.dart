@@ -19,6 +19,7 @@ import '../relay/thread_reference.dart' show isBroadcastReply;
 import '../utils/string_utils.dart';
 import 'notification_body.dart';
 import 'push_wake_avatars.dart';
+import 'push_subscription.dart' show BuzzPushSubscription;
 import 'push_wake_eligibility.dart';
 import 'shown_message_store.dart';
 import 'push_wake_groups.dart';
@@ -515,18 +516,36 @@ Future<void> _resolveCommunity(
   };
   final since =
       from.millisecondsSinceEpoch ~/ 1000 - shownMessageReorderWindow.inSeconds;
-  // Reads every subscription's messages since [since], newest first, a page
-  // at a time. A relay answers a filter's newest `limit` events, so when
-  // messages that can't notify (already shown, muted, or my own) fill a page,
-  // an eligible one may sit behind them: a subscription whose page came back
-  // full is read again below the oldest event it returned.
+  // The relay's metadata key is read alongside the message fetch, and the
+  // names step uses it only if it has arrived by then: it never waits for it.
+  // A read that fails or hasn't finished means no key, so the channel title
+  // falls back and the sender names don't depend on it.
+  String? relayKey;
+  if (relayMetadataKey != null) {
+    unawaited(
+      Future.sync(() => relayMetadataKey(community)).then<void>(
+        (key) => relayKey = key?.toLowerCase(),
+        onError: (Object _) {},
+      ),
+    );
+  }
+  // Group state routes a message only when the relay signed it: a verified
+  // signature, and the relay's key once it is known.
+  bool trusted(NostrEvent event) =>
+      (relayKey == null || event.pubkey.toLowerCase() == relayKey) &&
+      _hasValidIdAndSignature(event);
+
   // What the fetch reads: each subscription's own filter and, once the
-  // viewer's mentionable groups are known, the same filter of each mention
-  // lease over those groups (`#g`), which a group mention carries in place
-  // of the viewer's `p` tag. The groups are read in the first page's
-  // request, only when a mention lease could have been woken by a group
-  // mention. A relay without group mentions lists none, which adds nothing.
+  // viewer's groups are known, each mention lease's filter over those groups
+  // (`#g`), which a group mention carries in place of the viewer's `p` tag.
+  // The groups are read in steps inside the first pages' requests (see
+  // [PushWakeGroups]), only when a mention lease exists; a read too big to
+  // take drops the group reads rather than failing the page.
   var groups = PushWakeGroups.none;
+  var readGroupNotices = subscriptions.any(
+    (subscription) => pushWakeIsMentionLease(subscription, mine),
+  );
+  var readGroupMetadata = false;
   final sources =
       <({Map<String, dynamic> query, bool Function(NostrEvent) matches})>[
         for (final subscription in subscriptions)
@@ -535,7 +554,12 @@ Future<void> _resolveCommunity(
             matches: (event) => pushFilterMatches(subscription.filter, event),
           ),
       ];
-  final readGroups = subscriptions.any((s) => pushWakeIsMentionLease(s, mine));
+
+  // Reads every subscription's messages since [since], newest first, a page
+  // at a time. A relay answers a filter's newest `limit` events, so when
+  // messages that can't notify (already shown, muted, or my own) fill a page,
+  // an eligible one may sit behind them: a subscription whose page came back
+  // full is read again below the oldest event it returned.
   Future<({List<NostrEvent> events, bool complete})> fetchMessages() async {
     final found = <String, NostrEvent>{};
     // The newest second each subscription still has to read, once a page of
@@ -544,11 +568,13 @@ Future<void> _resolveCommunity(
     var limit = pushWakeMessagePageSize;
     var pages = 0;
     var complete = true;
-    while (until.isNotEmpty) {
+    while (until.isNotEmpty || readGroupMetadata) {
       if (pages == pushWakeMaxMessagePages) {
         return (events: found.values.toList(), complete: false);
       }
       final asked = until.keys.toSet();
+      final notices = readGroupNotices && pages == 0;
+      final metadata = readGroupMetadata;
       final List<NostrEvent> page;
       try {
         page = await query([
@@ -562,10 +588,17 @@ Future<void> _resolveCommunity(
               // replica may not have yet.
               'consistency': 'strong',
             },
-          if (readGroups && pages == 0) ...pushWakeGroupFilters(mine),
+          if (notices) pushWakeGroupNoticeFilter(mine),
+          if (metadata) pushWakeGroupMetadataFilter(groups),
         ], timeout: timeouts.request);
       } on Object catch (error) {
-        // A page too big to take is asked for again with half the events.
+        // Group reads never cost the messages: a page too big to take drops
+        // them first, and is then asked for again with half the events.
+        if (error is RelayResponseTooLarge && (notices || metadata)) {
+          readGroupNotices = false;
+          readGroupMetadata = false;
+          continue;
+        }
         if (error is RelayResponseTooLarge && limit > 1) {
           limit ~/= 2;
           continue;
@@ -576,27 +609,33 @@ Future<void> _resolveCommunity(
         if (pages == 0) rethrow;
         return (events: found.values.toList(), complete: false);
       }
-      if (readGroups && pages == 0) {
-        groups = pushWakeGroupsFrom(page, mine);
-        for (final subscription in subscriptions) {
-          if (groups.isEmpty || !pushWakeIsMentionLease(subscription, mine)) {
-            continue;
+      if (metadata) {
+        groups = groups.withMetadata(page, trusted);
+        readGroupMetadata = false;
+      }
+      if (notices) {
+        groups = pushWakeGroupsFromNotices(page, trusted);
+        // The next page reads which of them are mentionable, and each mention
+        // lease's messages that name them.
+        readGroupMetadata = groups.hasCandidates;
+        if (groups.hasCandidates) {
+          for (final subscription in subscriptions) {
+            if (!pushWakeIsMentionLease(subscription, mine)) continue;
+            until[sources.length] = null;
+            sources.add((
+              query: pushWakeGroupQuery(subscription, groups),
+              matches: (event) =>
+                  pushWakeGroupQueryMatches(subscription, event, groups),
+            ));
           }
-          final group = groups;
-          until[sources.length] = null;
-          sources.add((
-            query: pushWakeGroupQuery(subscription, group),
-            matches: (event) =>
-                pushWakeGroupMatches(subscription, event, group),
-          ));
         }
       }
       pages++;
       for (final event in page) {
         found[event.id] = event;
       }
-      // Only the sources this page asked for: a group source added just now
-      // is read from the next page on.
+      // Only the sources this page asked for: one added just now is read
+      // from the next page on.
       for (final i in until.keys.where(asked.contains).toList()) {
         // A subscription's page is what the relay answered for its filter:
         // the events at or below its `until` that match it. Events another
@@ -629,27 +668,16 @@ Future<void> _resolveCommunity(
     return (events: found.values.toList(), complete: complete);
   }
 
-  // The relay's metadata key is read alongside the message fetch, and the
-  // names step uses it only if it has arrived by then: it never waits for it.
-  // A read that fails or hasn't finished means no key, so the channel title
-  // falls back and the sender names don't depend on it.
-  String? relayKey;
-  if (relayMetadataKey != null) {
-    unawaited(
-      Future.sync(() => relayMetadataKey(community)).then<void>(
-        (key) => relayKey = key?.toLowerCase(),
-        onError: (Object _) {},
-      ),
-    );
-  }
   final fetch = await fetchMessages();
-  final selected = <({NostrEvent event, PushWakeCategory category})>[];
+  final candidates =
+      <({NostrEvent event, List<BuzzPushSubscription> matching})>[];
   for (final event in fetch.events) {
     if (event.pubkey.toLowerCase() == mine) continue;
     final matching = [
       for (final subscription in subscriptions)
         if (pushSubscriptionMatches(subscription, event) ||
-            pushWakeGroupMatches(subscription, event, groups))
+            (pushWakeIsMentionLease(subscription, mine) &&
+                pushWakeGroupMatches(subscription, event, groups)))
           subscription,
     ];
     // Verify last, so events this wake discards cost no signature check.
@@ -658,9 +686,39 @@ Future<void> _resolveCommunity(
         !_hasValidIdAndSignature(event)) {
       continue;
     }
+    candidates.add((event: event, matching: matching));
+  }
+  // A message that names groups reaches their members too, and a lease's
+  // `p_tags_max` counts them all, as the relay does: their rosters are read
+  // once, for just those groups. One that can't be read counts as over.
+  var members = const <String, Set<String>>{};
+  final named = pushWakeMentionedGroups([
+    for (final candidate in candidates)
+      if (candidate.matching.any((s) => s.suppress?.pTagsMax != null))
+        candidate.event,
+  ]);
+  if (named.isNotEmpty && !run.expired(timeouts)) {
+    try {
+      members = pushWakeGroupMembers(
+        await query([
+          pushWakeGroupMembersFilter(named),
+        ], timeout: timeouts.request),
+        trusted,
+      );
+    } on Object {
+      // Left unread: those messages count as over the limit.
+    }
+  }
+  final selected = <({NostrEvent event, PushWakeCategory category})>[];
+  for (final (:event, :matching) in candidates) {
+    final within = [
+      for (final subscription in matching)
+        if (pushWakeWithinReach(subscription, event, members)) subscription,
+    ];
+    if (within.isEmpty) continue;
     selected.add((
       event: event,
-      category: matching.any((s) => s.filter.hTags != null)
+      category: within.any((s) => s.filter.hTags != null)
           ? PushWakeCategory.directMessage
           : PushWakeCategory.mention,
     ));

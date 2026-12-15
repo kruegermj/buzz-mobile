@@ -128,6 +128,61 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     XCTAssertEqual(URLProtocolStub.requests.count, 1)
   }
 
+  func testGroupOnlyMentionResolvesThroughTheMentionLease() throws {
+    let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
+    let groupID = "223e4567-e89b-42d3-a456-426614174001"
+    func relayEvent(_ kind: Int, _ tags: [[String]]) throws -> VerifiedNostrEvent {
+      try Self.signedEvent(
+        privateKey: Self.relayPrivateKey, createdAt: Self.now - 600, kind: kind, tags: tags)
+    }
+    let joined = try relayEvent(
+      44100, [["p", Self.ownPubkey], ["h", groupID], ["t", "group"]])
+    let metadata = try relayEvent(
+      39000,
+      [["d", groupID], ["t", "group"], ["t", "mentionable"], ["handle", "eng"], ["mentionable"]])
+    let roster = try relayEvent(39002, [["d", groupID], ["t", "group"], ["p", Self.ownPubkey]])
+    let mention = try Self.signedEvent(
+      privateKey: Self.profilePrivateKey, createdAt: Self.now, kind: 9,
+      tags: [["h", Self.channelID], ["g", groupID]], content: "@eng ship it")
+    // Group state signed by someone else counts for nothing.
+    let forged = try Self.signedEvent(
+      privateKey: Self.profilePrivateKey, createdAt: Self.now - 600, kind: 44100,
+      tags: [["p", Self.ownPubkey], ["h", "323e4567-e89b-42d3-a456-426614174002"], ["t", "group"]])
+    let lock = NSLock()
+    var bodies: [String] = []
+    URLProtocolStub.handler = { request in
+      let body = String(decoding: Self.body(of: request), as: UTF8.self)
+      lock.lock()
+      bodies.append(body)
+      lock.unlock()
+      let events: [VerifiedNostrEvent]
+      if body.contains("39002") {
+        events = [roster]
+      } else if body.contains("#g") {
+        events = [metadata, mention]
+      } else {
+        events = [joined, forged]
+      }
+      return Self.response(request, status: 200, data: try JSONEncoder().encode(events))
+    }
+    let community = PushLeaseCommunity(
+      id: "community-id", name: "Community", relayUrl: "https://relay.example",
+      relayMetadataPubkey: relayPubkey, pubkey: Self.ownPubkey,
+      policies: [
+        PushResolutionPolicy(
+          filter: PushLeaseFilter(kinds: [9, 40002, 45001, 45003], pTags: [Self.ownPubkey]),
+          suppress: PushLeaseSuppression(pTagsMax: 20))
+      ],
+      notificationSessionID: "test-session")
+    let result = resolve(makeResolver(communitiesData: try snapshotData([community])))
+
+    XCTAssertEqual(result?.body, "@eng ship it")
+    lock.lock()
+    defer { lock.unlock() }
+    XCTAssertTrue(bodies.contains { $0.contains("#g") && $0.contains(groupID) })
+    XCTAssertFalse(bodies.contains { $0.contains("323e4567") && $0.contains("#g") })
+  }
+
   func testResolveReturnsNilForNon2xxRelayResponse() throws {
     URLProtocolStub.handler = { request in
       Self.response(request, status: 503, data: Data())

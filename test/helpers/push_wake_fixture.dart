@@ -192,20 +192,26 @@ class FakePushRelay {
 
   void mute(FakeChannel channel) => _muted.add(channel.id);
 
-  /// A group the app user is in (unless [member] is false), with its
-  /// relay-signed metadata, roster and, when [joinedAt] is given, the
-  /// notice of the user joining it then. [mentionable] groups carry the
-  /// relay's `["t", "mentionable"]` label and bare `["mentionable"]` flag;
-  /// a [labelOnly] one carries the label alone, as an older channel may.
+  /// A group with its relay-signed metadata and roster. The app user is in
+  /// it when [joinedAt] is given (its join notice is then), and leaves it at
+  /// [leftAt]. [mentionable] groups carry the relay's `["t", "mentionable"]`
+  /// label and bare `["mentionable"]` flag; a [labelOnly] one carries the
+  /// label alone, as an older channel may.
   String group(
     String handle, {
     bool mentionable = true,
     bool labelOnly = false,
-    bool member = true,
     DateTime? joinedAt,
+    DateTime? leftAt,
     List<String> others = const [],
   }) {
     final id = const Uuid().v4();
+    int seconds(DateTime at) => at.millisecondsSinceEpoch ~/ 1000;
+    List<List<String>> notice() => [
+      ['p', me.pubkey],
+      ['h', id],
+      ['t', 'group'],
+    ];
     events
       ..add(
         _sign(
@@ -228,7 +234,7 @@ class FakePushRelay {
           tags: [
             ['d', id],
             ['t', 'group'],
-            if (member) ['p', me.pubkey],
+            if (joinedAt != null && leftAt == null) ['p', me.pubkey],
             for (final pubkey in others) ['p', pubkey],
           ],
           content: '',
@@ -239,14 +245,21 @@ class FakePushRelay {
       events.add(
         _sign(
           kind: EventKind.memberAddedNotification,
-          tags: [
-            ['p', me.pubkey],
-            ['h', id],
-            ['t', 'group'],
-          ],
+          tags: notice(),
           content: '',
           author: relayKey,
-          createdAt: joinedAt.millisecondsSinceEpoch ~/ 1000,
+          createdAt: seconds(joinedAt),
+        ),
+      );
+    }
+    if (leftAt != null) {
+      events.add(
+        _sign(
+          kind: EventKind.memberRemovedNotification,
+          tags: notice(),
+          content: '',
+          author: relayKey,
+          createdAt: seconds(leftAt),
         ),
       );
     }

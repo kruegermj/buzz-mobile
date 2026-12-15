@@ -415,14 +415,33 @@ void main() {
       'when they joined', () async {
     final relay = fixture.addCommunity();
     final room = relay.channel();
+    // A DM lease too: a group mention in a channel is still a mention.
+    final dm = relay.dmChannel();
     final friend = relay.person('Friend');
     final joined = pushWakeClock.subtract(const Duration(minutes: 10));
     final eng = relay.group('eng', joinedAt: joined);
-    final design = relay.group('design', mentionable: false);
-    final legacy = relay.group('legacy', mentionable: false, labelOnly: true);
-    final ops = relay.group('ops', member: false);
+    final design = relay.group('design', mentionable: false, joinedAt: joined);
+    final legacy = relay.group(
+      'legacy',
+      mentionable: false,
+      labelOnly: true,
+      joinedAt: joined,
+    );
+    final ops = relay.group('ops');
+    final left = relay.group(
+      'left',
+      joinedAt: joined,
+      leftAt: joined.add(const Duration(minutes: 1)),
+    );
     final crowd = relay.group(
       'crowd',
+      joinedAt: joined,
+      others: List.generate(20, (_) => nostr.Keys.generate().public),
+    );
+    // A group the user isn't in, whose members still count: with the user,
+    // 21 people.
+    final others = relay.group(
+      'others',
       others: List.generate(20, (_) => nostr.Keys.generate().public),
     );
     List<List<String>> g(String id) => [
@@ -436,13 +455,20 @@ void main() {
       extraTags: g(eng),
     );
     // Not notifying: a group that isn't mentionable (with or without the
-    // relay's label), one the user isn't in,
-    // one whose members are more than the lease's limit, and a mention from
-    // before the user joined.
+    // relay's label), one the user isn't in or has left, one whose members
+    // pass the lease's limit, one that does with another group's members,
+    // and a mention from before the user joined.
     relay.message(room, friend, '@design look', extraTags: g(design));
     relay.message(room, friend, '@legacy look', extraTags: g(legacy));
     relay.message(room, friend, '@ops look', extraTags: g(ops));
+    relay.message(room, friend, '@left look', extraTags: g(left));
     relay.message(room, friend, '@crowd look', extraTags: g(crowd));
+    relay.message(
+      room,
+      friend,
+      '@eng @others look',
+      extraTags: [...g(eng), ...g(others)],
+    );
     relay.message(
       room,
       friend,
@@ -450,21 +476,77 @@ void main() {
       extraTags: g(eng),
       at: joined.subtract(const Duration(minutes: 1)),
     );
+    final direct = relay.message(dm, friend, 'hi');
 
     final result = await fixture.wake();
 
     expect(result.incomplete, isFalse);
-    final notification = result.notifications.single;
-    expect(notification.eventId, mention.id);
-    expect(notification.category, PushWakeCategory.mention);
-    expect(notification.target.channelId, room.id);
+    expect(
+      {for (final n in result.notifications) n.eventId: n.category},
+      {
+        mention.id: PushWakeCategory.mention,
+        direct.id: PushWakeCategory.directMessage,
+      },
+    );
+    expect(
+      result.notifications
+          .firstWhere((n) => n.eventId == mention.id)
+          .target
+          .channelId,
+      room.id,
+    );
+  });
+
+  test('a full page of group mentions the user can\'t be notified for '
+      'pages on to one it can', () async {
+    final relay = fixture.addCommunity();
+    final room = relay.channel();
+    final friend = relay.person('Friend');
+    final joined = pushWakeClock.subtract(const Duration(minutes: 30));
+    final eng = relay.group('eng', joinedAt: joined);
+    // Inside the first wake's look-back.
+    final wanted = relay.message(
+      room,
+      friend,
+      '@eng the real one',
+      extraTags: [
+        ['g', eng],
+      ],
+      at: pushWakeClock.subtract(const Duration(minutes: 12)),
+    );
+    // Newer, and a whole page of them, each also naming a group whose
+    // members take it past the lease's limit.
+    final crowd = relay.group(
+      'crowd',
+      others: List.generate(20, (_) => nostr.Keys.generate().public),
+    );
+    for (var i = 0; i < pushWakeMessagePageSize; i++) {
+      relay.message(
+        room,
+        friend,
+        '@eng @crowd noise $i',
+        extraTags: [
+          ['g', eng],
+          ['g', crowd],
+        ],
+        at: pushWakeClock.subtract(Duration(minutes: 10, seconds: i)),
+      );
+    }
+
+    final result = await fixture.wake();
+
+    expect(result.notifications.map((n) => n.eventId), [wanted.id]);
   });
 
   test('without mentionable groups, a wake reads as before', () async {
     final relay = fixture.addCommunity();
     final room = relay.channel();
     final friend = relay.person('Friend');
-    final eng = relay.group('eng', mentionable: false);
+    final eng = relay.group(
+      'eng',
+      mentionable: false,
+      joinedAt: pushWakeClock.subtract(const Duration(minutes: 10)),
+    );
     relay.message(
       room,
       friend,
@@ -475,10 +557,11 @@ void main() {
     );
 
     expect((await fixture.wake()).notifications, isEmpty);
+    // No roster is read: no message named a group the user is notified for.
     expect(
-      messageQueries(
-        relay,
-      ).expand((query) => query).where((filter) => filter.containsKey('#g')),
+      relay.queries
+          .expand((query) => query)
+          .where((filter) => (filter['kinds'] as List).contains(39002)),
       isEmpty,
     );
   });
@@ -1161,9 +1244,11 @@ void main() {
       final halved = await fixture.wake(timeouts: _contentTimeouts);
       expect(halved.incomplete, isFalse);
       expect(halved.notifications.map((n) => n.eventId), [small.id]);
+      // The first retry drops the group reads, which never cost the
+      // messages, before halving.
       expect(
         [for (final query in messageQueries(heavy)) query.first['limit']],
-        [pushWakeMessagePageSize, 25, 25, 25],
+        [pushWakeMessagePageSize, pushWakeMessagePageSize, 25, 25, 25],
       );
     });
 
