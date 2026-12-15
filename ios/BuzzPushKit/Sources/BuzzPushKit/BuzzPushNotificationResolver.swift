@@ -190,9 +190,17 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     _ community: PushLeaseCommunity,
     completion: @escaping ([VerifiedNostrEvent], BuzzRelayAssertion?) -> Void
   ) {
-    guard let privateKey = accountPrivateKey(for: community), community.pubkey?.isEmpty == false else {
+    guard let privateKey = accountPrivateKey(for: community),
+      let mine = community.pubkey?.lowercased(), !mine.isEmpty
+    else {
       completion([], nil)
       return
+    }
+    // A mention lease could have been woken by a group mention, which tags the
+    // viewer's mentionable group (`g`) instead of the viewer: the first request
+    // also reads those groups (see PushWakeGroups).
+    let readsGroups = community.policies.contains {
+      PushWakeGroups.isMentionLease($0, mine: mine)
     }
     guard
       !community.policies.isEmpty,
@@ -200,6 +208,7 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       let url = URL(string: "/query", relativeTo: relayURL),
       let body = try? JSONSerialization.data(
         withJSONObject: community.policies.map { $0.filter.queryFilter(since: nil, limit: 10) }
+          + (readsGroups ? PushWakeGroups.filters(mine: mine) : [])
       )
     else {
       completion([], nil)
@@ -225,16 +234,49 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
         completion([], assertion)
         return
       }
-      completion(
-        Self.messages(
-          events: events.filter { event in
-            event.hasValidIDAndSignature()
-              && community.policies.contains { policy in
-                PushLeaseMatcher.matches(event: event, policy: policy)
-              }
-          },
-          community: community
-        ), assertion)
+      let groups = readsGroups ? PushWakeGroups(events: events, mine: mine) : .none
+      func finish(_ found: [VerifiedNostrEvent]) {
+        completion(
+          Self.messages(
+            events: found.filter { event in
+              event.hasValidIDAndSignature()
+                && community.policies.contains { policy in
+                  PushLeaseMatcher.matches(event: event, policy: policy)
+                    || groups.matches(event: event, policy: policy)
+                }
+            },
+            community: community
+          ), assertion)
+      }
+      // No mentionable groups (always so on a relay without group mentions):
+      // nothing more to read.
+      let groupQueries = community.policies
+        .filter { PushWakeGroups.isMentionLease($0, mine: mine) }
+        .map { groups.query(for: $0, limit: 10) }
+      guard !groups.isEmpty, !groupQueries.isEmpty,
+        let groupBody = try? JSONSerialization.data(withJSONObject: groupQueries)
+      else {
+        finish(events)
+        return
+      }
+      // The group mentions, read with the same identity. A read that fails
+      // still shows what the first one found.
+      self.send(
+        url: url, body: groupBody, privateKey: privateKey,
+        federatedIdentity: assertion?.header, session: self.session,
+        canRetry: {
+          self.matchingPrivateKey(for: community) == privateKey && self.isCurrent(assertion)
+        }
+      ) { data, response in
+        guard self.matchingPrivateKey(for: community) != nil, self.isCurrent(assertion),
+          let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+          let data, let more = try? JSONDecoder().decode([VerifiedNostrEvent].self, from: data)
+        else {
+          finish(events)
+          return
+        }
+        finish(events + more)
+      }
     }
   }
 

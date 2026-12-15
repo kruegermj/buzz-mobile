@@ -21,6 +21,7 @@ import 'notification_body.dart';
 import 'push_wake_avatars.dart';
 import 'push_wake_eligibility.dart';
 import 'shown_message_store.dart';
+import 'push_wake_groups.dart';
 
 /// Most notifications one wake returns. The newest are kept, so a phone that
 /// was offline for a day gets a screenful, not hundreds.
@@ -519,13 +520,27 @@ Future<void> _resolveCommunity(
   // messages that can't notify (already shown, muted, or my own) fill a page,
   // an eligible one may sit behind them: a subscription whose page came back
   // full is read again below the oldest event it returned.
+  // What the fetch reads: each subscription's own filter and, once the
+  // viewer's mentionable groups are known, the same filter of each mention
+  // lease over those groups (`#g`), which a group mention carries in place
+  // of the viewer's `p` tag. The groups are read in the first page's
+  // request, only when a mention lease could have been woken by a group
+  // mention. A relay without group mentions lists none, which adds nothing.
+  var groups = PushWakeGroups.none;
+  final sources =
+      <({Map<String, dynamic> query, bool Function(NostrEvent) matches})>[
+        for (final subscription in subscriptions)
+          (
+            query: subscription.filter.toJson(),
+            matches: (event) => pushFilterMatches(subscription.filter, event),
+          ),
+      ];
+  final readGroups = subscriptions.any((s) => pushWakeIsMentionLease(s, mine));
   Future<({List<NostrEvent> events, bool complete})> fetchMessages() async {
     final found = <String, NostrEvent>{};
     // The newest second each subscription still has to read, once a page of
     // it has filled. Subscriptions that came back short are done.
-    final until = <int, int?>{
-      for (var i = 0; i < subscriptions.length; i++) i: null,
-    };
+    final until = <int, int?>{for (var i = 0; i < sources.length; i++) i: null};
     var limit = pushWakeMessagePageSize;
     var pages = 0;
     var complete = true;
@@ -533,12 +548,13 @@ Future<void> _resolveCommunity(
       if (pages == pushWakeMaxMessagePages) {
         return (events: found.values.toList(), complete: false);
       }
+      final asked = until.keys.toSet();
       final List<NostrEvent> page;
       try {
         page = await query([
           for (final MapEntry(key: i, value: latest) in until.entries)
             {
-              ...subscriptions[i].filter.toJson(),
+              ...sources[i].query,
               'since': since,
               'until': ?latest,
               'limit': limit,
@@ -546,6 +562,7 @@ Future<void> _resolveCommunity(
               // replica may not have yet.
               'consistency': 'strong',
             },
+          if (readGroups && pages == 0) ...pushWakeGroupFilters(mine),
         ], timeout: timeouts.request);
       } on Object catch (error) {
         // A page too big to take is asked for again with half the events.
@@ -559,21 +576,37 @@ Future<void> _resolveCommunity(
         if (pages == 0) rethrow;
         return (events: found.values.toList(), complete: false);
       }
+      if (readGroups && pages == 0) {
+        groups = pushWakeGroupsFrom(page, mine);
+        for (final subscription in subscriptions) {
+          if (groups.isEmpty || !pushWakeIsMentionLease(subscription, mine)) {
+            continue;
+          }
+          final group = groups;
+          until[sources.length] = null;
+          sources.add((
+            query: pushWakeGroupQuery(subscription, group),
+            matches: (event) =>
+                pushWakeGroupMatches(subscription, event, group),
+          ));
+        }
+      }
       pages++;
       for (final event in page) {
         found[event.id] = event;
       }
-      for (final i in until.keys.toList()) {
+      // Only the sources this page asked for: a group source added just now
+      // is read from the next page on.
+      for (final i in until.keys.where(asked.contains).toList()) {
         // A subscription's page is what the relay answered for its filter:
         // the events at or below its `until` that match it. Events another
         // filter brought back can match it too (a DM that mentions me), but
         // they say nothing about where its own page ended.
         final latest = until[i];
-        final filter = subscriptions[i].filter;
+        final matches = sources[i].matches;
         final times = {
           for (final event in page)
-            if (pushFilterMatches(filter, event) &&
-                (latest == null || event.createdAt <= latest))
+            if (matches(event) && (latest == null || event.createdAt <= latest))
               event.id: event.createdAt,
         }.values.toList()..sort((a, b) => b.compareTo(a));
         if (times.length < limit) {
@@ -615,7 +648,9 @@ Future<void> _resolveCommunity(
     if (event.pubkey.toLowerCase() == mine) continue;
     final matching = [
       for (final subscription in subscriptions)
-        if (pushSubscriptionMatches(subscription, event)) subscription,
+        if (pushSubscriptionMatches(subscription, event) ||
+            pushWakeGroupMatches(subscription, event, groups))
+          subscription,
     ];
     // Verify last, so events this wake discards cost no signature check.
     if (matching.isEmpty ||

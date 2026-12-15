@@ -192,6 +192,67 @@ class FakePushRelay {
 
   void mute(FakeChannel channel) => _muted.add(channel.id);
 
+  /// A group the app user is in (unless [member] is false), with its
+  /// relay-signed metadata, roster and, when [joinedAt] is given, the
+  /// notice of the user joining it then. [mentionable] groups carry the
+  /// relay's `["t", "mentionable"]` label and bare `["mentionable"]` flag;
+  /// a [labelOnly] one carries the label alone, as an older channel may.
+  String group(
+    String handle, {
+    bool mentionable = true,
+    bool labelOnly = false,
+    bool member = true,
+    DateTime? joinedAt,
+    List<String> others = const [],
+  }) {
+    final id = const Uuid().v4();
+    events
+      ..add(
+        _sign(
+          kind: 39000,
+          tags: [
+            ['d', id],
+            ['name', handle],
+            ['t', 'group'],
+            if (mentionable || labelOnly) ['t', 'mentionable'],
+            ['handle', handle],
+            if (mentionable) ['mentionable'],
+          ],
+          content: '',
+          author: relayKey,
+        ),
+      )
+      ..add(
+        _sign(
+          kind: 39002,
+          tags: [
+            ['d', id],
+            ['t', 'group'],
+            if (member) ['p', me.pubkey],
+            for (final pubkey in others) ['p', pubkey],
+          ],
+          content: '',
+          author: relayKey,
+        ),
+      );
+    if (joinedAt != null) {
+      events.add(
+        _sign(
+          kind: EventKind.memberAddedNotification,
+          tags: [
+            ['p', me.pubkey],
+            ['h', id],
+            ['t', 'group'],
+          ],
+          content: '',
+          author: relayKey,
+          createdAt: joinedAt.millisecondsSinceEpoch ~/ 1000,
+        ),
+      );
+    }
+    return id;
+  }
+
   /// A person with a profile. A [forged] profile carries a signature that
   /// isn't its author's, as an untrusted relay could serve.
   FakePerson person(String name, {bool forged = false, String? picture}) {

@@ -411,6 +411,78 @@ void main() {
     expect(unnamed.conversationTitle, isNull);
   });
 
+  test('a mention of a group the user is in notifies like a mention, from '
+      'when they joined', () async {
+    final relay = fixture.addCommunity();
+    final room = relay.channel();
+    final friend = relay.person('Friend');
+    final joined = pushWakeClock.subtract(const Duration(minutes: 10));
+    final eng = relay.group('eng', joinedAt: joined);
+    final design = relay.group('design', mentionable: false);
+    final legacy = relay.group('legacy', mentionable: false, labelOnly: true);
+    final ops = relay.group('ops', member: false);
+    final crowd = relay.group(
+      'crowd',
+      others: List.generate(20, (_) => nostr.Keys.generate().public),
+    );
+    List<List<String>> g(String id) => [
+      ['g', id],
+    ];
+
+    final mention = relay.message(
+      room,
+      friend,
+      '@eng ship it',
+      extraTags: g(eng),
+    );
+    // Not notifying: a group that isn't mentionable (with or without the
+    // relay's label), one the user isn't in,
+    // one whose members are more than the lease's limit, and a mention from
+    // before the user joined.
+    relay.message(room, friend, '@design look', extraTags: g(design));
+    relay.message(room, friend, '@legacy look', extraTags: g(legacy));
+    relay.message(room, friend, '@ops look', extraTags: g(ops));
+    relay.message(room, friend, '@crowd look', extraTags: g(crowd));
+    relay.message(
+      room,
+      friend,
+      '@eng old news',
+      extraTags: g(eng),
+      at: joined.subtract(const Duration(minutes: 1)),
+    );
+
+    final result = await fixture.wake();
+
+    expect(result.incomplete, isFalse);
+    final notification = result.notifications.single;
+    expect(notification.eventId, mention.id);
+    expect(notification.category, PushWakeCategory.mention);
+    expect(notification.target.channelId, room.id);
+  });
+
+  test('without mentionable groups, a wake reads as before', () async {
+    final relay = fixture.addCommunity();
+    final room = relay.channel();
+    final friend = relay.person('Friend');
+    final eng = relay.group('eng', mentionable: false);
+    relay.message(
+      room,
+      friend,
+      '@eng ship it',
+      extraTags: [
+        ['g', eng],
+      ],
+    );
+
+    expect((await fixture.wake()).notifications, isEmpty);
+    expect(
+      messageQueries(
+        relay,
+      ).expand((query) => query).where((filter) => filter.containsKey('#g')),
+      isEmpty,
+    );
+  });
+
   test('a channel title is taken only from the relay key', () async {
     final relay = fixture.addCommunity();
     final friend = relay.person('Friend');
@@ -433,9 +505,14 @@ void main() {
       for (final n in result.notifications) n.eventId: n.conversationTitle,
     };
     expect(titles, {fromReal.id: '#${real.name}', fromLookalike.id: isNull});
+    // The channel title lookup, not the mentionable-group read (`#t`).
     final lookup = relay.queries
         .expand((filters) => filters)
-        .singleWhere((filter) => (filter['kinds'] as List).contains(39000));
+        .singleWhere(
+          (filter) =>
+              (filter['kinds'] as List).contains(39000) &&
+              !filter.containsKey('#t'),
+        );
     expect(lookup['authors'], [relay.relayKey.public]);
   });
 
@@ -456,7 +533,9 @@ void main() {
       relay.queries.expand((filters) => filters),
       everyElement(
         predicate<Map<String, dynamic>>(
-          (filter) => !(filter['kinds'] as List).contains(39000),
+          (filter) =>
+              !(filter['kinds'] as List).contains(39000) ||
+              filter.containsKey('#t'),
         ),
       ),
     );
