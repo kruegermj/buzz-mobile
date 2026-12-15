@@ -328,8 +328,9 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     final runRead = forRun ? run.pending : null;
     final generation = _buildGeneration;
     _backgroundRefreshConnection = connection;
-    Future<void> read() =>
-        _needsSnapshotRevalidation ? refresh() : _readListInBackground();
+    Future<void> read() => _needsSnapshotRevalidation
+        ? run.revalidating(refresh)
+        : _readListInBackground();
     _listReadOn = _listReadMark;
     try {
       await (runRead == null ? read() : run.start(runRead, read));
@@ -638,12 +639,17 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
   void noteBackgroundRunConnecting() =>
       _refreshCoordinator.backgroundRun.connection = _connections + 1;
 
-  /// Ends the run. With [retire], as when the run is cut off, its own list
-  /// read and the unread catch-up it started stop if still current. A read
-  /// the run only joined keeps running.
-  void endBackgroundRun({required bool retire}) {
+  /// Ends the run. With [retire], as when the run is cut off, the list read
+  /// that only its hold kept going and the unread catch-up it started stop if
+  /// still current: the run's own read, and the app's revalidation of a
+  /// restored list, which a launch in the background makes. Another hold
+  /// ([lastHold] false) or a fetchFresh read an outside caller started, as
+  /// Quick Send's DM open does, keeps its read running.
+  void endBackgroundRun({required bool retire, required bool lastHold}) {
     final run = _refreshCoordinator.backgroundRun;
-    if (retire && run.fence?.isCurrent == true) {
+    if (retire &&
+        lastHold &&
+        (run.fence?.isCurrent == true || run.revalidation?.isCurrent == true)) {
       _refreshCoordinator.retireInFlight();
     }
     run.end();
@@ -696,6 +702,7 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
 /// cut-off run can stop both without stopping a read the app started.
 class _BackgroundRunReads {
   static const _zoneKey = #backgroundRunRead;
+  static const _revalidatingKey = #listRevalidation;
 
   // Set while a run is live and hasn't begun its read. Its read runs in a
   // zone holding it, so the fence that read begins can be told apart from one
@@ -708,17 +715,31 @@ class _BackgroundRunReads {
   /// The fence of the run's read.
   _ChannelRefreshFence? fence;
 
+  /// The fence of the revalidation of a restored list that began during the
+  /// run, made by [revalidating]. One that began before it is the launch's
+  /// own.
+  _ChannelRefreshFence? revalidation;
+  var _running = false;
+
   void begin() {
+    _running = true;
     _read = _RunRead();
     connection = null;
     fence = null;
   }
 
   void end() {
+    _running = false;
     _read = null;
     connection = null;
     fence = null;
+    revalidation = null;
   }
+
+  /// Runs [body], a revalidation of the restored list, so the fence it begins
+  /// can be told apart from one an outside fetchFresh caller begins.
+  Future<void> revalidating(Future<void> Function() body) =>
+      runZoned(body, zoneValues: {_revalidatingKey: true});
 
   /// The run's read, until it begins its fence.
   _RunRead? get pending => _read;
@@ -729,6 +750,9 @@ class _BackgroundRunReads {
 
   /// Marks [fence] when the run's read begins it.
   void claim(_ChannelRefreshFence fence) {
+    if (_running && Zone.current[_revalidatingKey] == true) {
+      revalidation = fence;
+    }
     final read = _read;
     if (read == null || !identical(Zone.current[_zoneKey], read)) return;
     _read = null;

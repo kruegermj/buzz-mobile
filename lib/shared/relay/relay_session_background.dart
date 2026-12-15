@@ -130,3 +130,10 @@ extension _RelaySessionBackgroundWork on RelaySessionNotifier {
     return _socketConnected;
   }
 }
+
+/// The session's background work holds, for the work that holds it.
+extension RelaySessionBackgroundHolds on RelaySessionNotifier {
+  /// How many holds from [RelaySessionNotifier.holdForBackgroundWork] are
+  /// active.
+  int get backgroundWorkHolds => _backgroundWorkHolds;
+}

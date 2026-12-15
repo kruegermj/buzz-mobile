@@ -34,12 +34,16 @@ final backgroundRefreshRunProvider = Provider<BackgroundRefresh>((ref) {
       final session = ref.read(relaySessionProvider.notifier);
       final release = session.holdForBackgroundWork(maxHold, keepSocket: false);
       return ({disconnect = false}) {
-        // What a cut-off run's own list read would still send has no one
-        // waiting for it, so it stops with the run.
+        // What a cut-off run's own list read, or the launch's that its hold
+        // kept going, would still send has no one waiting for it, so it stops
+        // with the run, unless another hold still keeps the socket.
         if (ref.exists(channelsProvider)) {
           ref
               .read(channelsProvider.notifier)
-              .endBackgroundRun(retire: disconnect && session.backgrounded);
+              .endBackgroundRun(
+                retire: disconnect && session.backgrounded,
+                lastHold: session.backgroundWorkHolds == 1,
+              );
         }
         release(disconnect: disconnect);
       };

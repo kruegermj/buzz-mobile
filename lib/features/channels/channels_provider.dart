@@ -150,10 +150,9 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   // The newest fetchFresh read in flight, and the connection it started on.
   Object? _freshRead;
   int? _freshReadConnection;
-  // The connection and background stint the latest list read started on.
+  // The connection and stint the latest list read started on.
   (int, int)? _listReadOn;
-  // Completes when a background or fetchFresh list read ends, then is
-  // replaced.
+  // Completes when a background or fetchFresh list read ends, then replaced.
   var _listReadEnded = Completer<void>();
   int _buildGeneration = 0;
   void Function(List<Channel>, Set<String>)? _saveSnapshot;

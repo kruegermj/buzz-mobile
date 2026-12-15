@@ -458,6 +458,85 @@ void main() {
     });
   });
 
+  test('a background refresh on a cold launch that is cut off stops the '
+      'revalidation its hold kept going, unless another hold still keeps the '
+      'socket, and the next open reads the list', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final launches = [for (var i = 0; i < 3; i++) await _Launch.of(prefs)];
+    fakeAsync((async) {
+      Object? quickError;
+      // Sign-in takes longer than the grace period, so the launch's list read
+      // only starts once the refresh holds the session.
+      ({int queries, int reqs}) cutOff(
+        _Launch launch, {
+        bool replyHold = false,
+        bool quickSend = false,
+      }) {
+        final auth = launch.relay.holdAuth();
+        launch.start(async, binding);
+        async.elapse(const Duration(milliseconds: 100));
+        launch.run(async);
+        if (replyHold) {
+          launch.container
+              .read(relaySessionProvider.notifier)
+              .holdForBackgroundWork(const Duration(seconds: 20));
+        }
+        async.elapse(const Duration(seconds: 6));
+        final read = launch.relay.holdQuery(match: launch.isMembershipRead);
+        auth.complete();
+        async.elapse(const Duration(milliseconds: 100));
+        expect(launch.status, SessionStatus.connected);
+        expect(launch.membershipReads, 1);
+        if (quickSend) {
+          // Something else reads the list meanwhile, as opening a DM does.
+          unawaited(
+            launch.container
+                .read(channelsProvider.notifier)
+                .fetchFresh()
+                .then<void>((_) {}, onError: (Object e) => quickError = e),
+          );
+          async.elapse(const Duration(milliseconds: 100));
+        }
+        launch.background.expire();
+        async.elapse(const Duration(milliseconds: 100));
+        expect(launch.outcome, BackgroundRefreshOutcome.expired);
+        final before = (
+          queries: launch.relay.queries.length,
+          reqs: launch.relay.reqs.length,
+        );
+        read.complete();
+        async.elapse(const Duration(seconds: 1));
+        return (
+          queries: launch.relay.queries.length - before.queries,
+          reqs: launch.relay.reqs.length - before.reqs,
+        );
+      }
+
+      // The read's answer arrives after the cut-off and starts nothing more.
+      final cut = launches.removeLast();
+      expect(cutOff(cut), (queries: 0, reqs: 0));
+      expect(cut.status, isNot(SessionStatus.connected));
+      cut.open(binding);
+      async.elapse(const Duration(seconds: 1));
+      expect(cut.status, SessionStatus.connected);
+      expect(cut.relay.sockets, hasLength(2));
+      expect(cut.membershipReads, 2);
+
+      // A reply's hold still keeps the socket, so the read goes on.
+      final kept = launches.removeLast();
+      final more = cutOff(kept, replyHold: true);
+      expect(more.queries + more.reqs, greaterThan(0));
+      expect(kept.status, SessionStatus.connected);
+
+      // A read something else started is not the run's, so the cut-off does
+      // not retire it.
+      final other = launches.removeLast();
+      cutOff(other, quickSend: true);
+      expect(quickError, isNot(isA<StaleChannelRefresh>()));
+    });
+  });
+
   test('a background refresh on a socket a notification reply keeps open '
       'reads again when the list changed since its last read', () async {
     SharedPreferences.setMockInitialValues({});
