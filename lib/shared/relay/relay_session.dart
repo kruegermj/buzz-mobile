@@ -112,7 +112,8 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   int _pauses = 0;
   DateTime? _connectedAt;
   DateTime? _connectStartedAt;
-  // The relay sent its terminal authorization denial on this connection.
+  // The relay refused this connection for good, with a denial notice or by
+  // rejecting its AUTH. Cleared when the next connection starts.
   bool _authorizationDenied = false;
   DateTime? _lastInboundAt;
   Duration? _lastFrameElapsed;
@@ -708,8 +709,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     _eventBuffer.clear();
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (error is RelayAuthRejectedException ||
-        (error is AccountFailure && error != AccountFailure.unavailable)) {
+    if (_isTerminalRejection(error)) {
       _reconnectTimer?.cancel();
       state = const SessionState(status: SessionStatus.disconnected);
       return;

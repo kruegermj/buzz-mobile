@@ -51,6 +51,7 @@ extension _RelaySessionDiagnostics on RelaySessionNotifier {
   /// [denied] says the relay announced it was refusing the member, which
   /// outranks however the socket then ended.
   void _noteDisconnected(Object? error, {bool denied = false}) {
+    if (_isTerminalRejection(error)) _authorizationDenied = true;
     final since = _connectStartedAt;
     if (since == null && _connectedAt == null) return;
     // Recovery runs from the last frame, since a dead socket can look open
@@ -82,6 +83,12 @@ extension _RelaySessionDiagnostics on RelaySessionNotifier {
     failure: NetworkFailure.authRefused,
     since: _connectStartedAt,
   );
+
+  /// Whether [error] ends the connection for good: the relay rejected its
+  /// AUTH, or the account was refused, so the session stops retrying.
+  bool _isTerminalRejection(Object? error) =>
+      error is RelayAuthRejectedException ||
+      (error is AccountFailure && error != AccountFailure.unavailable);
 
   /// Remembers the relay's terminal denial, which an expired hosted session
   /// also gets, so the close that follows is counted as a refusal. A bare

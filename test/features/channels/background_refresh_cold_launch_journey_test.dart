@@ -509,6 +509,36 @@ void main() {
       expect(launch.relay.sockets, hasLength(1));
     });
   });
+
+  test(
+    'a background refresh on a cold launch whose connect the relay refused '
+    'for good opens no second socket, and the next open still connects',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final launch = await _Launch.of(prefs);
+      fakeAsync((async) {
+        final auth = launch.relay.holdAuth();
+        launch.start(async, binding);
+        async.elapse(const Duration(milliseconds: 100));
+        expect(launch.status, SessionStatus.connecting);
+        launch.relay.drop(const RelayAuthRejectedException('auth rejected'));
+        async.elapse(const Duration(milliseconds: 100));
+        expect(launch.status, SessionStatus.disconnected);
+
+        launch.run(async);
+        async.elapse(const Duration(seconds: 6));
+        expect(launch.outcome, BackgroundRefreshOutcome.unreachable);
+        expect(launch.relay.sockets, hasLength(1));
+
+        auth.complete();
+        launch.open(binding);
+        async.elapse(const Duration(seconds: 1));
+        expect(launch.relay.sockets, hasLength(2));
+        expect(launch.status, SessionStatus.connected);
+      });
+    },
+  );
 }
 
 class _AgeSignal extends AgeSignalNotifier {
