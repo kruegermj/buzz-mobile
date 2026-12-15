@@ -649,13 +649,14 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
     run.end();
   }
 
-  /// Reads the list once, unless a read already started on the current
-  /// connection since the app went to the background. A launch in the
-  /// background does that on its own connect, and a new connection reads on
-  /// connect. A socket that stayed open from before the app left may be out
-  /// of date, so it is read again. A fetchFresh read already running on the
-  /// socket, as Quick Send's DM open starts, is joined instead: a new read
-  /// would retire it.
+  /// Reads the list once, unless a read is already running, or one started on
+  /// the current connection since the app went to the background and the list
+  /// is current. A launch in the background does that on its own connect, and
+  /// a new connection reads on connect. A socket that stayed open from before
+  /// the app left may be out of date, so it is read again, and so is one whose
+  /// last read failed or that a change has come in on since. A fetchFresh
+  /// read already running on the socket, as Quick Send's DM open starts, is
+  /// joined instead: a new read would retire it.
   ///
   /// Then waits for the running list reads to end, and returns whether the
   /// list is current: every change read and no revalidation pending. A read
@@ -672,7 +673,8 @@ extension ChannelsNotifierBackgroundWork on ChannelsNotifier {
         ref.read(relaySessionProvider).status != SessionStatus.connected) {
       return false;
     }
-    if (_listReadOn != _listReadMark && !_freshReadRunning) {
+    final reading = _backgroundRefreshConnection != null || _freshReadRunning;
+    if (!reading && (_listReadOn != _listReadMark || !_listCurrent)) {
       _channelListChanges++;
       unawaited(_refreshInBackground(queueIfBusy: true, forRun: true));
     }

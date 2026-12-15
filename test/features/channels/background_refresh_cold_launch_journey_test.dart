@@ -21,6 +21,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../helpers/fake_relay.dart';
 
 const _channel = '11111111-1111-4111-8111-111111111111';
+const _added = '22222222-2222-4222-8222-222222222222';
 
 /// What iOS does when it launches a terminated Buzz in the background for a
 /// pending refresh: the process starts with no scene, finds the channel list
@@ -127,6 +128,37 @@ class _Launch {
       background.run(elapsed: elapsed).then((value) => outcome = value),
     );
     async.elapse(const Duration(milliseconds: 50));
+  }
+
+  /// Someone adds the reader to a channel, and the relay says so live.
+  void addChannel() {
+    relay.seed([
+      relay.sign(
+        kind: 39002,
+        tags: [
+          ['d', _added],
+          ['p', relay.pubkey],
+        ],
+      ),
+      relay.sign(
+        kind: 39000,
+        tags: [
+          ['d', _added],
+          ['name', 'added'],
+          ['t', 'stream'],
+          ['public'],
+        ],
+      ),
+    ]);
+    relay.deliver(
+      relay.sign(
+        kind: EventKind.memberAddedNotification,
+        tags: [
+          ['p', relay.pubkey],
+          ['h', _added],
+        ],
+      ),
+    );
   }
 
   /// The user opens the app.
@@ -423,6 +455,40 @@ void main() {
       held.complete();
       async.elapse(const Duration(seconds: 7));
       expect(opened.membershipReads, 2);
+    });
+  });
+
+  test('a background refresh on a socket a notification reply keeps open '
+      'reads again when the list changed since its last read', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final launch = await _Launch.of(prefs);
+    fakeAsync((async) {
+      launch.start(async, binding, badge: false);
+      final release = launch.container
+          .read(relaySessionProvider.notifier)
+          .holdForBackgroundWork(const Duration(seconds: 20));
+      launch.container.listen(channelsProvider, (_, _) {});
+      async.elapse(const Duration(seconds: 1));
+      expect(launch.membershipReads, 1);
+      expect(launch.status, SessionStatus.connected);
+
+      // The list changes after the launch's read, while the reply's hold keeps
+      // the socket. The change is read when the run arrives, not left unread.
+      launch.addChannel();
+      async.elapse(const Duration(seconds: 1));
+      launch.run(async);
+      async.elapse(const Duration(milliseconds: 300));
+      expect(launch.outcome, BackgroundRefreshOutcome.completed);
+      expect(launch.membershipReads, 2);
+      expect(
+        launch.container
+            .read(channelsProvider)
+            .requireValue
+            .map((channel) => channel.name),
+        unorderedEquals(['general', 'added']),
+      );
+      release();
     });
   });
 }

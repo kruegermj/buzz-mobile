@@ -1524,9 +1524,23 @@ void main() {
           session.connectForBackgroundWork(timeout: const Duration(seconds: 5)),
         );
         connectWait();
+        var changes = 0;
         failedRuns(() {
           async.elapse(const Duration(seconds: 7));
           expect(status(), SessionStatus.connected);
+          // A change comes in over the kept socket, so the list is no longer
+          // current and each run reads it again.
+          relay.deliver(
+            relay.sign(
+              kind: EventKind.memberAddedNotification,
+              createdAt: 1800000000 + ++changes,
+              tags: [
+                ['p', relay.pubkey],
+                ['h', _eighth],
+              ],
+            ),
+          );
+          async.elapse(const Duration(milliseconds: 100));
         });
         releaseReplies();
         async.elapse(const Duration(minutes: 3));
