@@ -264,9 +264,13 @@ class MentionableGroupsNotifier
     // turning one on or off or renaming it shows at once. Replayed from
     // [since], so a change made meanwhile is not missed; without it, the
     // REQ replays the groups' stored metadata first. Returns how to stop
-    // it, or null when it was refused or the build is gone: a refusal
-    // costs only live updates.
-    Future<void Function()?> open(List<String> batch, int? since) async {
+    // it, or null when it was refused or the build is gone. [dropped] runs
+    // when the relay ends it later. A refusal costs only live updates.
+    Future<void Function()?> open(
+      List<String> batch,
+      int? since, {
+      required void Function() dropped,
+    }) async {
       try {
         final stop = await session.subscribe(
           NostrFilter(
@@ -278,6 +282,9 @@ class MentionableGroupsNotifier
           ),
           (event) {
             if (!disposed && _note(event, author)) changed();
+          },
+          onClosed: (_) {
+            if (!disposed) dropped();
           },
         );
         if (!disposed) return stop;
@@ -313,9 +320,25 @@ class MentionableGroupsNotifier
     final joinedFollows = <({List<String> ids, void Function() stop})>[];
     bool inAny(List<String> ids, GroupMentionScope mine) =>
         ids.any(mine.containsKey);
+    void forget(({List<String> ids, void Function() stop}) follow) {
+      joinedFollows.remove(follow);
+      unsubscribers.remove(follow.stop);
+      followed.removeAll(follow.ids);
+    }
+
     Future<void> followJoined(List<String> ids) async {
       for (final batch in batches(ids)) {
-        final stop = await open(batch, null);
+        ({List<String> ids, void Function() stop})? follow;
+        // Ended by the relay: a later change in the viewer's groups tries
+        // again.
+        final stop = await open(
+          batch,
+          null,
+          dropped: () {
+            final current = follow;
+            current == null ? followed.removeAll(batch) : forget(current);
+          },
+        );
         if (disposed) return;
         if (stop == null) {
           // Refused: a later change in the viewer's groups tries again.
@@ -325,7 +348,7 @@ class MentionableGroupsNotifier
           stop();
           followed.removeAll(batch);
         } else {
-          joinedFollows.add((ids: batch, stop: stop));
+          joinedFollows.add(follow = (ids: batch, stop: stop));
           unsubscribers.add(stop);
         }
       }
@@ -334,10 +357,8 @@ class MentionableGroupsNotifier
     ref.listen(myGroupsProvider, (_, mine) {
       for (final follow in [...joinedFollows]) {
         if (inAny(follow.ids, mine)) continue;
-        joinedFollows.remove(follow);
-        unsubscribers.remove(follow.stop);
+        forget(follow);
         follow.stop();
-        followed.removeAll(follow.ids);
       }
       final joined = [
         for (final id in mine.keys)
@@ -348,9 +369,19 @@ class MentionableGroupsNotifier
     unawaited(
       Future(() async {
         for (final batch in batches(followed.toList())) {
-          final stop = await open(batch, startedAt);
+          // Refused or ended by the relay: the viewer's groups among them
+          // are tried again on a later change in their groups.
+          final stop = await open(
+            batch,
+            startedAt,
+            dropped: () => followed.removeAll(batch),
+          );
           if (disposed) return;
-          if (stop != null) unsubscribers.add(stop);
+          if (stop == null) {
+            followed.removeAll(batch);
+          } else {
+            unsubscribers.add(stop);
+          }
         }
       }),
     );

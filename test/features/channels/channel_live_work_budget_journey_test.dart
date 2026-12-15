@@ -172,6 +172,35 @@ void main() {
     final perJoin = metadataReqs().skip(atStart).toList();
     expect(perJoin, hasLength(joined.length));
     expect(app.relay.closes.toSet().containsAll(perJoin), isTrue);
+
+    // A join's subscription that the relay ends for good later is opened
+    // again on the next change in the phone's groups.
+    List<List<dynamic>> named() => [
+      for (final req in app.relay.reqs)
+        for (final filter in req.skip(2).whereType<Map>())
+          if (filter['#d'] != null &&
+              ((filter['authors'] as List?)?.contains(relayKeys.public) ??
+                  false))
+            filter['#d'] as List,
+    ];
+    app.relay.deliver(
+      notice(app.relay, joined[0], EventKind.memberAddedNotification),
+    );
+    await app.settle(const Duration(seconds: 1));
+    app.relay.closeLive(
+      (filter) => (filter['#d'] as List?)?.contains(joined[0]) ?? false,
+      'restricted: dropped',
+    );
+    await app.settle(const Duration(seconds: 1));
+    final beforeRetry = named().length;
+    app.relay.deliver(
+      notice(app.relay, joined[1], EventKind.memberAddedNotification),
+    );
+    await app.settle(const Duration(seconds: 1));
+    expect(named().skip(beforeRetry).expand((ids) => ids).toSet(), {
+      joined[0],
+      joined[1],
+    });
     await app.quit();
   });
 
