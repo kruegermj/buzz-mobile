@@ -371,10 +371,15 @@ class MentionableGroupsNotifier
         for (final batch in batches(followed.toList())) {
           // Refused or ended by the relay: the viewer's groups among them
           // are tried again on a later change in their groups.
-          final stop = await open(
+          void Function()? stop;
+          stop = await open(
             batch,
             startedAt,
-            dropped: () => followed.removeAll(batch),
+            dropped: () {
+              followed.removeAll(batch);
+              // Already ended: no CLOSE for it on dispose.
+              unsubscribers.remove(stop);
+            },
           );
           if (disposed) return;
           if (stop == null) {
