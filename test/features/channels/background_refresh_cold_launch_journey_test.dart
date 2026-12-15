@@ -491,6 +491,24 @@ void main() {
       release();
     });
   });
+
+  test('a background refresh on a cold launch with no saved list, arriving '
+      'once the launch has loaded one, does not read it again', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final launch = await _Launch.of(prefs, saved: false);
+    fakeAsync((async) {
+      launch.start(async, binding);
+      async.elapse(const Duration(seconds: 1));
+      expect(launch.membershipReads, 1);
+      expect(launch.container.read(channelsProvider.notifier).hasList, isTrue);
+      launch.run(async);
+      async.elapse(const Duration(milliseconds: 300));
+      expect(launch.outcome, BackgroundRefreshOutcome.completed);
+      expect(launch.membershipReads, 1);
+      expect(launch.relay.sockets, hasLength(1));
+    });
+  });
 }
 
 class _AgeSignal extends AgeSignalNotifier {

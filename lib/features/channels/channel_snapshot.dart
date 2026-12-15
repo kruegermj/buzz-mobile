@@ -9,6 +9,9 @@ extension _ChannelSnapshots on ChannelsNotifier {
     if (!_lifecycleRef.mounted || buildGeneration != _buildGeneration) {
       throw const StaleChannelRefresh();
     }
+    // A background run arriving after this read joins it rather than start
+    // another.
+    _listReadOn = _listReadMark;
     final channels = await _fetch(subscribeLive: true);
     if (_lifecycleRef.mounted) _listenThreadFollows();
     // As on resume, retry a failed part of the cold read, such as hidden DMs.
