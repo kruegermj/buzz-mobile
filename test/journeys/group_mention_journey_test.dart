@@ -521,6 +521,32 @@ void main() {
     );
     await app.settle();
     expect(app.badges['random'], 'Needs your attention');
+
+    // Home and Activity say a group the phone is in was mentioned, not the
+    // phone itself.
+    await app.openTab('Home');
+    app.expectSees(["mentioned a group you're in"]);
+    expect(app.sees('mentioned you'), isFalse);
+    await app.openTab('Activity');
+    app.expectSees(["Mentioned a group you're in"]);
+
+    // A direct mention that names the group too still mentions the phone.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng and you, can you sign off?',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _general],
+          ['g', _eng],
+          ['p', app.relay.pubkey],
+        ],
+      ),
+    );
+    await app.settle();
+    await app.openTab('Home');
+    app.expectSees(['mentioned you']);
     await app.quit();
   });
 }

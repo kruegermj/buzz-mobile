@@ -351,6 +351,33 @@ void main() {
       expect(label.channelLabel, 'general');
     });
 
+    test('a mention only through a group says so', () {
+      const viewer =
+          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const group = '22222222-2222-4222-8222-222222222222';
+      ({String text, String? channelLabel}) labelFor(List<List<String>> tags) =>
+          inboxTypeLabel(
+            rowOf(item(id: threadIdInboxA, category: 'mention', tags: tags)),
+            channelName: 'general',
+            isDm: false,
+            senderLabel: 'Alice',
+            viewer: viewer,
+          );
+      final groupOnly = labelFor([
+        ['g', group],
+      ]);
+      expect(groupOnly.text, "Mentioned a group you're in");
+      expect(groupOnly.channelLabel, 'general');
+      // A direct mention says so even when it names a group too.
+      expect(
+        labelFor([
+          ['g', group],
+          ['p', viewer.toUpperCase()],
+        ]).text,
+        'Mentioned in',
+      );
+    });
+
     test('needs action wins over thread context', () {
       final label = inboxTypeLabel(
         rowOf(

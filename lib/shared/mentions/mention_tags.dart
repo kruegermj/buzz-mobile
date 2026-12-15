@@ -181,3 +181,9 @@ Set<String> mentionedPubkeysFromTags(Iterable<List<String>> tags) {
   final read = readMentionTags(tags);
   return {...read.mentions, ...read.references};
 }
+
+/// A Home card's heading for a mention by [author]: "mentioned you" when the
+/// message addresses the viewer itself ([direct], a `p` tag), even if it
+/// names a group too, else "mentioned a group you're in".
+String mentionTitle(String author, {required bool direct}) =>
+    direct ? '$author mentioned you' : "$author mentioned a group you're in";

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../shared/relay/thread_reference.dart';
 import '../../shared/activity/feed_item.dart';
+import '../../shared/mentions/mention_tags.dart';
 
 /// A Summary preview can represent more unread Solo messages than it shows.
 typedef AttentionGroup = ({List<FeedItem> events, Map<String, int> soloMarks});
@@ -126,6 +127,7 @@ class InboxItem {
   required String? channelName,
   required bool isDm,
   required String senderLabel,
+  String? viewer,
 }) {
   if (isDm) {
     return (
@@ -145,6 +147,11 @@ class InboxItem {
     );
   }
   if (category == 'mention') {
+    // Only a group the viewer is in made it a mention: say so, as a person
+    // reading "Mentioned" would look for their own name.
+    if (viewer != null && !tagsAddress(item.item.tags, viewer)) {
+      return (text: "Mentioned a group you're in", channelLabel: channelName);
+    }
     return (
       text: channelName != null ? 'Mentioned in' : 'Mentioned',
       channelLabel: channelName,
