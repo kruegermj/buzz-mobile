@@ -5237,6 +5237,75 @@ void main() {
         ],
       );
 
+  // A message that is DM activity on its own stays, whatever group it names:
+  // only the group-mention source leaves out the mentions from before a join.
+  testWidgets('an older direct message that names a group from before the '
+      'join still shows, under a window of quiet agent messages', (
+    tester,
+  ) async {
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final run = await startFollowingGroups(
+      tester,
+      beforeLaunch: (app) {
+        final members = [
+          ['p', app.relay.pubkey],
+          ['p', avery.public],
+        ];
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            tags: [
+              ['d', _dmChat],
+              ['t', 'dm'],
+              ['name', 'Private chat'],
+              ['private'],
+              ...members,
+            ],
+          ),
+          app.relay.sign(
+            kind: 39002,
+            tags: [
+              ['d', _dmChat],
+              ...members,
+            ],
+          ),
+          // From before the phone joined eng (clock - 500).
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'the older human message',
+            createdAt: clock - 800,
+            author: avery,
+            tags: [
+              ['h', _dmChat],
+              ['g', _eng],
+            ],
+          ),
+          // The newest window of the DM source is all quiet agent messages.
+          for (var i = 0; i < 31; i++)
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'agent chatter $i',
+              createdAt: clock - 300 + i,
+              author: avery,
+              tags: [
+                ['h', _dmChat],
+                ['audience', 'agents'],
+              ],
+            ),
+        ]);
+      },
+    );
+    final app = run.app;
+    await app.settle(const Duration(seconds: 3));
+    final feed = run.container.read(activityProvider).value!;
+    expect(
+      feed.activity.map((item) => item.content),
+      contains('the older human message'),
+    );
+    await app.quit();
+  });
+
   testWidgets('a refused subscription for the phone’s mentions leaves its '
       'groups’ alone', (tester) async {
     final run = await startFollowingGroups(

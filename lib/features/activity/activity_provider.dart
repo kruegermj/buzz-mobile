@@ -871,8 +871,12 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       filters,
       fetched.events,
       generation,
-      counts: (event) =>
-          !isQuietAgentMessage(event.tags) && !_beforeJoin(event, myPk, groups),
+      // A mention of a group from before the viewer joined it does not count
+      // for the group source alone: the same message is still DM activity or
+      // a mention of the viewer on the sources that take it for that.
+      counts: (filter, event) =>
+          !isQuietAgentMessage(event.tags) &&
+          !(filter.tags.containsKey('#g') && _beforeJoin(event, myPk, groups)),
     );
     final events = [
       for (final event in fetched.events)
@@ -986,17 +990,17 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   /// filter's newest `limit` matches), then pages past a window that lost
   /// items to the quiet filter, a few pages at most, refilling only up to the
   /// original limit. Returns the non-quiet events found on those pages, and
-  /// whether every page read succeeded. Only an event that [counts] (by
-  /// default, one that isn't quiet) fills the window and is returned.
+  /// whether every page read succeeded. Only an event that [counts] for the
+  /// filter (by default, one that isn't quiet) fills its window and is returned.
   Future<({List<NostrEvent> events, bool complete})> _refillPastQuiet(
     RelaySessionNotifier session,
     List<NostrFilter> filters,
     List<NostrEvent> fetched,
     int generation, {
-    bool Function(NostrEvent event)? counts,
+    bool Function(NostrFilter filter, NostrEvent event)? counts,
   }) async {
-    bool counted(NostrEvent event) =>
-        counts?.call(event) ?? !isQuietAgentMessage(event.tags);
+    bool counted(NostrFilter filter, NostrEvent event) =>
+        counts?.call(filter, event) ?? !isQuietAgentMessage(event.tags);
     const maxPages = 3;
     final found = <NostrEvent>[];
     var complete = true;
@@ -1018,7 +1022,7 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       }
 
       var page = window(fetched);
-      var visible = page.where(counted).length;
+      var visible = page.where((event) => counted(filter, event)).length;
       for (var i = 0; i < maxPages; i++) {
         if (page.length < filter.limit || visible >= filter.limit) break;
         // The relay's composite cursor, so events sharing the boundary
@@ -1036,7 +1040,10 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         ], generation);
         complete = complete && next.complete;
         page = window(next.events);
-        final kept = page.where(counted).take(filter.limit - visible).toList();
+        final kept = page
+            .where((event) => counted(filter, event))
+            .take(filter.limit - visible)
+            .toList();
         found.addAll(kept);
         visible += kept.length;
       }
