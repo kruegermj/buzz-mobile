@@ -3600,6 +3600,63 @@ void main() {
     await app.quit();
   });
 
+  // From not knowing the phone's groups to knowing it is in none is a change
+  // worth saving: the next launch is then not blind to them.
+  testWidgets('a first read that finds the phone in no group saves that with '
+      'the channel list', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    late final Completer<void> roster;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: at - 1000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [avery.public], at: at);
+        roster = app.relay.delayQuery(readsGroupRoster);
+      },
+    );
+    await app.openTab('Messages');
+    // The list is saved, with no word of the groups, before they are read.
+    await app.settle(const Duration(seconds: 3));
+    roster.complete();
+    await app.settle(const Duration(seconds: 3));
+    final prefs = await SharedPreferences.getInstance();
+    final key = prefs.getKeys().firstWhere(
+      (key) => key.startsWith('buzz.channel-list.v1'),
+    );
+    expect(
+      (jsonDecode(prefs.getString(key)!) as Map<String, dynamic>)['group_ids'],
+      isEmpty,
+    );
+    await app.quit();
+  });
+
   // The app in the background, or offline, reads nothing: the read of a gained
   // group's mentions waits for the foreground.
   testWidgets('a group gained while the app is in the background is read for '
@@ -3860,6 +3917,227 @@ void main() {
       },
     );
   }
+
+  // A phone with [count] muted channels, in no group, whose first read of the
+  // groups is held (until [roster] completes), and ops and eng both there to
+  // be joined later.
+  Future<
+    ({
+      AppJourney app,
+      ProviderContainer container,
+      Completer<void> roster,
+      nostr.Keys relayKeys,
+      nostr.Keys avery,
+      int at,
+    })
+  >
+  startManyMuted(WidgetTester tester, int count, {bool inEng = true}) async {
+    String channelId(int i) =>
+        '00000000-0000-4000-8000-${i.toRadixString(16).padLeft(12, '0')}';
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    late final Completer<void> roster;
+    final app = await AppJourney.start(
+      tester,
+      channels: {
+        for (var i = 1; i <= count; i++)
+          channelId(i): 'c${i.toString().padLeft(3, '0')}',
+      },
+      overrides: [
+        channelMutesProvider.overrideWith(
+          () => _Muted({for (var i = 1; i <= count; i++) channelId(i)}),
+        ),
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          for (final (id, handle) in [(_eng, 'eng'), (_ops, 'ops')])
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: at - 1000,
+              tags: [
+                ['d', id],
+                ['name', handle],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', handle],
+                ['mentionable'],
+              ],
+            ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [
+          if (inEng) app.relay.pubkey,
+          avery.public,
+        ], at: at);
+        _setRoster(app.relay, relayKeys, _ops, [avery.public], at: at);
+        roster = app.relay.delayQuery(readsGroupRoster);
+      },
+    );
+    await app.settle(const Duration(seconds: 2));
+    return (
+      app: app,
+      container: ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      ),
+      roster: roster,
+      relayKeys: relayKeys,
+      avery: avery,
+      at: at,
+    );
+  }
+
+  NostrEvent groupNotice(
+    FakeRelay relay,
+    nostr.Keys relayKeys,
+    String group,
+    int kind,
+    int at,
+  ) => relay.sign(
+    kind: kind,
+    createdAt: at,
+    author: relayKeys,
+    tags: [
+      ['p', relay.pubkey],
+      ['h', group],
+      ['t', 'group'],
+    ],
+  );
+
+  // A refresh of the same community in the middle of the read is not the end of
+  // it: the waves answered stand, and only the rest is read, once.
+  testWidgets('a refresh in the middle of a read of 513 channels’ mentions '
+      'does not make it start over', (tester) async {
+    final run = await startManyMuted(tester, 513);
+    final app = run.app;
+    final held = [
+      for (var i = 0; i < 4; i++)
+        app.relay.delayQuery((filter) => filter['#g'] != null),
+    ];
+    run.roster.complete();
+    await app.settle(const Duration(seconds: 1));
+    expect(mentionReads(app.relay), 4);
+    await resume(tester);
+    await app.settle(const Duration(seconds: 1));
+    for (final request in held) {
+      request.complete();
+    }
+    await app.settle(const Duration(seconds: 30));
+    // The four answered, the fifth sent: five, not another round of them.
+    expect(mentionReads(app.relay), 5);
+    await app.quit();
+  });
+
+  // A group left in the middle of a read is not read for in the waves still to
+  // go.
+  testWidgets('a group left while its mentions are read in 513 channels is '
+      'dropped from the waves to come', (tester) async {
+    final run = await startManyMuted(tester, 513);
+    final app = run.app;
+    final held = [
+      for (var i = 0; i < 4; i++)
+        app.relay.delayQuery((filter) => filter['#g'] != null),
+    ];
+    run.roster.complete();
+    await app.settle(const Duration(seconds: 1));
+    expect(mentionReads(app.relay), 4);
+    // Out of eng, with the first wave still out (it answers within eight
+    // seconds).
+    _setRoster(app.relay, run.relayKeys, _eng, [
+      run.avery.public,
+    ], at: run.at + 10);
+    app.relay.deliver(
+      groupNotice(
+        app.relay,
+        run.relayKeys,
+        _eng,
+        EventKind.memberRemovedNotification,
+        run.at + 11,
+      ),
+    );
+    await app.settle(const Duration(seconds: 3));
+    for (final request in held) {
+      request.complete();
+    }
+    await app.settle(const Duration(seconds: 10));
+    expect(mentionReads(app.relay), 4);
+    await app.quit();
+  });
+
+  // Channels pending different groups are read one set after the other; the
+  // app looks at whether it is in front before each set's first wave too.
+  testWidgets('a set of channels read after another waits for the foreground '
+      'if the app left it meanwhile', (tester) async {
+    String channelId(int i) =>
+        '00000000-0000-4000-8000-${i.toRadixString(16).padLeft(12, '0')}';
+    final run = await startManyMuted(tester, 140);
+    final app = run.app;
+    // Eng is read, and the request for the last channels fails: twelve
+    // channels are left pending eng.
+    app.relay.failQuery(
+      (filter) =>
+          filter['#g'] != null &&
+          (filter['#h'] as List?)?.contains(channelId(140)) == true,
+    );
+    run.roster.complete();
+    await app.settle(const Duration(seconds: 1));
+    final reads = mentionReads(app.relay);
+    expect(reads, 2);
+    // Ops is joined: twelve channels pending both (read first, as they were
+    // pending first), 128 pending ops alone. The first set's request is held,
+    // and the app goes to the background.
+    final held = app.relay.delayQuery(
+      (filter) =>
+          filter['#g'] != null &&
+          (filter['#g'] as List).contains(_ops) &&
+          (filter['#g'] as List).contains(_eng),
+    );
+    _setRoster(app.relay, run.relayKeys, _ops, [
+      app.relay.pubkey,
+      run.avery.public,
+    ], at: run.at + 10);
+    app.relay.deliver(
+      groupNotice(
+        app.relay,
+        run.relayKeys,
+        _ops,
+        EventKind.memberAddedNotification,
+        run.at + 11,
+      ),
+    );
+    await app.settle(const Duration(seconds: 2));
+    expect(mentionReads(app.relay), reads + 1);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    held.complete();
+    await app.settle(const Duration(seconds: 6));
+    // The second set waits.
+    expect(mentionReads(app.relay), reads + 1);
+    for (final state in [
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await app.settle(const Duration(seconds: 15));
+    expect(mentionReads(app.relay), greaterThan(reads + 1));
+    await app.quit();
+  });
 
   for (final (muted, live) in [(false, false), (true, false), (true, true)]) {
     testWidgets('a ${muted ? 'muted ' : ''}channel whose '

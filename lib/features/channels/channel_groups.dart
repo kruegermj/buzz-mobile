@@ -220,7 +220,6 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// their own.
   Future<void> _runGroupMentionRead() =>
       _groups.mentionRead = _groups.mentionRead.then((_) async {
-        final fence = _groups.fence;
         final channels = state.value;
         if (!_lifecycleRef.mounted || _groups.mentionPending.isEmpty) return;
         if (!_mentionGateOpen()) {
@@ -257,16 +256,14 @@ extension _ChannelGroupReads on ChannelsNotifier {
         final failed = <String, Set<String>>{};
         for (final group in byGroups.values) {
           Set<String> failedIds = {for (final c in group.channels) c.id};
-          if (fence != null && fence.isCurrent) {
-            try {
-              failedIds = await _readGroupMentions(
-                group.ids,
-                group.channels,
-                fence,
-              );
-            } catch (error) {
-              debugPrint('[ChannelsNotifier] group mentions failed: $error');
-            }
+          try {
+            failedIds = await _readGroupMentions(
+              group.ids,
+              group.channels,
+              scope,
+            );
+          } catch (error) {
+            debugPrint('[ChannelsNotifier] group mentions failed: $error');
           }
           for (final id in failedIds) {
             failed[id] = group.ids;
@@ -299,12 +296,15 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// (`consistency: strong`): the post that gained the group may be a live one
   /// a replica has not heard of, and only the HTTP query honors that, so there
   /// is no websocket fallback, which would read a replica. What each request
-  /// answers is applied; returns the channels of those that failed, or all of
-  /// them when a newer refresh retired the read.
+  /// answers is applied (a refresh of the same community does not retire the
+  /// read; leaving it does); before each wave the app is checked to be in front
+  /// and connected, and groups the viewer has left are dropped. Returns the
+  /// channels still to read: those of the requests that failed or never went,
+  /// or all of them when the community was left.
   Future<Set<String>> _readGroupMentions(
     Set<String> groupIds,
     List<Channel> channels,
-    _ChannelRefreshFence fence,
+    int scope,
   ) async {
     final all = {for (final channel in channels) channel.id};
     final myPk = _lifecycleRef.read(myPubkeyProvider);
@@ -318,67 +318,81 @@ extension _ChannelGroupReads on ChannelsNotifier {
             .effectiveTimestamp(channel.id, now: now),
     };
     final gained = groupIds.toList()..sort();
-    final filters = [
+    // One request is a run of channels, for a run of groups.
+    final jobs = [
       for (var g = 0; g < gained.length; g += kMaxExplicitChannelValues)
-        for (final channel in channels)
-          NostrFilter(
-            kinds: EventKind.channelMessageEventKinds,
-            tags: {
-              '#g': gained.sublist(
-                g,
-                min(g + kMaxExplicitChannelValues, gained.length),
-              ),
-              '#h': [channel.id],
-            },
-            since: (readAt[channel.id] ?? -1) + 1,
-            limit: _unreadCatchUpLimit,
-            extensions: const {'consistency': 'strong'},
+        for (var c = 0; c < channels.length; c += kMaxExplicitChannelValues)
+          (
+            groups: gained.sublist(
+              g,
+              min(g + kMaxExplicitChannelValues, gained.length),
+            ),
+            channels: channels.sublist(
+              c,
+              min(c + kMaxExplicitChannelValues, channels.length),
+            ),
           ),
-    ];
-    final requests = [
-      for (var i = 0; i < filters.length; i += kMaxExplicitChannelValues)
-        filters.sublist(i, min(i + kMaxExplicitChannelValues, filters.length)),
     ];
     final session = _lifecycleRef.read(relaySessionProvider.notifier);
     final failed = <String>{};
     final events = <NostrEvent>[];
     for (
       var start = 0;
-      start < requests.length;
+      start < jobs.length;
       start += _historyRequestConcurrency
     ) {
-      // The app went to the background or the connection was lost between
-      // waves: what is left waits, as a retry does.
-      if (start > 0 && !_mentionGateOpen()) {
+      final wave = jobs.sublist(
+        start,
+        min(start + _historyRequestConcurrency, jobs.length),
+      );
+      // A community switch rebuilds the session under this read: a request
+      // sent now would carry this scope's groups, channels and read marks to
+      // the next one's relay. Retired, none is sent. (A refresh of the same
+      // community does not retire it: what was answered stands.)
+      if (scope != _groups.scopes || !_lifecycleRef.mounted) return all;
+      // The app went to the background or the connection was lost: what is
+      // left waits, as a retry does.
+      if (!_mentionGateOpen()) {
         _groups.mentionDue = true;
         failed.addAll([
-          for (final request in requests.sublist(start))
-            for (final filter in request) ...?filter.tags['#h'],
+          for (final job in jobs.sublist(start))
+            for (final channel in job.channels) channel.id,
         ]);
         break;
       }
+      // A group the viewer has left since is not read for.
+      final current = _mentionGroups();
       await Future.wait([
-        for (final request in requests.sublist(
-          start,
-          min(start + _historyRequestConcurrency, requests.length),
-        ))
+        for (final job in wave)
           () async {
-            // A community switch rebuilds the session under this read: a
-            // request sent now would carry this scope's groups, channels and
-            // read marks to the next one's relay. Retired, none is sent.
-            if (!fence.isCurrent) return;
+            final ids = [
+              for (final id in job.groups)
+                if (current.contains(id)) id,
+            ];
+            if (ids.isEmpty) return;
+            final request = [
+              for (final channel in job.channels)
+                NostrFilter(
+                  kinds: EventKind.channelMessageEventKinds,
+                  tags: {
+                    '#g': ids,
+                    '#h': [channel.id],
+                  },
+                  since: (readAt[channel.id] ?? -1) + 1,
+                  limit: _unreadCatchUpLimit,
+                  extensions: const {'consistency': 'strong'},
+                ),
+            ];
             try {
               events.addAll(await session.queryRelay(request));
             } catch (error) {
               debugPrint('[ChannelsNotifier] group mentions failed: $error');
-              failed.addAll([
-                for (final filter in request) ...?filter.tags['#h'],
-              ]);
+              failed.addAll([for (final channel in job.channels) channel.id]);
             }
           }(),
       ]);
     }
-    if (!fence.isCurrent || !_lifecycleRef.mounted) return all;
+    if (scope != _groups.scopes || !_lifecycleRef.mounted) return all;
     final mutedChannelIds = _mutedChannelIds();
     final follows = _lifecycleRef.read(threadFollowsProvider);
     final recordedAt = <String, int>{};
@@ -696,7 +710,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       }
       _groupsGained(installed.difference(before), blind: blind);
       final channels = state.value;
-      if (channels != null && !setEquals(before, installed)) {
+      // Saved when the groups became known too, though they are none: the
+      // next launch then knows that, and is not blind.
+      if (channels != null && (blind || !setEquals(before, installed))) {
         _saveSnapshot?.call(channels, _hiddenDmIds);
       }
     } catch (error) {
