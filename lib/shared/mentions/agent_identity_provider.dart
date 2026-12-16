@@ -312,7 +312,7 @@ class _ChannelBotRoleSubscription
     try {
       // Only the relay's own lists can change the membership, so only they
       // should trigger a re-read.
-      final relay = await readRelaySigner(ref);
+      final relay = await readRelaySignerFor(ref, session);
       if (!_isCurrent(subscriptionVersion)) return;
       final unsubscribe = await session.subscribeWithStatus(
         NostrFilter(
@@ -356,6 +356,10 @@ class _ChannelBotRoleSubscription
         version: state.version,
         isReady: subscriptionStatus == RelaySubscriptionStatus.ready,
       );
+    } on RelaySignerSuperseded {
+      // The session moved to another community while the key loaded; the
+      // rebuild that follows subscribes there with that community's channel.
+      return;
     } catch (error) {
       if (_isCurrent(subscriptionVersion)) {
         state = ChannelMembershipUpdateState(

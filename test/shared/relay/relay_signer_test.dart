@@ -117,6 +117,31 @@ void main() {
     expect(calls, 2);
   });
 
+  // A community switch rebuilds the session in place: a read begun for the
+  // old relay must not go on to ask the new one about the old channel.
+  test('a key read that outlives its relay fails instead of reading', () async {
+    final key = Completer<String>();
+    final session = RelaySessionNotifier()..debugRelayUrl = 'wss://first.test';
+    final container = ProviderContainer(
+      overrides: [relaySignerProvider.overrideWith((ref) => key.future)],
+    );
+    addTearDown(container.dispose);
+    final reader = Provider((ref) => readRelaySignerFor(ref, session));
+    final read = container.read(reader);
+    session.debugRelayUrl = 'wss://second.test';
+    key.complete(relay);
+    await expectLater(read, throwsA(isA<RelaySignerSuperseded>()));
+
+    final same = Completer<String>();
+    final container2 = ProviderContainer(
+      overrides: [relaySignerProvider.overrideWith((ref) => same.future)],
+    );
+    addTearDown(container2.dispose);
+    final read2 = container2.read(reader);
+    same.complete(relay);
+    expect(await read2, relay);
+  });
+
   test('only the relay signs a member list', () {
     NostrEvent list(String author, {int kind = 39002}) => NostrEvent(
       id: 'c' * 64,

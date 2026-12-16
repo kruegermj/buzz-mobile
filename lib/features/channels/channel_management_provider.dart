@@ -424,7 +424,7 @@ final channelMembersProvider = FutureProvider.autoDispose
         return const [];
       }
       final session = ref.read(relaySessionProvider.notifier);
-      final relay = await readRelaySigner(ref);
+      final relay = await readRelaySignerFor(ref, session);
       final events = [
         for (final event in await session.fetchHistory(
           NostrFilters.channelMembers(channelId, relay: relay),

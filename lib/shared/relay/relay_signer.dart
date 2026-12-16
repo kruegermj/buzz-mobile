@@ -3,6 +3,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'nostr_models.dart';
 import 'relay_author_provider.dart';
 import 'relay_provider.dart';
+import 'relay_session.dart';
 
 /// The active relay did not say which key signs its own events.
 class RelaySignerUnavailable implements Exception {
@@ -54,6 +55,27 @@ Future<String> readRelaySigner(Ref ref) async {
     reading.close();
     if (failed && ref.mounted) _forgetRelaySigner(ref);
   }
+}
+
+/// A relay key read that outlived its relay: the session moved to another
+/// community while the key loaded.
+class RelaySignerSuperseded implements Exception {
+  const RelaySignerSuperseded();
+
+  @override
+  String toString() => 'The relay changed while its signing key loaded';
+}
+
+/// [readRelaySigner] for a read about to go through [session]. A community
+/// switch rebuilds the session in place, and a backgrounded app runs no frame
+/// to rebuild the reader, so a read begun for one community could otherwise
+/// ask the next community's relay about a channel it never had. Fails if the
+/// session moved to another relay while the key loaded.
+Future<String> readRelaySignerFor(Ref ref, RelaySessionNotifier session) async {
+  final began = session.relayUrl;
+  final relay = await readRelaySigner(ref);
+  if (session.relayUrl != began) throw const RelaySignerSuperseded();
+  return relay;
 }
 
 /// Drops a failed signer and the NIP-11 reply it was built on, which is
