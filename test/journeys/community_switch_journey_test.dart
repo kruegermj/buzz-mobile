@@ -3,6 +3,8 @@ import 'dart:convert';
 
 import 'package:buzz/app.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/features/channels/channels_page.dart';
@@ -357,6 +359,10 @@ void main() {
           channelId(i): 'c${i.toString().padLeft(3, '0')}',
       },
       overrides: [
+        // Only muted channels are read for a gained group's mentions.
+        channelMutesProvider.overrideWith(
+          () => _Muted({for (var i = 1; i <= 513; i++) channelId(i)}),
+        ),
         relayDocumentOverride(
           () => Future.value(
             RelayInformation(
@@ -689,4 +695,21 @@ void main() {
     expect(groupReads(other), isEmpty);
     await app.quit();
   });
+}
+
+/// A reader who has muted [muted] channels.
+class _Muted extends ChannelMutesNotifier {
+  _Muted(this.muted);
+  final Set<String> muted;
+
+  @override
+  ChannelMutesState build() => ChannelMutesState(
+    isReady: true,
+    store: ChannelMuteStore(
+      channels: {
+        for (final id in muted)
+          id: const ChannelMuteEntry(muted: true, updatedAt: 1),
+      },
+    ),
+  );
 }

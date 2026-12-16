@@ -21,12 +21,19 @@ class ChannelListSnapshot {
     required this.channels,
     required this.hiddenDmIds,
     this.verifiedHuddleIds = const {},
+    this.groupIds,
   });
 
   /// Member channel JSON in the shape of `Channel.toJson`.
   final List<Map<String, dynamic>> channels;
   final Set<String> hiddenDmIds;
   final Set<String> verifiedHuddleIds;
+
+  /// The mentionable groups the viewer was in when the list was saved, or
+  /// null when they were not known then (a snapshot written before this was
+  /// kept reads the same): the groups are then read from scratch. Like the
+  /// rest, a cache of relay state, dropped with the snapshot.
+  final Set<String>? groupIds;
 }
 
 /// Permission to write one scope's snapshot, captured before a network fetch.
@@ -96,6 +103,12 @@ class ChannelListSnapshotStorage {
         hiddenDmIds: {
           for (final id in json['hidden_dm_ids'] as List<dynamic>) id as String,
         },
+        groupIds: json['group_ids'] is List<dynamic>
+            ? {
+                for (final id in json['group_ids'] as List<dynamic>)
+                  id as String,
+              }
+            : null,
       );
     } catch (_) {
       // Unusable cache: drop it without retiring in-flight writers.
@@ -125,6 +138,8 @@ class ChannelListSnapshotStorage {
             'channels': snapshot.channels,
             'hidden_dm_ids': snapshot.hiddenDmIds.toList()..sort(),
             'verified_huddle_ids': snapshot.verifiedHuddleIds.toList()..sort(),
+            if (snapshot.groupIds != null)
+              'group_ids': snapshot.groupIds!.toList()..sort(),
           });
     if (raw == null || utf8.encode(raw).length > maxChannelListSnapshotBytes) {
       // An older, smaller snapshot no longer describes this list.

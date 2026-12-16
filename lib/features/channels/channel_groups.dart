@@ -64,10 +64,31 @@ class _GroupReads {
   /// community.
   int scopes = 0;
 
+  /// The mentionable groups the saved channel list says the viewer was in,
+  /// judged with until the first complete read of them replaces them, and
+  /// whether the groups are known at all (from that snapshot or a read), so
+  /// that a snapshot saved before they are is saved as not knowing them.
+  Set<String> cachedGroupIds = const {};
+  bool groupsKnown = false;
+
+  /// The group notices already applied, newest last and bounded: the
+  /// subscription asks again from a few seconds before the last it saw, so one
+  /// comes back after a reconnect. [noteNotice] says whether [id] is new.
+  final _handledNotices = <String>[];
+  bool noteNotice(String id) {
+    if (_handledNotices.contains(id)) return false;
+    _handledNotices.add(id);
+    if (_handledNotices.length > 200) _handledNotices.removeAt(0);
+    return true;
+  }
+
   /// Forgets everything, for another community or identity: nothing counted
   /// or queued for one carries into the next.
   void reset() {
     scopes++;
+    _handledNotices.clear();
+    cachedGroupIds = const {};
+    groupsKnown = false;
     mentionPending.clear();
     mentionRetry.cancel();
     mentionRead = Future.value();
@@ -150,12 +171,18 @@ extension _ChannelGroupReads on ChannelsNotifier {
   }
 
   /// The viewer's groups gained [gained]: the posts that name them are read
-  /// from history (see [_readGroupMentions]). Nothing is read for no gain.
+  /// from history (see [_readGroupMentions]), in the muted channels only: an
+  /// unmuted channel counts what it holds as unread anyway, and the evidence
+  /// kept there is judged again with the groups, both ways. Nothing is read
+  /// for no gain.
   void _groupsGained(Set<String> gained) {
     final channels = state.value;
     if (gained.isEmpty || channels == null) return;
+    final muted = _mutedChannelIds();
     for (final channel in channels) {
-      if (channel.isMember && !channel.isArchived) {
+      if (channel.isMember &&
+          !channel.isArchived &&
+          muted.contains(channel.id)) {
         _groups.mentionPending.putIfAbsent(channel.id, () => {}).addAll(gained);
       }
     }
@@ -165,15 +192,21 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// A failed read of group mentions comes due again, like [_retryGroupRead].
   void _retryGroupMentions() {
     if (!_lifecycleRef.mounted) return;
-    if (!_lifecycleRef.read(appForegroundProvider) ||
-        _lifecycleRef.read(relaySessionProvider).status !=
-            SessionStatus.connected) {
+    if (!_mentionGateOpen()) {
       _groups.mentionDue = true;
       return;
     }
     _groups.mentionDue = false;
     unawaited(_runGroupMentionRead());
   }
+
+  /// Whether the group mentions may be read now: in the foreground and
+  /// connected. A read that finds it closed waits ([_GroupReads.mentionDue])
+  /// for the foreground or a reconnect.
+  bool _mentionGateOpen() =>
+      _lifecycleRef.read(appForegroundProvider) &&
+      _lifecycleRef.read(relaySessionProvider).status ==
+          SessionStatus.connected;
 
   /// Reads the pending gained groups' mentions in the channels joined now,
   /// after the read before it. What it reads is taken out of the pending set
@@ -185,7 +218,18 @@ extension _ChannelGroupReads on ChannelsNotifier {
         final fence = _groups.fence;
         final channels = state.value;
         if (!_lifecycleRef.mounted || _groups.mentionPending.isEmpty) return;
+        if (!_mentionGateOpen()) {
+          _groups.mentionDue = true;
+          return;
+        }
         final scope = _groups.scopes;
+        // A group the viewer has left since is not read for.
+        final current = _mentionGroups();
+        _groups.mentionPending.removeWhere((_, ids) {
+          ids.retainAll(current);
+          return ids.isEmpty;
+        });
+        if (_groups.mentionPending.isEmpty) return;
         final joined = {
           for (final channel in channels ?? const <Channel>[])
             if (channel.isMember && !channel.isArchived) channel.id: channel,
@@ -298,6 +342,16 @@ extension _ChannelGroupReads on ChannelsNotifier {
       start < requests.length;
       start += _historyRequestConcurrency
     ) {
+      // The app went to the background or the connection was lost between
+      // waves: what is left waits, as a retry does.
+      if (start > 0 && !_mentionGateOpen()) {
+        _groups.mentionDue = true;
+        failed.addAll([
+          for (final request in requests.sublist(start))
+            for (final filter in request) ...?filter.tags['#h'],
+        ]);
+        break;
+      }
       await Future.wait([
         for (final request in requests.sublist(
           start,
@@ -580,6 +634,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
         _groups.retry.schedule(_retryGroupRead);
         return;
       }
+      // What was judged with until now: the installed groups, and the saved
+      // list's.
+      final before = _mentionGroups();
       _lifecycleRef
           .read(channelGroupsProvider.notifier)
           .install(fence.scope, read?.groups ?? const {});
@@ -592,6 +649,16 @@ extension _ChannelGroupReads on ChannelsNotifier {
       }
       _groups.retry.cancel();
       _groups.retryDue = false;
+      // The groups are read: the saved list's are done with, and those beyond
+      // what was judged with are gained. A group set that changed is saved.
+      _groups.cachedGroupIds = const {};
+      _groups.groupsKnown = true;
+      final installed = _mentionGroups();
+      _groupsGained(installed.difference(before));
+      final channels = state.value;
+      if (channels != null && !setEquals(before, installed)) {
+        _saveSnapshot?.call(channels, _hiddenDmIds);
+      }
     } catch (error) {
       debugPrint('[ChannelsNotifier] group install failed: $error');
     }

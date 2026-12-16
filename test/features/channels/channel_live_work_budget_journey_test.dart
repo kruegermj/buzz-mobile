@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:buzz/features/channels/channel.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
 import 'package:buzz/features/channels/message_content.dart';
@@ -67,6 +69,7 @@ void main() {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
     const general = '11111111-1111-4111-8111-111111111111';
+    const other = '77777777-7777-4777-8777-777777777777';
     const eng = '22222222-2222-4222-8222-222222222222';
     final joined = [
       for (var i = 0; i < 5; i++) '3333333$i-3333-4333-8333-333333333333',
@@ -117,8 +120,10 @@ void main() {
 
     final app = await AppJourney.start(
       tester,
-      channels: {general: 'general'},
+      channels: {general: 'general', other: 'other'},
       overrides: [
+        // Only a muted channel is read for a gained group's mentions.
+        channelMutesProvider.overrideWith(() => _Muted({general})),
         relayDocumentOverride(
           () => Future.value(
             RelayInformation(
@@ -191,6 +196,11 @@ void main() {
     expect(groupRosterReads(), read);
     expect(metadataReads(), 1);
     expect(strongReads(), 0);
+    // Every request that names a channel names the muted one alone.
+    Iterable<Object?> mentionChannels() => [
+      for (final f in queries())
+        if (f['#g'] != null) ...(f['#h'] as List),
+    ];
     // Eng was installed before the list landed, so the catch-up judged with
     // it: no gain after that, no read of mentions.
     expect(mentionReads(), 0);
@@ -235,7 +245,8 @@ void main() {
       await app.settle(const Duration(seconds: 12));
     }
     // One request for the mentions of each of the five joins, none for a
-    // leave: every channel's window goes in the same request.
+    // leave, each for the muted channel alone.
+    expect(mentionChannels().toSet(), {general});
     expect(mentionReads(), joined.length);
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters + notices * read);
@@ -1908,4 +1919,21 @@ class _LinkChannels extends ChannelsNotifier {
       memberCount: 1,
     ),
   ];
+}
+
+/// A reader who has muted [muted] channels.
+class _Muted extends ChannelMutesNotifier {
+  _Muted(this.muted);
+  final Set<String> muted;
+
+  @override
+  ChannelMutesState build() => ChannelMutesState(
+    isReady: true,
+    store: ChannelMuteStore(
+      channels: {
+        for (final id in muted)
+          id: const ChannelMuteEntry(muted: true, updatedAt: 1),
+      },
+    ),
+  );
 }

@@ -50,6 +50,38 @@ void main() {
     storage = ChannelListSnapshotStorage(prefs);
   });
 
+  test('the groups round-trip, and a list saved without them reads as not '
+      'knowing them', () async {
+    final token = storage.capture(_pubkey, _relay);
+    expect(
+      await storage.write(
+        token,
+        ChannelListSnapshot(
+          channels: [_channel.toJson()],
+          hiddenDmIds: const {},
+          groupIds: const {'b', 'a'},
+        ),
+      ),
+      isTrue,
+    );
+    expect(storage.read(_pubkey, _relay)!.groupIds, {'a', 'b'});
+    // No groups known is not no groups: the field is left out.
+    expect(await storage.write(token, _snapshot()), isTrue);
+    expect(storage.read(_pubkey, _relay)!.groupIds, isNull);
+    expect(
+      await storage.write(
+        token,
+        ChannelListSnapshot(
+          channels: [_channel.toJson()],
+          hiddenDmIds: const {},
+          groupIds: const {},
+        ),
+      ),
+      isTrue,
+    );
+    expect(storage.read(_pubkey, _relay)!.groupIds, isEmpty);
+  });
+
   test('round-trips every channel field and hidden DMs', () async {
     final token = storage.capture(_pubkey, _relay);
     expect(await storage.write(token, _snapshot()), isTrue);

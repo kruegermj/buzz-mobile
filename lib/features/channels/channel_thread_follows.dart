@@ -74,7 +74,6 @@ extension _ChannelThreadFollows on ChannelsNotifier {
     ref.listen(myMentionableGroupsProvider, (previous, next) {
       if (previous == null || identical(previous, next)) return;
       _rejudgeGroupMentions();
-      _groupsGained({...next}.difference(previous));
       // Admission reads the groups too (see [_admittedObserved]).
       state = state.whenData((channels) => List<Channel>.of(channels));
     });
@@ -107,7 +106,11 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       mutedChannelIdsOf(ref.read(channelMutesProvider));
 
   /// The viewer's mentionable groups, whose `g` mentions address it.
-  GroupMentionScope _mentionGroups() => ref.read(myMentionableGroupsProvider);
+  GroupMentionScope _mentionGroups() {
+    final installed = ref.read(myMentionableGroupsProvider);
+    final cached = _groups.cachedGroupIds;
+    return cached.isEmpty ? installed : {...installed, ...cached};
+  }
 
   static String _mutedChannelKey(ChannelMutesState mutes) =>
       (mutedChannelIdsOf(mutes).toList()..sort()).join(',');

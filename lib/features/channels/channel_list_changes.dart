@@ -79,6 +79,9 @@ extension _ChannelListChanges on ChannelsNotifier {
               if (generation != sub.generation) return;
               if (groups) {
                 _groups.noticesLiveAt = _noticeClockSeconds();
+                // A notice replayed after a reconnect that was applied
+                // already proves nothing new.
+                if (!_groups.noteNotice(event.id)) return;
                 // A notice proves a change a replica may not show yet, so
                 // the roster read goes to the writer.
                 _readGroupsSoon(strong: true);
@@ -107,7 +110,9 @@ extension _ChannelListChanges on ChannelsNotifier {
             // reason itself, and reports it only here.
             onStatusChanged: (status) {
               if (generation != sub.generation) return;
-              if (groups) _groups.noticesLiveAt = _noticeClockSeconds();
+              if (groups && status == RelaySubscriptionStatus.ready) {
+                _groups.noticesLiveAt = _noticeClockSeconds();
+              }
               if (status == RelaySubscriptionStatus.retrying) {
                 sub.interrupted = true;
               } else if (sub.interrupted) {
