@@ -980,6 +980,19 @@ class RelaySessionNotifier extends Notifier<SessionState> {
         ? _maxReconnectDelayMs
         : _baseReconnectDelayMs * (1 << attempt);
     var delayMs = backoffMs;
+    if (closedClass == RelayClosedClass.retryable &&
+        isRelayLiveMentionRetry(message)) {
+      // NIP-LM asks for jittered, capped exponential backoff, so that a
+      // fleet-wide reconnect does not arrive at once. The jitter comes before
+      // the cap, as for a reconnect, so the delay never passes it.
+      delayMs = min(
+        (_baseReconnectDelayMs *
+                (1 << min(attempt, 10)) *
+                relayLiveMentionJitter(_random))
+            .round(),
+        _maxReconnectDelayMs,
+      );
+    }
     if (closedClass == RelayClosedClass.rateLimited) {
       final retrySeconds = parseRateLimitRetrySeconds(message);
       _rateLimitGate.activate(retrySeconds);

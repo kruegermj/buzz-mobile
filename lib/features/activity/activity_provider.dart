@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../shared/relay/relay.dart';
+import '../../shared/utils/backoff.dart';
 import '../channels/channel.dart';
 import '../channels/channel_management_provider.dart';
 import '../channels/channel_mutes/channel_mutes_provider.dart';
@@ -19,6 +20,10 @@ part 'activity_inbox_providers.dart';
 
 /// The event kinds the feed reads as a mention when they address the viewer.
 const feedMentionKinds = {9, 40002, 1, 45001, 45003};
+
+/// User-visible channel content that can mention a group: the kinds the
+/// relay validates group mentions on.
+const _groupMentionKinds = [9, 40002, 45001, 45003];
 
 typedef DmResurfaceAction = Future<String> Function(List<String> pubkeys);
 
@@ -58,17 +63,33 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     46012,
   ];
 
+  // The addressed `#p` subscription, as on main: its own unmarked REQ.
   void Function()? _unsubscribeAddressed;
-  // The group ids the addressed subscription was opened for, and which open
-  // owns it: a change in the groups replaces only this one subscription.
-  String? _addressedGroupsKey;
-  int _addressedToken = 0;
+  // The viewer's groups, followed live in marked `#g` REQs (NIP-LM allows a
+  // marked filter only alone in its REQ), one per chunk of group ids, by the
+  // chunk's key. A change in the groups re-issues only the chunks it changes.
+  final Map<String, _GroupSubscription> _groupSubscriptions = {};
+  // Group syncs run one after another, so the REQs they open never pass the
+  // relay's cap together; one queued sync covers any trigger before it runs.
+  Future<void> _groupSync = Future.value();
+  bool _groupSyncQueued = false;
+  // Whether live setup has begun, so the group REQs may open: they do not
+  // wait on the addressed one, nor it on them.
+  bool _groupsLive = false;
+  final _groupRetry = Backoff();
+  Timer? _groupRecovery;
+  // The chunks the relay refused for good (see [_GroupClose.permanent]), kept
+  // until their group ids or the relay's descriptor change.
+  final Set<String> _refusedGroupChunks = {};
   final List<void Function()> _unsubscribeDms = [];
   final List<void Function()> _unsubscribeHiddenDms = [];
   Timer? _liveRefreshTimer;
   Future<void>? _refreshInFlight;
   int? _refreshGeneration;
   bool _refreshQueued = false;
+  // A refresh asked for by something that happened publishes its feed; the
+  // periodic one publishes only a feed that differs from the one shown.
+  bool _refreshPublishes = false;
   int _subscriptionGeneration = 0;
   // Per-hidden-channel resurface coalescing. Presence of a key means an attempt
   // is in flight; the entry records the owning subscription generation and
@@ -106,18 +127,24 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
 
     final generation = ++_subscriptionGeneration;
     // The viewer's mentionable groups are followed beside its own address
-    // (`#p`): in the same live subscription and the same feed read. A change
-    // in them opens that one subscription anew, and the feed is read again;
+    // (`#p`): by the same handler and the same feed read, in REQs of their
+    // own. A change in them re-issues those REQs, and the feed is read again;
     // so does the relay's live-mentions descriptor (NIP-LM), which arrives
     // after setup.
     ref.listen(myMentionableGroupsProvider, (_, _) {
       if (generation != _subscriptionGeneration) return;
-      unawaited(_resubscribeAddressed(generation));
+      _syncGroupSubscriptions();
       _scheduleLiveRefresh(generation);
+    });
+    // A group REQ whose retry came due in the background opens on return.
+    ref.listen(appForegroundProvider, (_, foreground) {
+      if (generation != _subscriptionGeneration || !foreground) return;
+      _syncGroupSubscriptions();
     });
     ref.listen(liveGroupMentionsProvider, (_, _) {
       if (generation != _subscriptionGeneration) return;
-      unawaited(_resubscribeAddressed(generation));
+      _refusedGroupChunks.clear();
+      _syncGroupSubscriptions();
     });
     final currentScope =
         '${ref.read(relayConfigProvider).baseUrl}\u0000$currentPubkey';
@@ -155,19 +182,21 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     }
   }
 
-  /// The addressed live subscription (`#p`, and `#g` of the viewer's groups)
-  /// and the direct-message ones. False when a newer generation superseded
-  /// this one.
+  /// The addressed live subscription (`#p`), the viewer's groups' (`#g`, in
+  /// REQs of their own) and the direct-message ones. False when a newer
+  /// generation superseded this one.
   Future<bool> _subscribeOrdinarySources(
     RelaySessionNotifier session,
     int generation,
     String myPk,
     int since,
   ) async {
-    final groupIds = _liveGroupIds();
-    _addressedGroupsKey = groupIds.join(',');
+    // The groups follow beside it, in REQs of their own: a refusal of one
+    // never reaches the other, nor the subscriptions that come after.
+    _groupsLive = true;
+    _syncGroupSubscriptions();
     final unsubscribeAddressed = await session.subscribe(
-      _addressedFilter(myPk, since, groupIds),
+      _addressedFilter(myPk, since),
       (event) => _handleAddressedLiveEvent(event, generation),
     );
     if (generation != _subscriptionGeneration) {
@@ -175,8 +204,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       return false;
     }
     _unsubscribeAddressed = unsubscribeAddressed;
-    // The groups changed while it was opening.
-    unawaited(_resubscribeAddressed(generation));
 
     final channels =
         ref.read(channelsProvider).asData?.value ?? const <Channel>[];
@@ -229,9 +256,9 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     return true;
   }
 
-  /// The group ids the addressed subscription follows live (NIP-LM): none
-  /// where the relay does not, and no more than it allows in the one REQ.
-  /// The feed's reads cover the rest.
+  /// The group ids followed live (NIP-LM): none where the relay does not, and
+  /// no more than it allows in the REQs it admits. The feed's reads cover the
+  /// rest.
   List<String> _liveGroupIds() {
     final live = ref.read(liveGroupMentionsProvider);
     if (live == null) return const [];
@@ -239,70 +266,193 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     return ids.take(live.maxGroups * live.maxSubscriptions).toList();
   }
 
-  /// The addressed filter: mentions of the viewer by key, and, in the same
-  /// REQ, mentions of its groups from every channel (filters of one REQ
-  /// are alternatives), in chunks of the group ids the relay allows in one.
-  NostrFilter _addressedFilter(String myPk, int since, List<String> groupIds) {
-    final addressed = NostrFilter(
-      kinds: _addressedKinds,
-      tags: {
-        '#p': [myPk],
-      },
-      since: since,
-      limit: 100,
-    );
-    if (groupIds.isEmpty) return addressed;
-    final perFilter = ref.read(liveGroupMentionsProvider)!.maxGroups;
-    return NostrFilterSet([
-      addressed,
-      for (var start = 0; start < groupIds.length; start += perFilter)
-        NostrFilter(
-          kinds: groupMentionKinds,
-          tags: {
-            '#g': groupIds.sublist(
-              start,
-              min(start + perFilter, groupIds.length),
-            ),
-            '#t': const [liveMentionsMarker],
-          },
-          since: since,
-          limit: 100,
-        ),
-    ]);
+  /// The addressed filter: mentions of the viewer by key, as on main. It is
+  /// not marked: NIP-LM's opt-in for `#p` is not used here.
+  NostrFilter _addressedFilter(String myPk, int since) => NostrFilter(
+    kinds: _addressedKinds,
+    tags: {
+      '#p': [myPk],
+    },
+    since: since,
+    limit: 100,
+  );
+
+  /// The marked filter for one chunk of group ids: mentions of those groups
+  /// from every channel. NIP-LM takes it alone in its REQ.
+  NostrFilter _groupFilter(List<String> groupIds, int since) => NostrFilter(
+    kinds: _groupMentionKinds,
+    tags: {
+      '#g': groupIds,
+      '#t': const [liveMentionsMarker],
+    },
+    since: since,
+    limit: 100,
+  );
+
+  /// Brings the group REQs to the viewer's groups, once live setup has begun
+  /// (until then setup does it itself): one REQ per chunk of
+  /// ids the relay allows in one, and only the chunks that changed are
+  /// opened or closed. A new REQ opens before an old one closes, except that
+  /// the relay holds only so many such REQs at once, so one closes first when
+  /// all of them are open.
+  void _syncGroupSubscriptions() {
+    if (_groupSyncQueued) return;
+    _groupSyncQueued = true;
+    _groupSync = _groupSync.then((_) async {
+      _groupSyncQueued = false;
+      try {
+        await _syncGroupSubscriptionsNow();
+      } catch (error) {
+        debugPrint('[ActivityNotifier] group subscriptions failed: $error');
+      }
+    });
   }
 
-  /// Opens the addressed subscription anew for a changed set of groups, once
-  /// live setup has opened it (until then setup reads the current set
-  /// itself). Replays from just before, as at setup; the feed read that
-  /// follows the change covers the rest. The old subscription closes only
-  /// once the new one is up.
-  Future<void> _resubscribeAddressed(int generation) async {
+  Future<void> _syncGroupSubscriptionsNow() async {
+    final generation = _subscriptionGeneration;
     final myPk = ref.read(myPubkeyProvider);
-    if (myPk == null || _unsubscribeAddressed == null) return;
+    if (myPk == null || !_groupsLive) return;
+    final live = ref.read(liveGroupMentionsProvider);
+    final size = live?.maxGroups ?? 1;
+    final cap = live?.maxSubscriptions ?? 0;
     final groupIds = _liveGroupIds();
-    final key = groupIds.join(',');
-    if (key == _addressedGroupsKey) return;
-    final token = ++_addressedToken;
+    final desired = <String, List<String>>{};
+    for (var start = 0; start < groupIds.length; start += size) {
+      final chunk = groupIds.sublist(start, min(start + size, groupIds.length));
+      desired[chunk.join(',')] = chunk;
+    }
+    final stale = [
+      for (final key in _groupSubscriptions.keys)
+        if (!desired.containsKey(key)) key,
+    ];
+    _refusedGroupChunks.retainAll(desired.keys);
+    // The periodic read covers the groups the relay can follow live, whether
+    // or not their REQs are open yet.
+    _updateGroupRecovery(generation);
+    var complete = true;
+    for (final MapEntry(key: key, value: chunk) in desired.entries) {
+      if (_groupSubscriptions.containsKey(key) ||
+          _refusedGroupChunks.contains(key)) {
+        continue;
+      }
+      // A chunk's REQ is only opened where the relay will take it.
+      while (_groupSubscriptions.length >= cap && stale.isNotEmpty) {
+        _groupSubscriptions.remove(stale.removeAt(0))?.stop();
+      }
+      if (_groupSubscriptions.length >= cap) {
+        complete = false;
+        break;
+      }
+      if (!await _openGroupSubscription(generation, myPk, key, chunk)) {
+        if (generation != _subscriptionGeneration) return;
+        // A refusal for good waits for its inputs to change, not for a retry.
+        if (!_refusedGroupChunks.contains(key)) complete = false;
+      }
+    }
+    for (final key in stale) {
+      _groupSubscriptions.remove(key)?.stop();
+    }
+    if (complete) {
+      if (!_groupRetry.pending) _groupRetry.opened();
+    } else {
+      _scheduleGroupRetry();
+    }
+  }
+
+  /// Opens the REQ for one chunk of group ids, and whether it is open. It is
+  /// kept only while the relay has not closed it: a refusal (the relay
+  /// refuses a `#g` REQ when the viewer is no longer in every group it
+  /// names) leaves nothing behind, reads the groups again and tries again on
+  /// a backoff.
+  Future<bool> _openGroupSubscription(
+    int generation,
+    String myPk,
+    String key,
+    List<String> chunk,
+  ) async {
+    final subscription = _GroupSubscription();
     final since = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5;
     try {
-      final next = await ref
+      subscription.stop = await ref
           .read(relaySessionProvider.notifier)
           .subscribe(
-            _addressedFilter(myPk, since, groupIds),
+            _groupFilter(chunk, since),
             (event) => _handleAddressedLiveEvent(event, generation),
+            onClosed: (message) {
+              subscription.closed = true;
+              if (identical(_groupSubscriptions[key], subscription)) {
+                _groupSubscriptions.remove(key);
+                _updateGroupRecovery(generation);
+              }
+              if (generation != _subscriptionGeneration) return;
+              debugPrint(
+                '[ActivityNotifier] group subscription closed: $message',
+              );
+              switch (_classifyGroupClose(message)) {
+                case _GroupClose.membership:
+                  // The viewer is no longer in a group it names: the groups
+                  // are read again, and the REQ is opened for what is left.
+                  ref.read(channelsProvider.notifier).rereadGroups();
+                  _scheduleGroupRetry();
+                case _GroupClose.capacity:
+                case _GroupClose.other:
+                  _scheduleGroupRetry();
+                case _GroupClose.permanent:
+                  // The same REQ is refused again: it waits for its group
+                  // ids, or the relay's descriptor, to change.
+                  _refusedGroupChunks.add(key);
+              }
+            },
           );
-      if (generation != _subscriptionGeneration || token != _addressedToken) {
-        next();
+    } catch (error) {
+      if (generation != _subscriptionGeneration) return false;
+      debugPrint('[ActivityNotifier] group subscription refused: $error');
+      return false;
+    }
+    if (generation != _subscriptionGeneration) {
+      subscription.stop();
+      return false;
+    }
+    if (subscription.closed) return false;
+    _groupSubscriptions[key] = subscription;
+    return true;
+  }
+
+  void _scheduleGroupRetry() {
+    final generation = _subscriptionGeneration;
+    _groupRetry.schedule(() {
+      if (generation != _subscriptionGeneration) return;
+      // Offline or in the background the REQ would only be refused again and
+      // back off further; a new connection builds the feed afresh, and its
+      // setup opens the REQs.
+      if (!ref.read(appForegroundProvider) ||
+          ref.read(relaySessionProvider).status != SessionStatus.connected) {
         return;
       }
-      final previous = _unsubscribeAddressed;
-      _unsubscribeAddressed = next;
-      _addressedGroupsKey = key;
-      previous?.call();
-    } catch (error) {
-      if (generation != _subscriptionGeneration) return;
-      debugPrint('[ActivityNotifier] addressed subscription refused: $error');
+      _syncGroupSubscriptions();
+    });
+  }
+
+  /// NIP-LM: the relay can drop a live mention without saying so, so while
+  /// the viewer has groups the relay follows live the feed is read again now
+  /// and then (the same read that every other trigger makes), in the
+  /// foreground and connected, and published only if it differs. It runs
+  /// whether or not a group REQ is open, a refused or backing-off one
+  /// included; with none to follow nothing runs.
+  void _updateGroupRecovery(int generation) {
+    if (_liveGroupIds().isEmpty || generation != _subscriptionGeneration) {
+      _groupRecovery?.cancel();
+      _groupRecovery = null;
+      return;
     }
+    _groupRecovery ??= Timer.periodic(groupMentionsRecoveryInterval, (_) {
+      if (generation == _subscriptionGeneration &&
+          _liveGroupIds().isNotEmpty &&
+          ref.read(appForegroundProvider) &&
+          ref.read(relaySessionProvider).status == SessionStatus.connected) {
+        unawaited(_queueRefresh(generation, publishes: false));
+      }
+    });
   }
 
   /// Subscribes to a channel-scoped live feed split into batches that never
@@ -514,9 +664,10 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     );
   }
 
-  Future<void> _queueRefresh(int generation) {
+  Future<void> _queueRefresh(int generation, {bool publishes = true}) {
     if (generation != _subscriptionGeneration) return Future.value();
     _refreshQueued = true;
+    if (publishes) _refreshPublishes = true;
     final inFlight = _refreshInFlight;
     if (_refreshGeneration == generation && inFlight != null) {
       return inFlight;
@@ -532,10 +683,15 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     try {
       do {
         _refreshQueued = false;
+        final publishes = _refreshPublishes;
+        _refreshPublishes = false;
         try {
           final next = await _fetch();
           if (generation != _subscriptionGeneration) return;
-          state = AsyncData(next);
+          final shown = state.asData?.value;
+          if (publishes || shown == null || !_sameFeed(shown, next)) {
+            state = AsyncData(next);
+          }
         } catch (error) {
           if (generation != _subscriptionGeneration) return;
           debugPrint(
@@ -548,19 +704,39 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         _refreshInFlight = null;
         _refreshGeneration = null;
         _refreshQueued = false;
+        _refreshPublishes = false;
       }
     }
+  }
+
+  static bool _sameFeed(HomeFeedResponse a, HomeFeedResponse b) {
+    bool same(List<FeedItem> x, List<FeedItem> y) =>
+        x.length == y.length &&
+        [for (var i = 0; i < x.length; i++) x[i].id == y[i].id].every((e) => e);
+    return a.complete == b.complete &&
+        same(a.mentions, b.mentions) &&
+        same(a.needsAction, b.needsAction) &&
+        same(a.activity, b.activity) &&
+        same(a.agentActivity, b.agentActivity);
   }
 
   void _clearLiveSubscriptions() {
     _liveRefreshTimer?.cancel();
     _liveRefreshTimer = null;
-    _addressedToken++;
     _refreshInFlight = null;
     _refreshGeneration = null;
     _refreshQueued = false;
+    _refreshPublishes = false;
     _unsubscribeAddressed?.call();
     _unsubscribeAddressed = null;
+    _groupsLive = false;
+    for (final subscription in _groupSubscriptions.values) {
+      subscription.stop();
+    }
+    _groupSubscriptions.clear();
+    _groupRetry.cancel();
+    _groupRecovery?.cancel();
+    _groupRecovery = null;
     for (final unsubscribe in _unsubscribeDms) {
       unsubscribe();
     }
@@ -620,7 +796,7 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     final groupFilter = groups.isEmpty
         ? null
         : NostrFilter(
-            kinds: groupMentionKinds,
+            kinds: _groupMentionKinds,
             tags: {'#g': groups.keys.toList()..sort()},
             since: joinedAt.contains(null)
                 ? null
@@ -952,3 +1128,36 @@ final activityProvider =
     AsyncNotifierProvider<ActivityNotifier, HomeFeedResponse>(
       ActivityNotifier.new,
     );
+
+/// How often Activity reads its feed again while a group REQ is open
+/// (NIP-LM's periodic read, for mentions the relay dropped without a CLOSED).
+@visibleForTesting
+const groupMentionsRecoveryInterval = Duration(minutes: 5);
+
+/// How the relay closed a marked `#g` REQ, from the reasons it gives
+/// (NIP-LM, `addressed.rs`): the viewer is not in a group the REQ names; the
+/// connection holds its most such REQs; or the REQ breaks a rule or the relay
+/// does not serve it, which a retry would meet again.
+enum _GroupClose { membership, capacity, permanent, other }
+
+_GroupClose _classifyGroupClose(String message) {
+  final reason = message.trim().toLowerCase();
+  if (reason.contains('names a group you are not in')) {
+    return _GroupClose.membership;
+  }
+  if (reason.contains('too many live mention subscriptions')) {
+    return _GroupClose.capacity;
+  }
+  if (reason.startsWith('unsupported:') ||
+      reason.startsWith('invalid:') ||
+      reason.contains('allows at most')) {
+    return _GroupClose.permanent;
+  }
+  return _GroupClose.other;
+}
+
+/// A marked `#g` REQ the relay may close on its own, as it is kept.
+class _GroupSubscription {
+  void Function() stop = () {};
+  bool closed = false;
+}

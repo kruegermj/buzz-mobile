@@ -15,6 +15,7 @@ import '../../shared/channels/open_channel_directory_storage.dart';
 import '../../shared/channels/saved_message_store.dart';
 import '../../shared/home/home_feed_snapshot_storage.dart';
 import '../../shared/theme/theme_provider.dart';
+import '../../shared/utils/backoff.dart';
 import '../../shared/utils/string_utils.dart';
 import 'channel.dart';
 import 'channel_messages_provider.dart' show channelMessagesProvider;
@@ -103,16 +104,16 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   Timer? _listReadDeadline;
   Timer? _listReadGap;
   bool _listReadDueAfterGap = false;
-  final _listReadRetry = _Backoff();
+  final _listReadRetry = Backoff();
   // Its own backoff: the list read that retries a catch-up can succeed and
   // restart [_listReadRetry] while the catch-up keeps failing.
-  final _unreadCatchUpRetry = _Backoff();
+  final _unreadCatchUpRetry = Backoff();
   final _listNotices = _NoticeSubscription();
   // The viewer's group notices, opened beside them when groups are enabled.
   final _groupNotices = _NoticeSubscription();
   // What the list tracks about the viewer's mentionable groups.
   final _groups = _GroupReads();
-  final _liveChunksRetry = _Backoff();
+  final _liveChunksRetry = Backoff();
   final Set<String> _reopenedLiveChunks = {};
   final Map<String, int> _latestObservedByChannel = {};
   final _activity = _ChannelActivity();

@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+import 'package:buzz/app.dart';
+import 'package:buzz/features/activity/activity_provider.dart'
+    show activityProvider, groupMentionsRecoveryInterval;
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
@@ -179,6 +182,41 @@ void main() {
     int strongReads() => queries()
         .where((f) => f['consistency'] == 'strong' && !has(f, 'kinds', 39000))
         .length;
+    // History reads of the viewer's join and leave notices, from the writer
+    // pool (one query per kind, counted by the join kind's first page): the
+    // live notice subscription asks for none (`limit: 0`).
+    int joinTimeReads() => queries()
+        .where(
+          (f) =>
+              has(f, 'kinds', EventKind.memberAddedNotification) &&
+              has(f, '#t', 'group') &&
+              f['consistency'] == 'strong' &&
+              f['until'] == null,
+        )
+        .length;
+    bool editsOf(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.length == 1 &&
+        has(f, 'kinds', EventKind.nip29EditMetadata);
+    int editSubscriptions() => app.relay.reqs
+        .where((req) => req.skip(2).whereType<Map>().any(editsOf))
+        .length;
+    int openEditSubscriptions() =>
+        app.relay.liveFilters.where((filters) => filters.any(editsOf)).length;
+    // The writer pool reads nothing but rosters after a notice and the join
+    // times: every other read goes to a replica.
+    int strongRosterReads() => queries()
+        .where((f) => has(f, 'kinds', 39002) && f['consistency'] == 'strong')
+        .length;
+    int strongNoticeReads() => queries()
+        .where(
+          (f) =>
+              (has(f, 'kinds', EventKind.memberAddedNotification) ||
+                  has(f, 'kinds', EventKind.memberRemovedNotification)) &&
+              f['consistency'] == 'strong',
+        )
+        .length;
+    void expectOnlyRostersAndNoticesAreStrong() =>
+        expect(strongReads(), strongRosterReads() + strongNoticeReads());
     // A roster read is a page and the empty page after it: two queries.
     const read = 2;
     // A cold start on a relay with the flag reads the channel list once, and
@@ -188,8 +226,18 @@ void main() {
     expect(listReads(), read);
     expect(groupRosterReads(), read);
     expect(metadataReads(), 1);
-    expect(strongReads(), 0);
-    final atStart = (list: listReads(), rosters: groupRosterReads());
+    // The rosters come from a replica; only the join times, which say what a
+    // roster cannot, come from the writer, once. The groups' edits are
+    // followed by one subscription.
+    expect(joinTimeReads(), 1);
+    expect(strongRosterReads(), 0);
+    expectOnlyRostersAndNoticesAreStrong();
+    expect(openEditSubscriptions(), 1);
+    final atStart = (
+      list: listReads(),
+      rosters: groupRosterReads(),
+      edits: editSubscriptions(),
+    );
 
     // A burst of live group mentions: no group work at all.
     for (var i = 0; i < 20; i++) {
@@ -210,10 +258,14 @@ void main() {
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters);
     expect(metadataReads(), 1);
+    expect(joinTimeReads(), 1);
+    expect(editSubscriptions(), atStart.edits);
 
     // Five groups joined and left one after another: each notice costs one
     // group read (a roster read from the writer, which a replica may not
-    // have caught up with, and one metadata read) and no channel list read.
+    // have caught up with, one metadata read and one read of join times) and
+    // no channel list read. No subscription outlives the membership: the edit
+    // follow is one subscription, replaced as the set of ids changes.
     var notices = 0;
     for (final id in joined) {
       setRoster(app.relay, id, [app.relay.pubkey, avery.public]);
@@ -222,19 +274,33 @@ void main() {
       );
       notices++;
       await app.settle(const Duration(seconds: 12));
+      expect(openEditSubscriptions(), 1);
       setRoster(app.relay, id, [avery.public]);
       app.relay.deliver(
         notice(app.relay, id, EventKind.memberRemovedNotification),
       );
       notices++;
       await app.settle(const Duration(seconds: 12));
+      expect(openEditSubscriptions(), 1);
     }
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters + notices * read);
-    expect(strongReads(), notices * read);
+    expect(joinTimeReads(), 1 + notices);
+    expect(strongRosterReads(), notices * read);
+    expectOnlyRostersAndNoticesAreStrong();
     expect(metadataReads(), 1 + notices);
+    // Every edit subscription that is not the open one was closed.
+    final editReqIds = [
+      for (final req in app.relay.reqs)
+        if (req.skip(2).whereType<Map>().any(editsOf)) req[1] as String,
+    ];
+    expect(
+      editReqIds.where((id) => !app.relay.closes.contains(id)),
+      hasLength(1),
+    );
     // A resume reads the list again with no notice: the groups are read with
-    // it, from a replica.
+    // it, from a replica, and their join times are not: the groups are the
+    // same.
     for (final state in [
       AppLifecycleState.inactive,
       AppLifecycleState.hidden,
@@ -254,13 +320,18 @@ void main() {
     expect(listReads(), atStart.list + read);
     expect(groupRosterReads(), atStart.rosters + (notices + 1) * read);
     expect(metadataReads(), 1 + notices + 1);
-    expect(strongReads(), notices * read);
+    expect(joinTimeReads(), 1 + notices);
+    expect(strongRosterReads(), notices * read);
+    expectOnlyRostersAndNoticesAreStrong();
+    expect(openEditSubscriptions(), 1);
 
     // A reconnect, with the phone in a group, reads the list once and the
-    // groups with it, all from a replica: a notice proves the writer has
-    // something a replica may not, a reconnect proves nothing of the kind.
-    // The notices so far are old by now: the notices are asked for only from
-    // the start of the read that opens them.
+    // groups with it, the roster from a replica: a notice proves the writer
+    // has something a replica may not, a reconnect proves nothing of the
+    // kind. The notices so far are old by now: the notices are asked for only
+    // from when they were last live, so a leave and a rejoin in the gap come
+    // back as notices, which read the join times (see the journeys). With
+    // none, the join times stand.
     app.relay.stored.removeWhere(
       (event) =>
           event.kind == EventKind.memberAddedNotification ||
@@ -269,17 +340,22 @@ void main() {
     final before = (
       lists: listReads(),
       rosters: groupRosterReads(),
+      times: joinTimeReads(),
       metadata: metadataReads(),
-      strong: strongReads(),
+      strongRosters: strongRosterReads(),
     );
     app.relay.drop();
     await app.settle(const Duration(seconds: 12));
     expect(listReads() - before.lists, read);
     expect(groupRosterReads() - before.rosters, read);
     expect(metadataReads() - before.metadata, 1);
-    expect(strongReads() - before.strong, 0);
+    expect(joinTimeReads() - before.times, 0);
+    expect(strongRosterReads() - before.strongRosters, 0);
+    expectOnlyRostersAndNoticesAreStrong();
+    expect(openEditSubscriptions(), 1);
     final afterReconnect = (
       rosters: groupRosterReads(),
+      times: joinTimeReads(),
       metadata: metadataReads(),
     );
 
@@ -287,20 +363,154 @@ void main() {
     await app.settle(const Duration(minutes: 11));
     expect(groupRosterReads(), afterReconnect.rosters);
     expect(metadataReads(), afterReconnect.metadata);
+    expect(joinTimeReads(), afterReconnect.times);
 
     // Leaving the last group: the notice reads the (now empty) roster from
-    // the writer, and with no group there is no metadata to read.
+    // the writer, and with no group there is no metadata and no join time to
+    // read.
     setRoster(app.relay, eng, [avery.public]);
     final listsBeforeLeave = listReads();
     final metadataBeforeLeave = metadataReads();
+    final timesBeforeLeave = joinTimeReads();
+    final strongRostersBeforeLeave = strongRosterReads();
     app.relay.deliver(
       notice(app.relay, eng, EventKind.memberRemovedNotification),
     );
     await app.settle(const Duration(seconds: 12));
     expect(listReads(), listsBeforeLeave);
     expect(metadataReads(), metadataBeforeLeave);
+    expect(joinTimeReads(), timesBeforeLeave);
+    // The empty roster is one empty page.
+    expect(strongRosterReads() - strongRostersBeforeLeave, 1);
     await app.quit();
   });
+
+  // NIP-LM's periodic read: while a marked group REQ is open, Activity reads
+  // its feed once per interval, and only then.
+  for (final (live, refused) in [(true, false), (false, false), (true, true)]) {
+    testWidgets(
+      'group mentions: quiet time costs ${live ? 'one feed read per '
+                'interval while the relay follows groups live${refused ? ', its REQ refused' : ''}' : 'no read where it does not'}',
+      (tester) async {
+        final relayKeys = nostr.Keys.generate();
+        const general = '11111111-1111-4111-8111-111111111111';
+        const eng = '22222222-2222-4222-8222-222222222222';
+        final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final app = await AppJourney.start(
+          tester,
+          channels: {general: 'general'},
+          overrides: [
+            relayDocumentOverride(
+              () => Future.value(
+                RelayInformation(
+                  self: relayKeys.public,
+                  extensions: {
+                    'buzz-mentionable-groups',
+                    if (live) 'buzz-live-mentions',
+                  },
+                  liveMentionsMaxGroups: live ? 32 : null,
+                  liveMentionsMaxSubscriptions: live ? 4 : null,
+                ),
+              ),
+            ),
+          ],
+          beforeLaunch: (app) {
+            // Refused for good: the REQ is not opened, nor tried again.
+            if (refused) {
+              app.relay.refuseReq(
+                (f) =>
+                    f['#g'] != null &&
+                    ((f['#t'] as List?)?.contains('buzz:mentions') ?? false),
+                liveMentionNotEnabled,
+              );
+            }
+            app.relay.seed([
+              app.relay.sign(
+                kind: 39000,
+                author: relayKeys,
+                createdAt: clock - 100,
+                tags: [
+                  ['d', eng],
+                  ['name', 'eng'],
+                  ['t', 'group'],
+                  ['t', 'mentionable'],
+                  ['handle', 'eng'],
+                  ['mentionable'],
+                ],
+              ),
+              app.relay.sign(
+                kind: 39002,
+                author: relayKeys,
+                createdAt: clock - 50,
+                tags: [
+                  ['d', eng],
+                  ['t', 'group'],
+                  ['p', app.relay.pubkey],
+                ],
+              ),
+            ]);
+          },
+        );
+        await app.openTab('Activity');
+        await app.settle(const Duration(seconds: 12));
+        // One read of Activity's feed: a batch of queries with the phone's
+        // address and its groups'.
+        int feedReads() => app.relay.queries
+            .where(
+              (query) => query.any(
+                (f) => f['#g'] != null && f['#t'] == null && f['#p'] == null,
+              ),
+            )
+            .length;
+        bool open(Map<dynamic, dynamic> f) =>
+            (f['#t'] as List?)?.contains('buzz:mentions') ?? false;
+        expect(
+          app.relay.liveFilters.any((filters) => filters.any(open)),
+          live && !refused,
+          reason: 'a marked REQ is open only where the relay follows groups',
+        );
+        final before = feedReads();
+        expect(before, greaterThan(0));
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(App)),
+          listen: false,
+        );
+        var published = 0;
+        final listener = container.listen(
+          activityProvider,
+          (_, _) => published++,
+        );
+        addTearDown(listener.close);
+        Future<void> interval() => app.settle(
+          groupMentionsRecoveryInterval + const Duration(seconds: 10),
+        );
+        for (var i = 0; i < 3; i++) {
+          await interval();
+        }
+        expect(feedReads() - before, live ? 3 : 0);
+        // The feed did not change, so nothing was published.
+        expect(published, 0);
+        // A mention the relay never delivered is found by the next read, and
+        // published once.
+        app.relay.seed([
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng missed in flight',
+            createdAt: clock + 10,
+            author: nostr.Keys.generate(),
+            tags: [
+              ['h', '66666666-6666-4666-8666-666666666666'],
+              ['g', eng],
+            ],
+          ),
+        ]);
+        await interval();
+        expect(app.sees('missed in flight'), live);
+        expect(published, live ? 1 : 0);
+        await app.quit();
+      },
+    );
+  }
 
   testWidgets(
     'loaded links and batched misses keep their bylines across scroll and reconnect',

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -1613,6 +1614,95 @@ void main() {
     expect(timers.last.duration, const Duration(seconds: 1));
     unsubscribe();
   });
+
+  test(
+    'NIP-LM retryable CLOSED retries are jittered, others are not',
+    () async {
+      for (final reason in [
+        'error: live mention delivery unavailable',
+        'error: live delivery interrupted; resubscribe',
+      ]) {
+        final durations = <Duration>[];
+        for (var seed = 0; seed < 40; seed++) {
+          final timers = <_ManualTimer>[];
+          final socket = _RecordingRelaySocket();
+          final session = RelaySessionNotifier(
+            random: Random(seed),
+            retryTimerFactory: (duration, callback) {
+              final timer = _ManualTimer(duration, callback);
+              timers.add(timer);
+              return timer;
+            },
+          );
+          session.debugAttachSocketForTest(socket);
+          final subscribe = session.subscribe(_channelFilter, (_) {});
+          session.debugHandleMessage(['EOSE', 'l-1']);
+          final unsubscribe = await subscribe;
+          session.debugHandleMessage(['CLOSED', 'l-1', reason]);
+          durations.add(timers.last.duration);
+          unsubscribe();
+        }
+        // The first retry waits a second, scaled by 0.75 to 1.25.
+        expect(
+          durations.every(
+            (d) =>
+                d >= const Duration(milliseconds: 750) &&
+                d <= const Duration(milliseconds: 1250),
+          ),
+          isTrue,
+          reason: '$durations',
+        );
+        expect(durations.toSet().length, greaterThan(10));
+      }
+      // However many times it is retried, the delay never passes the cap.
+      for (var seed = 0; seed < 20; seed++) {
+        final timers = <_ManualTimer>[];
+        final session = RelaySessionNotifier(
+          random: Random(seed),
+          retryTimerFactory: (duration, callback) {
+            final timer = _ManualTimer(duration, callback);
+            timers.add(timer);
+            return timer;
+          },
+        );
+        session.debugAttachSocketForTest(_RecordingRelaySocket());
+        final subscribe = session.subscribe(_channelFilter, (_) {});
+        session.debugHandleMessage(['EOSE', 'l-1']);
+        final unsubscribe = await subscribe;
+        for (var attempt = 0; attempt < 12; attempt++) {
+          session.debugHandleMessage([
+            'CLOSED',
+            'l-1',
+            'error: live mention delivery unavailable',
+          ]);
+          expect(
+            timers.last.duration,
+            lessThanOrEqualTo(const Duration(seconds: 30)),
+          );
+          timers.last.fire();
+          await Future<void>.delayed(Duration.zero);
+        }
+        unsubscribe();
+      }
+      // Any other retryable reason keeps its fixed delay.
+      final timers = <_ManualTimer>[];
+      final session = RelaySessionNotifier(
+        random: Random(1),
+        retryTimerFactory: (duration, callback) {
+          final timer = _ManualTimer(duration, callback);
+          timers.add(timer);
+          return timer;
+        },
+      );
+      session.debugAttachSocketForTest(_RecordingRelaySocket());
+      final subscribe = session.subscribe(_channelFilter, (_) {});
+      session.debugHandleMessage(['EOSE', 'l-1']);
+      final unsubscribe = await subscribe;
+      session.debugHandleMessage(['CLOSED', 'l-1', 'error: transient']);
+      expect(timers.last.duration, const Duration(seconds: 1));
+      unsubscribe();
+    },
+  );
 
   test('CLOSED retry backoff saturates before a high-attempt shift', () async {
     final timers = <_ManualTimer>[];

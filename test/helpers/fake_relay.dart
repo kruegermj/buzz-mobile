@@ -28,6 +28,23 @@ import 'package:nostr/nostr.dart' as nostr;
 /// What the relay says when a `g` tag names a group that is not mentionable.
 const groupTagRefusal = 'invalid: g tag must name a mentionable group';
 
+/// The relay's reasons for closing a marked live-mention REQ, as in its
+/// `addressed.rs` (NIP-LM): the viewer is not in a group the REQ names; the
+/// connection holds its most such REQs; or the REQ names more groups than a
+/// filter may ([maxLiveMentionGroupValues], the relay's `MAX_ADDRESSED_G_VALUES`).
+const liveMentionNotInGroup =
+    'restricted: buzz:mentions #g names a group you are not in';
+const liveMentionNotEnabled =
+    'unsupported: live mention subscriptions are not enabled';
+const liveMentionNotOnlyFilter =
+    'invalid: a buzz:mentions filter must be the only filter in its REQ';
+const liveMentionTooManySubscriptions =
+    'restricted: too many live mention subscriptions on this connection';
+const maxLiveMentionGroupValues = 32;
+const liveMentionTooManyGroups =
+    'restricted: buzz:mentions allows at most $maxLiveMentionGroupValues #g '
+    'values';
+
 class FakeRelay {
   /// [now] is the session's wall clock, so a test can model OS suspension:
   /// time passes while no timer runs. [elapsed] is its monotonic clock for
@@ -109,6 +126,10 @@ class FakeRelay {
     relayConfigProvider.overrideWith(() => _FixedRelayConfig(keys.nsec)),
     authProvider.overrideWith(_SignedInAuth.new),
   ];
+
+  /// How many live mention subscriptions (a marked `#t: buzz:mentions`
+  /// filter) one connection may hold, as on the relay.
+  int liveMentionSubscriptionLimit = 4;
 
   /// Answers the next REQ with a filter [match] accepts with CLOSED [message]
   /// instead of admitting it.
@@ -283,6 +304,29 @@ class FakeRelay {
     return socket;
   }
 
+  /// Why the relay would close the marked `#g` filter [f], or null: it names
+  /// more groups than the relay allows, or one the viewer is not in (its
+  /// latest roster, in the writer's store, does not list the viewer).
+  String? _liveMentionGroupsRefusal(Map<String, dynamic> f) {
+    final groups = (f['#g'] as List?)?.cast<String>();
+    if (groups == null) return null;
+    if (groups.length > maxLiveMentionGroupValues) {
+      return liveMentionTooManyGroups;
+    }
+    for (final group in groups) {
+      final rosters =
+          stored
+              .where((e) => e.kind == 39002 && e.getTagValue('d') == group)
+              .toList()
+            ..sort(_newestFirst);
+      final listed =
+          rosters.isNotEmpty &&
+          rosters.first.tags.any((t) => t[0] == 'p' && t[1] == pubkey);
+      if (!listed) return liveMentionNotInGroup;
+    }
+    return null;
+  }
+
   void _receive(FakeRelaySocket socket, List<dynamic> message) {
     switch (message.first) {
       case 'REQ':
@@ -300,7 +344,26 @@ class FakeRelay {
         }
         reqs.add(message);
         final filters = message.skip(2).cast<Map<String, dynamic>>().toList();
+        bool marked(Map<String, dynamic> f) =>
+            (f['#t'] as List?)?.contains('buzz:mentions') ?? false;
         void admit() {
+          // NIP-LM: a marked filter is the only filter of its REQ, and a
+          // connection holds only so many such subscriptions; a REQ that
+          // reuses an ID replaces its subscription and does not count twice.
+          if (filters.any(marked)) {
+            final reason = filters.length > 1
+                ? liveMentionNotOnlyFilter
+                : socket._live.entries
+                          .where((e) => e.key != subId && e.value.any(marked))
+                          .length >=
+                      liveMentionSubscriptionLimit
+                ? liveMentionTooManySubscriptions
+                : _liveMentionGroupsRefusal(filters.single);
+            if (reason != null) {
+              scheduleMicrotask(() => socket._reply(['CLOSED', subId, reason]));
+              return;
+            }
+          }
           final refusal = _refusals.indexWhere((r) => filters.any(r.match));
           final standing = _standingRefusals
               .where((r) => filters.any(r.match))

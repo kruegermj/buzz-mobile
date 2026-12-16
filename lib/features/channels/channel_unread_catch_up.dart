@@ -45,7 +45,7 @@ final _catchUpCoverageProvider = Provider<Map<String, _CatchUpCoverage>>((ref) {
 class _HomeThreadRoots {
   final resolved = <(String, String)>{};
   final pending = <String, NostrEvent>{};
-  final retry = _Backoff();
+  final retry = Backoff();
   void clear() {
     resolved.clear();
     pending.clear();

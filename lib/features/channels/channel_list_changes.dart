@@ -245,7 +245,7 @@ class _NoticeSubscription {
   // Reopened by a retry since the last list read was due.
   bool reopened = false;
   int generation = 0;
-  final retry = _Backoff();
+  final retry = Backoff();
 
   /// A new connection retries what was refused at once.
   void onConnected() {

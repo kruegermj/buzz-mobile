@@ -274,31 +274,6 @@ class NostrFilter {
   }
 }
 
-/// Several filters sent in one REQ. The relay matches an event against each
-/// and delivers it once, so the filters are alternatives (OR); each keeps its
-/// own limit. [since] is the first filter's, which a reconnect narrows for all
-/// of them (see [resumedFrom]).
-@immutable
-class NostrFilterSet extends NostrFilter {
-  NostrFilterSet(this.filters)
-    : assert(filters.isNotEmpty),
-      super(kinds: const [], limit: 0, since: filters.first.since);
-
-  final List<NostrFilter> filters;
-
-  @override
-  NostrFilter copyWithSince(int since) =>
-      NostrFilterSet([for (final f in filters) f.copyWithSince(since)]);
-
-  @override
-  List<Map<String, dynamic>> toReqFilters() => [
-    for (final filter in filters) ...filter.toReqFilters(),
-  ];
-
-  @override
-  Map<String, dynamic> toJson() => toReqFilters().first;
-}
-
 /// Parsed kind:0 user profile metadata.
 @immutable
 class ProfileData {

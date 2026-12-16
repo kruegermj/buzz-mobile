@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:convert';
 
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -163,6 +164,19 @@ RelayClosedClass classifyRelayClosed(String message) {
   }
   return RelayClosedClass.retryable;
 }
+
+/// NIP-LM's retryable closes: live mention delivery is unavailable, or its
+/// link was lost and the client must resubscribe. A fleet of clients gets them
+/// at once, so their retries are jittered.
+bool isRelayLiveMentionRetry(String message) {
+  final normalized = message.trim().toLowerCase();
+  return normalized.startsWith('error: live mention delivery unavailable') ||
+      normalized.startsWith('error: live delivery interrupted; resubscribe');
+}
+
+/// The factor a jittered retry delay is scaled by: 0.75 up to 1.25.
+double relayLiveMentionJitter(Random random) =>
+    0.75 + random.nextDouble() * 0.5;
 
 final _relayErrorPrefixPattern = RegExp(
   r'^(?:exception:\s*)?(?:(?:invalid|blocked|restricted|duplicate|pow|unsupported|error|rate-limited|auth-required):\s*)?',

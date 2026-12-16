@@ -28,7 +28,7 @@ class _GroupReads {
 
   /// Backs off a failed or incomplete group read, which is then read again
   /// by itself: it never schedules a channel list read.
-  final retry = _Backoff();
+  final retry = Backoff();
 
   /// A retry came due while the app was in the background or offline, so it
   /// waits for the foreground and a connection instead of failing again.
@@ -60,7 +60,10 @@ class _GroupReads {
   int editsGeneration = 0;
 
   /// Reopens an edit subscription the relay closed for capacity.
-  final editsRetry = _Backoff();
+  final editsRetry = Backoff();
+
+  /// An edit follow's retry came due in the background or offline.
+  bool editsDue = false;
 
   /// When, by the app's clock in Unix seconds, the group notices were last
   /// live: their subscription's last EOSE. A new connection asks for notices
@@ -103,6 +106,7 @@ class _GroupReads {
     cachedGroupIds = const {};
     _savedOf = _saved = _unionOf = _unionWith = _union = null;
     groupsKnown = false;
+    editsDue = false;
     noticesLiveAt = null;
     notices = 0;
     noticesRead = 0;
@@ -135,6 +139,15 @@ class _GroupsRead {
     required this.complete,
     required this.notices,
   });
+}
+
+/// What Activity asks of the channel list when the relay closed a live group
+/// subscription of the viewer's.
+extension ChannelGroupsRead on ChannelsNotifier {
+  /// Reads the viewer's groups again, group only, from the writer: the relay
+  /// closes a `#g` REQ when the viewer is no longer in every group it names,
+  /// which a replica may not have caught up with.
+  void rereadGroups() => _readGroupsSoon(strong: true);
 }
 
 extension _ChannelGroupReads on ChannelsNotifier {
@@ -212,6 +225,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// was not runs now. (A reconnect reads the groups with its own refresh.)
   void _resumeGroupRetry() {
     if (_groups.retryDue) _retryGroupRead();
+    if (_groups.editsDue) _reopenGroupEdits();
   }
 
   /// Reads the groups again when the relay starts (or stops) routing group
@@ -657,19 +671,28 @@ extension _ChannelGroupReads on ChannelsNotifier {
     if (reopening && opened) _readGroupsSoon();
   }
 
+  /// Reopens the edit follows the relay closed for capacity, on a backoff of
+  /// their own. Come due in the background or offline it waits, as the group
+  /// reads' retries do ([_resumeGroupRetry]).
   void _retryGroupEdits() {
-    _groups.editsRetry.schedule(() {
-      if (!_lifecycleRef.mounted ||
-          _lifecycleRef.read(relaySessionProvider).status !=
-              SessionStatus.connected) {
-        return;
-      }
-      unawaited(_syncGroupEdits(_groups.wanted, reopening: true));
-    });
+    _groups.editsRetry.schedule(_reopenGroupEdits);
+  }
+
+  void _reopenGroupEdits() {
+    if (!_lifecycleRef.mounted) return;
+    if (!_lifecycleRef.read(appForegroundProvider) ||
+        _lifecycleRef.read(relaySessionProvider).status !=
+            SessionStatus.connected) {
+      _groups.editsDue = true;
+      return;
+    }
+    _groups.editsDue = false;
+    unawaited(_syncGroupEdits(_groups.wanted, reopening: true));
   }
 
   void _clearGroupEdits() {
     _groups.editsGeneration++;
+    _groups.editsDue = false;
     _groups.wanted = const {};
     _groups.wantedKeys = const {};
     _groups.editsRetry.cancel();

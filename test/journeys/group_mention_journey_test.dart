@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' show max;
+import 'dart:math' show max, min;
 
 import 'package:buzz/app.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
+import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart' show Override;
@@ -33,6 +35,8 @@ const _design = '33333333-3333-4333-8333-333333333333';
 const _random = '44444444-4444-4444-8444-444444444444';
 // A direct message the phone mutes.
 const _dmChat = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+// A channel the phone is not in.
+const _launch = '66666666-6666-4666-8666-666666666666';
 // A channel nothing mentions a group in.
 const _projects = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 // A quiet channel: one old mention of a group, under many newer ones elsewhere.
@@ -134,7 +138,12 @@ void main() {
           () => relayInfo.future.then(
             (_) => RelayInformation(
               self: relayKeys.public,
-              extensions: const {'buzz-mentionable-groups'},
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              liveMentionsMaxGroups: 32,
+              liveMentionsMaxSubscriptions: 4,
             ),
           ),
         ),
@@ -279,6 +288,93 @@ void main() {
     expect(app.relay.sockets.length, greaterThan(1), reason: 'reconnected');
     expect(app.badges['general'], 'Needs your attention');
 
+    // An admin re-adds the phone to eng while it is already in it. The relay
+    // sends a fresh join notice; the mention from before it still counts,
+    // as the phone's join time is its earliest since it last left.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _eng],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(_listReads);
+    expect(app.badges['general'], 'Needs your attention');
+
+    // A group mention in a channel the phone isn't in reaches Activity.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng the beta ships friday',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _launch],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    await tester.tap(find.bySemanticsLabel(RegExp('^Activity')).first);
+    await app.settle();
+    app.expectSees(['the beta ships friday']);
+    // It came live through a live-mentions REQ (NIP-LM): the opt-in marker,
+    // and the group-mention kinds, forum posts included, not the
+    // descriptor's `#p` kinds.
+    final liveGroupReqs = [
+      for (final req in app.relay.reqs)
+        for (final filter in req.skip(2).whereType<Map>())
+          if ((filter['#g'] as List?)?.contains(_eng) ?? false)
+            if ((filter['#t'] as List?)?.contains('buzz:mentions') ?? false)
+              filter,
+    ];
+    expect(liveGroupReqs, isNotEmpty);
+    expect(liveGroupReqs.first['kinds'], containsAll([9, 40002, 45001, 45003]));
+    // The relay takes a marked filter only alone in its REQ: the groups' are
+    // REQs of their own, and the phone's own mentions are the unmarked `#p`
+    // REQ, as without groups.
+    bool marked(Map<dynamic, dynamic> f) =>
+        (f['#t'] as List?)?.contains('buzz:mentions') ?? false;
+    final liveReqs = [
+      for (final req in app.relay.reqs) req.skip(2).whereType<Map>().toList(),
+    ];
+    expect(
+      liveReqs.where((filters) => filters.any(marked)),
+      everyElement(hasLength(1)),
+    );
+    expect(
+      liveReqs.any(
+        (filters) =>
+            filters.length == 1 &&
+            filters.single['#p'] != null &&
+            !marked(filters.single) &&
+            filters.single['#g'] == null,
+      ),
+      isTrue,
+    );
+
+    // With Activity open, a new one arrives live.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng launch moved to monday',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _launch],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    app.expectSees(['launch moved to monday']);
+    await app.openTab('Messages');
+
     await app.tapText('general');
     expect(app.sees('please review the launch plan'), isTrue);
     // The received group mention draws as the group's chip.
@@ -374,7 +470,7 @@ void main() {
     );
 
     // An admin turns the group off while its chip sits in the composer: the
-    // channel list reads the group again, and the
+    // edit reaches the channel list, which reads the group again, and the
     // send keeps `@eng` as text, no `g`. The relay stamps metadata when it
     // changes: now, and newer than the last.
     var metadataClock = launchedAt;
@@ -394,21 +490,22 @@ void main() {
         if (mentionable) ['mentionable'],
       ],
     );
-    // An admin edit: the relay stores fresh metadata. The phone is not told;
-    // it reads the groups again with its next channel list read, here on a
-    // resume.
+    // An admin edit: the relay stores fresh metadata and sends the edit to
+    // the groups' members.
+    var edits = 0;
     Future<void> adminEditsEng({required bool mentionable}) async {
       _replaceMetadata(app.relay, engMetadata(mentionable: mentionable));
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.nip29EditMetadata,
+          author: avery,
+          // Each edit is its own event, even within one second.
+          content: 'mentionable=$mentionable #${++edits}',
+          tags: [
+            ['h', _eng],
+          ],
+        ),
+      );
       await app.settle(_listReads);
     }
 
@@ -818,34 +915,34 @@ void main() {
     await tester.enterText(composer, '${draft()}tomorrow');
     await app.settle(const Duration(seconds: 2));
 
-    // While the app is closed, messages mention the group. On the next launch
-    // the groups load only after the first catch-up has read the channel; the
-    // mention still earns attention.
+    // While the app is closed, another reply mentions the group in a thread
+    // the phone isn't in. On the next launch the groups load only after the
+    // first catch-up has read the channel; the mention still earns attention.
     await app.quit();
-    // Many mentions of eng in random, and one in a channel nothing else
-    // mentions a group in.
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final laterRoot = app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: 'retro notes',
+      createdAt: now,
+      author: avery,
+      tags: [
+        ['h', _random],
+      ],
+    );
     app.relay.seed([
+      laterRoot,
       app.relay.sign(
         kind: EventKind.streamMessage,
-        content: '@eng the quiet one',
+        content: '@eng please add yours',
         createdAt: ++clock,
         author: avery,
         tags: [
-          ['h', _quiet],
+          ['h', _random],
+          ['e', laterRoot.id, '', 'root'],
+          ['e', laterRoot.id, '', 'reply'],
           ['g', _eng],
         ],
       ),
-      for (var i = 0; i < 60; i++)
-        app.relay.sign(
-          kind: EventKind.streamMessage,
-          content: '@eng busy $i',
-          createdAt: ++clock,
-          author: avery,
-          tags: [
-            ['h', _random],
-            ['g', _eng],
-          ],
-        ),
     ]);
     relayInfo = Completer<void>();
     await app.launch();
@@ -862,7 +959,6 @@ void main() {
     relayInfo.complete();
     await app.settle(_listReads);
     expect(random(), 'Needs your attention');
-
     // The restored draft's group key and its person are both in the open
     // composer, and only real keys were ever asked for as authors.
     await app.tapText('general');
@@ -884,9 +980,11 @@ void main() {
     );
 
     // Groups never entered the channel list's own reads and subscriptions:
-    // no `#h` names one.
+    // no `#h` names one, but the one subscription that follows their edits.
     final groupIds = {_eng, _staff, _ops, _design, ...manyIds};
-    expect(everyFilter().where((f) => _namesInH(f, groupIds)), isEmpty);
+    for (final filter in everyFilter().where((f) => _namesInH(f, groupIds))) {
+      expect(filter['kinds'], [EventKind.nip29EditMetadata]);
+    }
     expect(app.badges.keys.where((name) => name.contains('eng')), isEmpty);
 
     // The restored draft is sent while eng is on, and the prompt asks about
@@ -950,6 +1048,840 @@ void main() {
       await prefs.setString(key, jsonEncode(json));
     }
   }
+
+  testWidgets('a group the phone is in turns mentionable while it is '
+      'connected, and joining and leaving move its mentions live', (
+    tester,
+  ) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final launchedAt = clock;
+    // The relay stamps metadata when it changes: now, and newer than the last.
+    var metadataClock = clock;
+    NostrEvent metadata(
+      FakeRelay relay,
+      String id,
+      String handle, {
+      required bool mentionable,
+    }) => relay.sign(
+      kind: 39000,
+      author: relayKeys,
+      createdAt: metadataClock = max(
+        metadataClock + 1,
+        DateTime.now().millisecondsSinceEpoch ~/ 1000,
+      ),
+      tags: [
+        ['d', id],
+        ['name', handle],
+        ['t', 'group'],
+        if (mentionable) ['t', 'mentionable'],
+        ['handle', handle],
+        if (mentionable) ['mentionable'],
+      ],
+    );
+    NostrEvent notice(FakeRelay relay, String id, int kind, {int? at}) =>
+        relay.sign(
+          kind: kind,
+          createdAt: at ?? ++clock,
+          author: relayKeys,
+          tags: [
+            ['p', relay.pubkey],
+            ['h', id],
+            ['t', 'group'],
+          ],
+        );
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general', _random: 'random'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              liveMentionsMaxGroups: 32,
+              liveMentionsMaxSubscriptions: 4,
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          // An earlier mention of eng in a channel the phone isn't in: the
+          // group-mention read has something to answer, and to be slow with.
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng the beta ships friday',
+            createdAt: launchedAt - 100,
+            author: avery,
+            tags: [
+              ['h', _launch],
+              ['g', _eng],
+            ],
+          ),
+          // The phone is in eng, which nobody can mention yet.
+          metadata(app.relay, _eng, 'eng', mentionable: false),
+          notice(
+            app.relay,
+            _eng,
+            EventKind.memberAddedNotification,
+            at: launchedAt - 500,
+          ),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            tags: [
+              ['d', _eng],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+              ['p', avery.public],
+            ],
+          ),
+        ]);
+      },
+    );
+    await app.openTab('Messages');
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    Iterable<Map<dynamic, dynamic>> everyFilter() => [
+      for (final query in app.relay.queries) ...query,
+      for (final req in app.relay.reqs) ...req.skip(2).whereType<Map>(),
+    ];
+    // Live work: the community's mentionable groups are only the picker's
+    // list, read when something shows it, with no live follow of any group's
+    // own metadata; the groups the phone is in are read with the channel list.
+    int communityReads() => everyFilter()
+        .where((f) => (f['#t'] as List?)?.contains('mentionable') ?? false)
+        .length;
+    expect(communityReads(), 0);
+
+    // An admin turns eng on and a teammate mentions it. No reconnect.
+    Future<void> adminEdits(
+      String id,
+      String handle,
+      bool mentionable, {
+      Duration wait = _listReads,
+    }) async {
+      app.relay.seed([
+        metadata(app.relay, id, handle, mentionable: mentionable),
+      ]);
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.nip29EditMetadata,
+          author: avery,
+          content: 'mentionable=$mentionable',
+          tags: [
+            ['h', id],
+          ],
+        ),
+      );
+      await app.settle(wait);
+    }
+
+    // The relay is slow to answer the first read of group mentions. Eng turns
+    // on, so Activity reads its mentions; Home's count is ready without that
+    // read, which merges when it lands.
+    app.relay.stallReplay(
+      (filter) => filter['#g'] != null && filter['#t'] == null,
+      after: 0,
+    );
+    await adminEdits(_eng, 'eng', true, wait: const Duration(seconds: 6));
+    expect(container.read(myMentionableGroupsProvider), contains(_eng));
+    expect(container.read(catchUpCountReadyProvider), isTrue);
+    await app.settle(_listReads);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng standup moved',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _general],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['general'], 'Needs your attention');
+
+    // A teammate mentions design before the phone is in it: ordinary unread.
+    app.relay.seed([metadata(app.relay, _design, 'design', mentionable: true)]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@design early look',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _random],
+          ['g', _design],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['random'], 'Unread');
+
+    // The phone is added to design, mentionable from the start. No reconnect:
+    // the join notice reaches the channel list, which reads the groups again.
+    // The mention from before the join stays ordinary, as one before a
+    // person's tag would.
+    _setRoster(app.relay, relayKeys, _design, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: ++clock);
+    app.relay.deliver(
+      notice(app.relay, _design, EventKind.memberAddedNotification),
+    );
+    await app.settle(_listReads);
+    expect(app.badges['random'], 'Unread');
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@design mocks are up',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _random],
+          ['g', _design],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['random'], 'Needs your attention');
+    expect(communityReads(), 0);
+
+    // Home and Activity say a group the phone is in was mentioned, not the
+    // phone itself.
+    await app.openTab('Home');
+    app.expectSees(["mentioned a group you're in"]);
+    expect(app.sees('mentioned you'), isFalse);
+    await app.openTab('Activity');
+    app.expectSees(["Mentioned a group you're in"]);
+
+    // Activity's groups' REQs are opened anew when its groups change, and only
+    // they: the subscription for the phone's own mentions and its
+    // direct-message channels' stay up.
+    bool addressed(Map<dynamic, dynamic> f) =>
+        f['#p'] != null && (f['kinds'] as List).contains(46010);
+    bool markedGroups(Map<dynamic, dynamic> f) =>
+        f['#g'] != null &&
+        ((f['#t'] as List?)?.contains('buzz:mentions') ?? false);
+    int groupReqs() => app.relay.reqs
+        .where((req) => req.skip(2).whereType<Map>().any(markedGroups))
+        .length;
+    // Activity's groups changing reads its feed again, the group mentions
+    // with it in the same batch, and the phone's groups never read as empty
+    // while the connection drops and returns: one more read, with the group
+    // mentions in it, for a set that did not change.
+    int fullReads() => app.relay.queries
+        .where(
+          (query) => query.any(
+            (f) =>
+                (f['#p'] as List?)?.contains(app.relay.pubkey) == true &&
+                (f['kinds'] as List).contains(45003),
+          ),
+        )
+        .length;
+    int groupReads() => app.relay.queries
+        .where((query) => query.any((f) => f['#g'] != null))
+        .length;
+    int openAddressed() =>
+        app.relay.liveFilters.where((filters) => filters.any(addressed)).length;
+    final scopes = <int>[];
+    final scopeListener = container.listen(
+      myMentionableGroupsProvider,
+      (_, next) => scopes.add(next.length),
+      fireImmediately: true,
+    );
+    await app.settle(_listReads);
+    final fullBefore = fullReads();
+    final groupsBefore = groupReads();
+    final addressedReqs = app.relay.reqs
+        .where((req) => req.skip(2).whereType<Map>().any(addressed))
+        .length;
+    final groupReqsBefore = groupReqs();
+    final closesBefore = app.relay.closes.length;
+    _setRoster(app.relay, relayKeys, _design, [avery.public], at: ++clock);
+    app.relay.deliver(
+      notice(app.relay, _design, EventKind.memberRemovedNotification),
+    );
+    await app.settle(_listReads);
+    // The groups' REQ was opened anew, with the groups that are left, and the
+    // old one closed; the addressed one was left alone.
+    expect(
+      app.relay.reqs
+          .where((req) => req.skip(2).whereType<Map>().any(addressed))
+          .length,
+      addressedReqs,
+    );
+    expect(groupReqs(), groupReqsBefore + 1);
+    expect(openAddressed(), 1);
+    expect(fullReads(), fullBefore + 1);
+    expect(groupReads(), groupsBefore + 1);
+    expect(app.relay.closes.length, greaterThan(closesBefore));
+    final liveGroupIds = [
+      for (final filters in app.relay.liveFilters)
+        for (final filter in filters)
+          if (filter['#g'] != null) ...filter['#g'] as List,
+    ];
+    expect(liveGroupIds, [_eng]);
+
+    Future<void> background() async {
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await app.settle();
+    }
+
+    void resume() {
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+    }
+
+    // A group REQ is open, so NIP-LM's periodic read runs: a quiet stretch in
+    // the foreground costs one feed read per interval, and none in the
+    // background.
+    final fullQuiet = fullReads();
+    for (var i = 0; i < 3; i++) {
+      await app.settle(
+        groupMentionsRecoveryInterval + const Duration(seconds: 10),
+      );
+    }
+    expect(fullReads(), fullQuiet + 3);
+    await background();
+    await app.settle(const Duration(minutes: 11));
+    expect(fullReads(), fullQuiet + 3);
+    resume();
+    await app.settle(_listReads);
+
+    final fullConnected = fullReads();
+    final groupsConnected = groupReads();
+    app.relay.drop();
+    await app.settle(_listReads);
+    // One read for the connection, and one more if the replay of a mention
+    // already read asks for it, as it does for the phone's own.
+    expect(fullReads() - fullConnected, inInclusiveRange(1, 2));
+    expect(groupReads() - groupsConnected, fullReads() - fullConnected);
+    expect(openAddressed(), 1);
+    expect(scopes, everyElement(greaterThan(0)));
+    scopeListener.close();
+
+    // The phone leaves eng and is added back while it is offline: the
+    // notices are stored, and none comes live. The group is the same one, but
+    // the phone counts its mentions from the new join, so the join times are
+    // read again on reconnecting.
+    final joinedBefore = container.read(myMentionableGroupsProvider)[_eng];
+    expect(joinedBefore, isNotNull);
+    final left = ++clock;
+    final gap = ++clock;
+    final rejoined = ++clock;
+    final whileOut = app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: '@eng while you were out',
+      createdAt: gap,
+      author: avery,
+      tags: [
+        ['h', _general],
+        ['g', _eng],
+      ],
+    );
+    final rejoinNotice = notice(
+      app.relay,
+      _eng,
+      EventKind.memberAddedNotification,
+      at: rejoined,
+    );
+    app.relay.seed([
+      notice(app.relay, _eng, EventKind.memberRemovedNotification, at: left),
+      whileOut,
+      rejoinNotice,
+    ]);
+    // The replicas have the leave but not the rejoin yet.
+    app.relay.lagReplicas([rejoinNotice]);
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(container.read(myMentionableGroupsProvider)[_eng], rejoined);
+    // A mention from the gap, before the new join, is not one of the phone's.
+    expect(
+      container.read(activityProvider).value!.mentions.map((item) => item.id),
+      isNot(contains(whileOut.id)),
+    );
+
+    // The same when only the group notices' subscription is down: the relay
+    // closes it for capacity, and the retry that reopens it finds a leave and
+    // a rejoin it missed.
+    app.relay.closeLive(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(
+                EventKind.memberAddedNotification,
+              ) ==
+              true &&
+          (filter['#t'] as List?)?.contains('group') == true,
+      'error: too many subscriptions',
+    );
+    await app.settle(const Duration(seconds: 1));
+    final rejoinedAgain = (clock += 3);
+    app.relay.seed([
+      notice(
+        app.relay,
+        _eng,
+        EventKind.memberRemovedNotification,
+        at: rejoinedAgain - 1,
+      ),
+      notice(
+        app.relay,
+        _eng,
+        EventKind.memberAddedNotification,
+        at: rejoinedAgain,
+      ),
+    ]);
+    await app.settle(const Duration(seconds: 60));
+    expect(container.read(myMentionableGroupsProvider)[_eng], rejoinedAgain);
+
+    // The phone left design: a mention after that is ordinary, and the one
+    // that counted while it was in the group no longer does. Eng's mentions
+    // before the phone's latest join count no more either.
+    await app.openTab('Messages');
+    expect(app.badges['random'], 'Unread');
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@design standup',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _general],
+          ['g', _design],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['random'], 'Unread');
+
+    // A direct mention that names the group too still mentions the phone.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng and you, can you sign off?',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _general],
+          ['g', _eng],
+          ['p', app.relay.pubkey],
+        ],
+      ),
+    );
+    await app.settle();
+    await app.openTab('Home');
+    app.expectSees(['mentioned you']);
+
+    // A slow list read cannot undo a newer one. The phone resumes and its
+    // read of the groups is held up on the way, describing the phone as still
+    // in eng; meanwhile eng drops the phone and the phone resumes again,
+    // reading the list afresh. When the slow answer lands, the groups stay
+    // as the fresh read left them: a mention of eng no longer counts.
+    await app.openTab('Messages');
+    bool groupRoster(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39002) == true &&
+        (filter['#t'] as List?)?.contains('group') == true;
+    await background();
+    final slow = app.relay.delayQuery(groupRoster);
+    resume();
+    await app.settle(const Duration(seconds: 1));
+    _setRoster(app.relay, relayKeys, _eng, [avery.public], at: ++clock);
+    app.relay.deliver(
+      notice(app.relay, _eng, EventKind.memberRemovedNotification),
+    );
+    await background();
+    resume();
+    // Within the time a read is allowed, so the slow one still answers.
+    await app.settle(const Duration(seconds: 3));
+    slow.complete();
+    await app.settle(_listReads);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng one more thing',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _random],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.badges['random'], 'Unread');
+
+    // Added back to eng, then removed while the connection is down, with the
+    // replicas still listing the phone: after the reconnect the group is
+    // gone, not installed with no join time.
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: ++clock);
+    app.relay.deliver(
+      notice(app.relay, _eng, EventKind.memberAddedNotification),
+    );
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider), contains(_eng));
+    final listing = app.relay.stored.lastWhere(
+      (event) => event.kind == 39002 && event.getTagValue('d') == _eng,
+    );
+    _setRoster(app.relay, relayKeys, _eng, [avery.public], at: ++clock);
+    app.relay.lagReplicas([
+      app.relay.stored.lastWhere(
+        (event) => event.kind == 39002 && event.getTagValue('d') == _eng,
+      ),
+    ]);
+    app.relay.staleOnReplicas([listing]);
+    app.relay.seed([
+      notice(app.relay, _eng, EventKind.memberRemovedNotification),
+    ]);
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider), isNot(contains(_eng)));
+
+    // The phone joins eng again through a join request, which writes the
+    // roster and emits no member-added notice. The roster is newer than the
+    // leave, so after the next reconnect the group is installed again.
+    app.relay.catchUpReplicas();
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: ++clock);
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider), contains(_eng));
+    await app.quit();
+  });
+
+  testWidgets('an older read of the groups opens no edit subscription once a '
+      'newer one has replaced them', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    // 700 groups with the phone in each: six chunks of edit subscriptions,
+    // opened one after another.
+    final ids = ([for (var i = 0; i < 700; i++) _bulkGroup(i)]..sort());
+    NostrEvent roster(FakeRelay relay, String id, {required bool phoneIn}) =>
+        relay.sign(
+          kind: 39002,
+          author: relayKeys,
+          createdAt: ++clock,
+          tags: [
+            ['d', id],
+            ['t', 'group'],
+            if (phoneIn) ['p', relay.pubkey],
+            ['p', avery.public],
+          ],
+        );
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          for (final id in ids) roster(app.relay, id, phoneIn: true),
+        ]);
+      },
+    );
+    await app.openTab('Messages');
+    await app.settle(_listReads);
+    Iterable<Set<String>> editReqs(int from) => [
+      for (final req in app.relay.reqs.skip(from))
+        for (final filter in req.skip(2).whereType<Map>())
+          if ((filter['kinds'] as List?)?.contains(
+                EventKind.nip29EditMetadata,
+              ) ==
+              true)
+            if (((filter['#h'] as List?) ?? const []).any(ids.contains))
+              {...?filter['#h'] as List?}.cast<String>(),
+    ];
+    expect(editReqs(0).map((chunk) => chunk.length).toList()..sort(), [
+      60,
+      128,
+      128,
+      128,
+      128,
+      128,
+    ]);
+
+    // Every batch of edit subscriptions is open before the metadata is
+    // read, so an edit made after that read is not missed.
+    bool editsOfGroups(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) == true &&
+        ((f['#h'] as List?) ?? const []).any(ids.contains);
+    bool metadataOfGroups(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.contains(39000) == true &&
+        ((f['#d'] as List?) ?? const []).any(ids.contains);
+    int indexOf(
+      bool Function(Map<dynamic, dynamic>) match, {
+      bool last = false,
+    }) {
+      final at = [
+        for (final (i, req) in app.relay.reqs.indexed)
+          if (req.skip(2).whereType<Map>().any(match)) i,
+      ];
+      return last ? at.last : at.first;
+    }
+
+    expect(
+      indexOf(editsOfGroups, last: true),
+      lessThan(indexOf(metadataOfGroups)),
+    );
+
+    // Ten groups drop the phone, which re-chunks the rest; the new chunks'
+    // REQs are slow to be admitted. Before the first is, 135 more drop it:
+    // the phone is left in five. The older read has nothing more to open.
+    final from = app.relay.reqs.length;
+    final held = app.relay.holdReq(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+              true &&
+          ((filter['#h'] as List?) ?? const []).any(ids.contains),
+    );
+    Future<void> leave(Iterable<String> left, {bool notify = true}) async {
+      for (final id in left) {
+        app.relay.stored.removeWhere(
+          (event) => event.kind == 39002 && event.getTagValue('d') == id,
+        );
+        app.relay.seed([roster(app.relay, id, phoneIn: false)]);
+      }
+      if (!notify) return;
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.memberRemovedNotification,
+          createdAt: ++clock,
+          author: relayKeys,
+          tags: [
+            ['p', app.relay.pubkey],
+            ['h', left.first],
+            ['t', 'group'],
+          ],
+        ),
+      );
+    }
+
+    final afterFirst = ids.sublist(10);
+    await leave(ids.take(10));
+    // Until the first of its chunks has been asked for.
+    for (var i = 0; i < 100 && editReqs(from).isEmpty; i++) {
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    expect(editReqs(from), isNotEmpty);
+    // The phone resumes, reading the list afresh.
+    await leave(afterFirst.sublist(5), notify: false);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await app.settle(const Duration(seconds: 5));
+    held.complete();
+    await app.settle(_listReads);
+    final obsolete = afterFirst.sublist(128 * 5).toSet();
+    expect(
+      editReqs(from).where((chunk) => chunk.any(obsolete.contains)),
+      isEmpty,
+      reason: '${editReqs(from).map((c) => c.length).toList()}',
+    );
+
+    // The phone is added to a group again. Its edits are followed before its
+    // metadata is read, so an edit made after that read is not missed: while
+    // the metadata read is held, the follow is already asked for.
+    final addedBack = ids.first;
+    bool readsAddedBack(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39000) == true &&
+        ((filter['#d'] as List?) ?? const []).contains(addedBack);
+    final metadataHold = app.relay.holdReq(readsAddedBack);
+    final fromAdded = app.relay.reqs.length;
+    app.relay.stored.removeWhere(
+      (event) => event.kind == 39002 && event.getTagValue('d') == addedBack,
+    );
+    app.relay.seed([roster(app.relay, addedBack, phoneIn: true)]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', addedBack],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    for (var i = 0; i < 100; i++) {
+      final readingMetadata = app.relay.reqs
+          .skip(fromAdded)
+          .any(
+            (req) => req
+                .skip(2)
+                .whereType<Map<String, dynamic>>()
+                .any(readsAddedBack),
+          );
+      if (readingMetadata) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    expect(
+      editReqs(fromAdded).any((chunk) => chunk.contains(addedBack)),
+      isTrue,
+    );
+    metadataHold.complete();
+    await app.settle(const Duration(seconds: 5));
+
+    // The relay closes the edit subscription for capacity: it is asked for
+    // again after a backoff. One it refuses for another reason is not asked
+    // for again on its own (the next list read tries it afresh).
+    bool editsOfFive(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+            true &&
+        ((filter['#h'] as List?) ?? const []).any(afterFirst.take(5).contains);
+    int askedFor() => app.relay.reqs
+        .where(
+          (req) =>
+              req.skip(2).whereType<Map<String, dynamic>>().any(editsOfFive),
+        )
+        .length;
+    var asked = askedFor();
+    app.relay.closeLive(editsOfFive, 'error: too many subscriptions');
+    // An admin makes a group mentionable while the follow is down: the edit
+    // reaches nobody, and shows once the reopened follow reads the list.
+    final toggled = afterFirst.first;
+    expect(
+      ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      ).read(channelGroupsProvider)[toggled]?.group,
+      isNull,
+    );
+    _replaceMetadata(
+      app.relay,
+      app.relay.sign(
+        kind: 39000,
+        author: relayKeys,
+        createdAt: ++clock,
+        tags: [
+          ['d', toggled],
+          ['name', 'bulk'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'bulk'],
+          ['mentionable'],
+        ],
+      ),
+    );
+    await app.settle(const Duration(seconds: 40));
+    expect(askedFor(), asked + 1);
+    expect(
+      ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      ).read(channelGroupsProvider)[toggled]?.group,
+      isNotNull,
+    );
+    asked = askedFor();
+    app.relay.closeLive(editsOfFive, 'restricted: not allowed');
+    await app.settle(const Duration(minutes: 2));
+    expect(askedFor(), asked);
+
+    // The phone is added to one more group while the relay is slow to admit
+    // its edit follow: the REQ waits past the half second a subscription is
+    // waited for, so the metadata is read first. An admin makes the group
+    // mentionable in that gap. The follow's EOSE then reads the list once
+    // more, and the edit shows without another trigger.
+    final late = _bulkGroup(700);
+    bool editsOfLate(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+            true &&
+        ((filter['#h'] as List?) ?? const []).contains(late);
+    bool readsLate(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39000) == true &&
+        ((filter['#d'] as List?) ?? const []).contains(late);
+    final slowFollow = app.relay.holdReq(editsOfLate);
+    final fromLate = app.relay.reqs.length;
+    app.relay.seed([roster(app.relay, late, phoneIn: true)]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', late],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    for (var i = 0; i < 300; i++) {
+      final readingMetadata = app.relay.reqs
+          .skip(fromLate)
+          .any(
+            (req) =>
+                req.skip(2).whereType<Map<String, dynamic>>().any(readsLate),
+          );
+      if (readingMetadata) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    await app.settle(const Duration(seconds: 2));
+    final scope = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    expect(scope.read(channelGroupsProvider), contains(late));
+    expect(scope.read(channelGroupsProvider)[late]?.group, isNull);
+    _replaceMetadata(
+      app.relay,
+      app.relay.sign(
+        kind: 39000,
+        author: relayKeys,
+        createdAt: ++clock,
+        tags: [
+          ['d', late],
+          ['name', 'late'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'late'],
+          ['mentionable'],
+        ],
+      ),
+    );
+    slowFollow.complete();
+    await app.settle(_listReads);
+    expect(scope.read(channelGroupsProvider)[late]?.group, isNotNull);
+    await app.quit();
+  });
 
   // The reads of group metadata by id that a send makes of the groups it names
   // (queries to the writer: a replica may not have heard of a change).
@@ -3295,12 +4227,13 @@ void main() {
   }
 
   // A group mention is kept as the message it was. Leaving the group takes
-  // away the attention it earned (and in a muted channel, the unread), and
-  // joining it again brings both back: nothing was dropped on the way.
+  // away the attention it earned (and in a muted channel, the unread). A
+  // mention counts only from when the phone joined, so joining again does not
+  // bring back one made before: only the ones made since count.
   for (final muted in [false, true]) {
     testWidgets('a ${muted ? 'muted ' : ''}channel’s mention of a group '
-        'loses its attention when the phone leaves the group and gets it '
-        'back when it rejoins', (tester) async {
+        'loses its attention when the phone leaves the group, and a mention '
+        'from before it rejoined does not get it back', (tester) async {
       final relayKeys = nostr.Keys.generate();
       final avery = nostr.Keys.generate();
       var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -3392,6 +4325,20 @@ void main() {
         ),
       );
       await app.settle(_listReads);
+      expect(app.badges['random'], muted ? isNull : 'Unread');
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng standup moved again',
+          createdAt: ++clock,
+          author: avery,
+          tags: [
+            ['h', _random],
+            ['g', _eng],
+          ],
+        ),
+      );
+      await app.settle();
       expect(app.badges['random'], 'Needs your attention');
       await app.quit();
     });
@@ -3548,6 +4495,115 @@ void main() {
       await app.quit();
     },
   );
+
+  // The join time is part of what a group mention addresses, so a join time
+  // that moves with the group set unchanged judges the kept mentions again:
+  // the phone leaves and rejoins while offline.
+  for (final muted in [false, true]) {
+    testWidgets('a ${muted ? 'muted ' : ''}channel’s mention of a group is '
+        'judged again when the phone’s join time moves', (tester) async {
+      final relayKeys = nostr.Keys.generate();
+      final avery = nostr.Keys.generate();
+      var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final joined = clock - 500;
+      late final FakeRelay relay;
+      final app = await AppJourney.start(
+        tester,
+        channels: {_general: 'general', _random: 'random'},
+        overrides: [
+          if (muted) channelMutesProvider.overrideWith(() => _Muted({_random})),
+          relayDocumentOverride(
+            () => Future.value(
+              RelayInformation(
+                self: relayKeys.public,
+                extensions: const {'buzz-mentionable-groups'},
+              ),
+            ),
+          ),
+        ],
+        beforeLaunch: (app) {
+          relay = app.relay;
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: clock - 1000,
+              tags: [
+                ['d', _eng],
+                ['name', 'eng'],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', 'eng'],
+                ['mentionable'],
+              ],
+            ),
+            app.relay.sign(
+              kind: EventKind.memberAddedNotification,
+              createdAt: joined,
+              author: relayKeys,
+              tags: [
+                ['p', app.relay.pubkey],
+                ['h', _eng],
+                ['t', 'group'],
+              ],
+            ),
+          ]);
+          _setRoster(app.relay, relayKeys, _eng, [
+            app.relay.pubkey,
+            avery.public,
+          ], at: clock);
+        },
+      );
+      await app.openTab('Messages');
+      await app.settle(const Duration(seconds: 12));
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      );
+      expect(container.read(myMentionableGroupsProvider)[_eng], joined);
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng standup moved',
+          createdAt: ++clock,
+          author: avery,
+          tags: [
+            ['h', _random],
+            ['g', _eng],
+          ],
+        ),
+      );
+      await app.settle();
+      expect(app.badges['random'], 'Needs your attention');
+
+      // Out and back in while the connection is down: no notice comes live,
+      // and the group is the same. Its mention is from before the new join.
+      final left = ++clock;
+      final rejoined = ++clock;
+      for (final (kind, at) in [
+        (EventKind.memberRemovedNotification, left),
+        (EventKind.memberAddedNotification, rejoined),
+      ]) {
+        relay.seed([
+          relay.sign(
+            kind: kind,
+            createdAt: at,
+            author: relayKeys,
+            tags: [
+              ['p', relay.pubkey],
+              ['h', _eng],
+              ['t', 'group'],
+            ],
+          ),
+        ]);
+      }
+      app.relay.drop();
+      await app.settle(_listReads);
+      expect(container.read(myMentionableGroupsProvider)[_eng], rejoined);
+      expect(app.badges['random'], muted ? isNull : 'Unread');
+      await app.quit();
+    });
+  }
 
   // A failed read of the phone's groups is read again by itself, and the
   // groups install.
@@ -3938,6 +4994,507 @@ void main() {
     );
   }
 
+  startFollowingGroups(
+    WidgetTester tester, {
+    void Function(AppJourney app)? beforeLaunch,
+    List<(String, String)> groups = const [(_eng, 'eng'), (_design, 'design')],
+    int maxGroups = 32,
+  }) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {
+                'buzz-mentionable-groups',
+                'buzz-live-mentions',
+              },
+              liveMentionsMaxGroups: maxGroups,
+              liveMentionsMaxSubscriptions: 4,
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        beforeLaunch?.call(app);
+        for (final (id, name) in groups) {
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: clock - 1000,
+              tags: [
+                ['d', id],
+                ['name', name],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', name],
+                ['mentionable'],
+              ],
+            ),
+            app.relay.sign(
+              kind: EventKind.memberAddedNotification,
+              createdAt: clock - 500,
+              author: relayKeys,
+              tags: [
+                ['p', app.relay.pubkey],
+                ['h', id],
+                ['t', 'group'],
+              ],
+            ),
+          ]);
+          _setRoster(app.relay, relayKeys, id, [
+            app.relay.pubkey,
+            avery.public,
+          ], at: clock - 400);
+        }
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    return (
+      app: app,
+      container: container,
+      relayKeys: relayKeys,
+      avery: avery,
+      clock: clock,
+    );
+  }
+
+  bool markedReq(Map<dynamic, dynamic> f) =>
+      (f['#t'] as List?)?.contains('buzz:mentions') ?? false;
+
+  // The ids of the groups each open marked REQ names.
+  List<List<String>> openGroupReqs(FakeRelay relay) => [
+    for (final filters in relay.liveFilters)
+      for (final f in filters)
+        if (markedReq(f) && f['#g'] != null) (f['#g'] as List).cast<String>(),
+  ];
+
+  int addressedReqCount(FakeRelay relay) => relay.reqs
+      .where(
+        (req) => req
+            .skip(2)
+            .whereType<Map>()
+            .any(
+              (f) =>
+                  f['#p'] != null &&
+                  !markedReq(f) &&
+                  f['#g'] == null &&
+                  (f['kinds'] as List?)?.contains(46010) == true,
+            ),
+      )
+      .length;
+
+  NostrEvent pMention(FakeRelay relay, nostr.Keys avery, String text, int at) =>
+      relay.sign(
+        kind: EventKind.streamMessage,
+        content: text,
+        createdAt: at,
+        author: avery,
+        tags: [
+          ['h', _general],
+          ['p', relay.pubkey],
+        ],
+      );
+
+  testWidgets('a refused subscription for the phone’s mentions leaves its '
+      'groups’ alone', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      beforeLaunch: (app) {
+        // Activity's live subscription for mentions of the phone is refused,
+        // each time it is asked for.
+        for (var i = 0; i < 8; i++) {
+          app.relay.refuseReq(
+            (filter) =>
+                filter['#p'] != null &&
+                !markedReq(filter) &&
+                (filter['kinds'] as List?)?.contains(46010) == true,
+            'restricted: not available',
+          );
+        }
+      },
+    );
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(_listReads);
+    expect(
+      app.relay.liveFilters.any(
+        (filters) => filters.any(
+          (f) =>
+              f['#p'] != null &&
+              !markedReq(f) &&
+              (f['kinds'] as List?)?.contains(46010) == true,
+        ),
+      ),
+      isFalse,
+      reason: 'the subscription for the phone’s mentions was refused',
+    );
+    // The groups' REQ is its own: it stands, and a group mention arrives live.
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng retro at four',
+        createdAt: run.clock + 10,
+        author: run.avery,
+        tags: [
+          ['h', _launch],
+          ['g', _eng],
+        ],
+      ),
+    );
+    await app.settle();
+    expect(app.sees('retro at four'), isTrue);
+    await app.quit();
+  });
+
+  // The relay closes a group REQ when the phone is no longer in every group
+  // it names. The phone's own mentions, in their own REQ, keep arriving.
+  testWidgets('a group REQ the relay closes after a removal reads the groups '
+      'again and opens for the groups that are left, while the phone’s own '
+      'mentions keep arriving', (tester) async {
+    final run = await startFollowingGroups(tester);
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(_listReads);
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    final addressedBefore = addressedReqCount(app.relay);
+    int strongRosters() => [for (final query in app.relay.queries) ...query]
+        .where(
+          (f) =>
+              (f['kinds'] as List?)?.contains(39002) == true &&
+              (f['#t'] as List?)?.contains('group') == true &&
+              f['consistency'] == 'strong',
+        )
+        .length;
+    final strongBefore = strongRosters();
+    final listsBefore = _listRosterQueries(app.relay);
+    // The phone left design; no notice reached it. The relay closes the REQ.
+    _setRoster(app.relay, run.relayKeys, _design, [
+      run.avery.public,
+    ], at: run.clock);
+    app.relay.closeLive(
+      (f) => markedReq(f) && f['#g'] != null,
+      liveMentionNotInGroup,
+    );
+    await app.settle(const Duration(seconds: 3));
+    // Its groups were read again, from the writer and the groups only, and the
+    // REQ opened for what is left.
+    expect(strongRosters(), greaterThan(strongBefore));
+    expect(_listRosterQueries(app.relay), listsBefore);
+    expect(run.container.read(myMentionableGroupsProvider).keys, [_eng]);
+    expect(openGroupReqs(app.relay), [
+      [_eng],
+    ]);
+    // The phone's own REQ was never touched, and still delivers.
+    expect(addressedReqCount(app.relay), addressedBefore);
+    app.relay.deliver(
+      pMention(app.relay, run.avery, 'ping for you', run.clock + 5),
+    );
+    await app.settle();
+    expect(app.sees('ping for you'), isTrue);
+    await app.quit();
+  });
+
+  // A refusal that leaves the groups as they were is tried again on the
+  // backoff, and the phone's own REQ is not.
+  testWidgets('a refused group REQ is opened again on the backoff, and the '
+      'phone’s own REQ is not', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      beforeLaunch: (app) {
+        // The groups are read again after a refusal, which may ask for the
+        // REQ at once; what is refused after that waits for the backoff.
+        for (var i = 0; i < 3; i++) {
+          app.relay.refuseReq(
+            (f) => markedReq(f) && f['#g'] != null,
+            liveMentionNotInGroup,
+          );
+        }
+      },
+    );
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(const Duration(seconds: 2));
+    // Nothing is left behind by the refusal; the phone's own REQ is up.
+    expect(openGroupReqs(app.relay), isEmpty);
+    int attempts() => app.relay.reqs
+        .where((req) => req.skip(2).whereType<Map>().any(markedReq))
+        .length;
+    final attemptsSoon = attempts();
+    expect(addressedReqCount(app.relay), 1);
+    app.relay.deliver(
+      pMention(app.relay, run.avery, 'ping for you', run.clock + 5),
+    );
+    await app.settle();
+    expect(app.sees('ping for you'), isTrue);
+    await app.settle(const Duration(minutes: 3));
+    expect(attempts(), greaterThan(attemptsSoon));
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    expect(addressedReqCount(app.relay), 1);
+    await app.quit();
+  });
+
+  // The relay closes a group REQ with the groups as they were: nothing of it
+  // is kept, and it is opened again on the backoff.
+  testWidgets('a group REQ the relay closes with the groups unchanged is '
+      'opened again on the backoff', (tester) async {
+    final run = await startFollowingGroups(tester);
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(_listReads);
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    app.relay.closeLive(
+      (f) => markedReq(f) && f['#g'] != null,
+      liveMentionNotInGroup,
+    );
+    await app.settle(const Duration(seconds: 1));
+    expect(openGroupReqs(app.relay), isEmpty);
+    await app.settle(const Duration(minutes: 1));
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    await app.quit();
+  });
+
+  int markedAttempts(FakeRelay relay) => relay.reqs
+      .where((req) => req.skip(2).whereType<Map>().any(markedReq))
+      .length;
+
+  int strongGroupRosters(FakeRelay relay) =>
+      [for (final query in relay.queries) ...query]
+          .where(
+            (f) =>
+                (f['kinds'] as List?)?.contains(39002) == true &&
+                (f['#t'] as List?)?.contains('group') == true &&
+                f['consistency'] == 'strong',
+          )
+          .length;
+
+  // The relay's refusals say what a retry can do. A connection at its cap of
+  // such REQs frees up, so the REQ is tried again on the backoff, and the
+  // groups are not read again: the viewer is still in them.
+  testWidgets('a group REQ refused for the relay’s cap is opened again on the '
+      'backoff, without reading the groups', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      beforeLaunch: (app) {
+        // Refused until the backoff has had to run.
+        for (var i = 0; i < 3; i++) {
+          app.relay.refuseReq(
+            (f) => markedReq(f) && f['#g'] != null,
+            liveMentionTooManySubscriptions,
+          );
+        }
+      },
+    );
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(const Duration(seconds: 2));
+    expect(openGroupReqs(app.relay), isEmpty);
+    // Nothing read the groups again: only a notice reads them from the writer.
+    expect(strongGroupRosters(app.relay), 0);
+    await app.settle(const Duration(minutes: 3));
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    expect(strongGroupRosters(app.relay), 0);
+    await app.quit();
+  });
+
+  // A REQ the relay refuses for a rule it breaks, or does not serve, is
+  // refused again unchanged: it is not read for or tried again until its group
+  // ids change.
+  testWidgets('a group REQ refused for good waits for its group ids to change', (
+    tester,
+  ) async {
+    final run = await startFollowingGroups(
+      tester,
+      beforeLaunch: (app) {
+        app.relay.refuseReq(
+          (f) => markedReq(f) && f['#g'] != null,
+          liveMentionNotOnlyFilter,
+        );
+      },
+    );
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(const Duration(seconds: 2));
+    expect(openGroupReqs(app.relay), isEmpty);
+    final attempts = markedAttempts(app.relay);
+    // Nothing read the groups again: only a notice reads them from the writer.
+    expect(strongGroupRosters(app.relay), 0);
+    await app.settle(const Duration(minutes: 5));
+    expect(markedAttempts(app.relay), attempts);
+    expect(strongGroupRosters(app.relay), 0);
+    // Its group ids change: the phone leaves design.
+    _setRoster(app.relay, run.relayKeys, _design, [
+      run.avery.public,
+    ], at: run.clock);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberRemovedNotification,
+        createdAt: run.clock,
+        author: run.relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _design],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(const Duration(seconds: 3));
+    expect(openGroupReqs(app.relay), [
+      [_eng],
+    ]);
+    await app.quit();
+  });
+
+  // Each of the relay's close reasons maps to what the client does about it.
+  // The fake relay closes a marked REQ for these reasons as the relay does, so
+  // the tests below meet them as they come.
+
+  // A REQ that names more groups than a filter may (the relay's cap is 32, a
+  // descriptor that says more is wrong) is refused for good.
+  testWidgets(
+    'a group REQ over the relay’s #g cap is refused for good, with no '
+    'read of the groups and no retry',
+    (tester) async {
+      final ids = [for (var i = 0; i < 40; i++) _bulkGroup(i)]..sort();
+      final run = await startFollowingGroups(
+        tester,
+        groups: [for (final id in ids) (id, 'g${id.substring(30)}')],
+        maxGroups: 40,
+      );
+      final app = run.app;
+      await app.openTab('Activity');
+      await app.settle(const Duration(seconds: 2));
+      expect(openGroupReqs(app.relay), isEmpty);
+      final attempts = markedAttempts(app.relay);
+      expect(attempts, greaterThan(0));
+      await app.settle(const Duration(minutes: 5));
+      expect(markedAttempts(app.relay), attempts);
+      expect(strongGroupRosters(app.relay), 0);
+      await app.quit();
+    },
+  );
+
+  // A connection at the relay's own cap refuses another REQ: it waits for the
+  // backoff, and the groups are not read, for the phone is still in them.
+  testWidgets('a group REQ over the connection’s cap waits for the backoff '
+      'without reading the groups', (tester) async {
+    final ids = [for (var i = 0; i < 8; i++) _bulkGroup(i)]..sort();
+    final run = await startFollowingGroups(
+      tester,
+      groups: [for (final id in ids) (id, 'g${id.substring(30)}')],
+      maxGroups: 2,
+      beforeLaunch: (app) => app.relay.liveMentionSubscriptionLimit = 2,
+    );
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(const Duration(seconds: 2));
+    expect(openGroupReqs(app.relay), hasLength(2));
+    final attempts = markedAttempts(app.relay);
+    await app.settle(const Duration(minutes: 3));
+    expect(openGroupReqs(app.relay), hasLength(2));
+    expect(markedAttempts(app.relay), greaterThan(attempts));
+    expect(strongGroupRosters(app.relay), 0);
+    await app.quit();
+  });
+
+  // The phone left a group on the writer without a notice reaching it: the
+  // REQ the session replays on reconnecting is refused for it, as the relay
+  // does, and the groups are read again from the writer.
+  testWidgets('a group REQ replayed after the phone left a group is refused '
+      'for it, and opens for the groups that are left', (tester) async {
+    final run = await startFollowingGroups(tester);
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(_listReads);
+    expect(openGroupReqs(app.relay), [
+      [_eng, _design],
+    ]);
+    // The replicas still list the phone in design; the writer does not.
+    NostrEvent rosterOf(String id) => app.relay.stored.lastWhere(
+      (e) => e.kind == 39002 && e.getTagValue('d') == id,
+    );
+    final listing = rosterOf(_design);
+    _setRoster(app.relay, run.relayKeys, _design, [
+      run.avery.public,
+    ], at: run.clock);
+    app.relay.lagReplicas([rosterOf(_design)]);
+    app.relay.staleOnReplicas([listing]);
+    app.relay.drop();
+    await app.settle(const Duration(seconds: 30));
+    expect(strongGroupRosters(app.relay), greaterThan(0));
+    expect(openGroupReqs(app.relay), [
+      [_eng],
+    ]);
+    await app.quit();
+  });
+
+  // The relay holds four marked REQs per connection, and a group leaving
+  // moves every chunk after it: the REQs that are replaced open one at a time,
+  // each after one that is no longer wanted closes when all four are open.
+  testWidgets('a group leaving while every group REQ is open replaces the REQs '
+      'within the relay’s cap', (tester) async {
+    final ids = [for (var i = 0; i < 8; i++) _bulkGroup(i)]..sort();
+    final run = await startFollowingGroups(
+      tester,
+      groups: [for (final id in ids) (id, 'g${id.substring(30)}')],
+      maxGroups: 2,
+    );
+    final app = run.app;
+    await app.openTab('Activity');
+    await app.settle(_listReads);
+    expect(openGroupReqs(app.relay), [
+      for (var i = 0; i < 8; i += 2) ids.sublist(i, i + 2),
+    ]);
+    // The phone leaves the first group: every chunk after it shifts.
+    _setRoster(app.relay, run.relayKeys, ids.first, [
+      run.avery.public,
+    ], at: run.clock);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberRemovedNotification,
+        createdAt: run.clock,
+        author: run.relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', ids.first],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(const Duration(seconds: 3));
+    final rest = ids.sublist(1);
+    expect(openGroupReqs(app.relay), [
+      for (var i = 0; i < rest.length; i += 2)
+        rest.sublist(i, min(i + 2, rest.length)),
+    ]);
+    // None was refused for the relay's cap, so none waited for the backoff.
+    expect(app.relay.closes.length, greaterThanOrEqualTo(4));
+    await app.quit();
+  });
+
   for (final live in [false, true]) {
     // The channel keeps the post and judges it again when the groups arrive.
     testWidgets('a channel whose ${live ? 'live' : 'latest'} message '
@@ -4016,6 +5573,9 @@ void main() {
     });
   }
 }
+
+String _bulkGroup(int i) =>
+    '77777777-7777-4777-8777-${i.toRadixString(16).padLeft(12, '0')}';
 
 /// A reader who has muted [muted] channels.
 class _Muted extends ChannelMutesNotifier {

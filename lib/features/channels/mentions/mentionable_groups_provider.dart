@@ -16,10 +16,6 @@ import '../../../shared/verified_profiles/verified_profile_directory.dart';
 /// The NIP-11 extension a relay advertises when it routes `g` mentions.
 const mentionableGroupsExtension = 'buzz-mentionable-groups';
 
-/// User-visible channel content that can mention a group: the kinds the
-/// relay validates group mentions on.
-const groupMentionKinds = [9, 40002, 45001, 45003];
-
 /// The most groups one read lists. A community with more lists the newest.
 const maxMentionableGroups = 1000;
 

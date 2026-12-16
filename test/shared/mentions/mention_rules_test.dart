@@ -9,9 +9,13 @@ import 'package:flutter_test/flutter_test.dart';
 // Portable fixtures, copied unchanged from buzz-app
 // src/bundled/mentions/mention-rules.fixtures.json (mention rules v4).
 // Every case runs; none is skipped.
-final Map<String, dynamic> _fixtures = jsonDecode(
-  File('test/shared/mentions/mention-rules.fixtures.json').readAsStringSync(),
-) as Map<String, dynamic>;
+final Map<String, dynamic> _fixtures =
+    jsonDecode(
+          File(
+            'test/shared/mentions/mention-rules.fixtures.json',
+          ).readAsStringSync(),
+        )
+        as Map<String, dynamic>;
 
 List<Map<String, dynamic>> _cases(String section) => [
   for (final item in _fixtures[section] as List) item as Map<String, dynamic>,
