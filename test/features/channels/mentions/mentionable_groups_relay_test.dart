@@ -223,6 +223,137 @@ void main() {
       });
     });
 
+    // The connection lost while the community's list is first read: the offline
+    // build answers with what it has (nothing), which is not the read
+    // answering.
+    test(
+      'losing the connection during the first read of the community’s groups '
+      'does not settle it',
+      () {
+        fakeAsync((async) {
+          final relay = FakeRelay();
+          final keys = nostr.Keys.generate();
+          // The list is asked for and not answered.
+          final held = relay.holdReq(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                filter['#d'] == null,
+          );
+          final container = ProviderContainer(
+            overrides: [
+              ...relay.overrides,
+              verifiedProfileDiscoveryFetchProvider.overrideWith(
+                (ref) =>
+                    () async => {
+                      'self': keys.public,
+                      'supported_extensions': ['buzz-mentionable-groups'],
+                    },
+              ),
+            ],
+          );
+          addTearDown(container.dispose);
+          container.listen(relaySessionProvider, (_, _) {});
+          container.listen(mentionableGroupsProvider, (_, _) {});
+          container.listen(communityGroupsSettledProvider, (_, _) {});
+          async.elapse(const Duration(seconds: 1));
+          expect(container.read(mentionableGroupsEnabledProvider), isTrue);
+          expect(container.read(communityGroupsSettledProvider), isFalse);
+          // Lost while it is out, and not back yet.
+          relay.holdAuth();
+          relay.drop();
+          async.elapse(const Duration(milliseconds: 500));
+          expect(
+            container.read(relaySessionProvider).status,
+            isNot(SessionStatus.connected),
+          );
+          expect(container.read(communityGroupsSettledProvider), isFalse);
+          held.complete();
+          async.elapse(const Duration(milliseconds: 500));
+          expect(container.read(communityGroupsSettledProvider), isFalse);
+        });
+      },
+    );
+
+    // Known once, and then a reconnect's read of the list fails: the list is
+    // unknown again, and a lookup of one group does not make it known.
+    test('a community read that fails after one that answered leaves the list '
+        'unknown', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final keys = nostr.Keys.generate();
+        relay.seed([
+          relay.sign(
+            kind: 39000,
+            author: keys,
+            tags: [
+              ['d', opsId],
+              ['name', 'ops'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'ops'],
+              ['mentionable'],
+            ],
+          ),
+        ]);
+        final container = ProviderContainer(
+          overrides: [
+            ...relay.overrides,
+            verifiedProfileDiscoveryFetchProvider.overrideWith(
+              (ref) =>
+                  () async => {
+                    'self': keys.public,
+                    'supported_extensions': ['buzz-mentionable-groups'],
+                  },
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        container.listen(relaySessionProvider, (_, _) {});
+        container.listen(mentionableGroupsProvider, (_, _) {});
+        container.listen(communityGroupsSettledProvider, (_, _) {});
+        async.elapse(const Duration(seconds: 2));
+        expect(container.read(communityGroupsSettledProvider), isTrue);
+        // A group made since, which only a lookup will find.
+        const newId = '99999999-9999-4999-8999-999999999999';
+        relay.seed([
+          relay.sign(
+            kind: 39000,
+            author: keys,
+            tags: [
+              ['d', newId],
+              ['name', 'new'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'new'],
+              ['mentionable'],
+            ],
+          ),
+        ]);
+        // The reconnect's full read is refused, every time.
+        for (var i = 0; i < 20; i++) {
+          relay.refuseReq(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                filter['#d'] == null,
+            'error: unavailable',
+          );
+        }
+        relay.drop();
+        async.elapse(const Duration(seconds: 30));
+        expect(container.read(communityGroupsSettledProvider), isFalse);
+        bool? settledAtOnce;
+        unawaited(
+          readNamedGroups(container.read, [newId]).then(
+            (_) =>
+                settledAtOnce = container.read(communityGroupsSettledProvider),
+          ),
+        );
+        async.elapse(const Duration(seconds: 1));
+        expect(settledAtOnce, isFalse);
+        expect(container.read(communityGroupsSettledProvider), isFalse);
+      });
+    });
+
     test('a send that names no group reads no group', () {
       fakeAsync((async) {
         final run = start(async);

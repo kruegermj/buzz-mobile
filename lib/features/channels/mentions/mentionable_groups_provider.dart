@@ -136,9 +136,11 @@ final mentionableGroupsEnabledProvider = Provider<bool>(
 class _GroupsMemo {
   Map<String, MentionableGroup>? groups;
 
-  /// Whether the full read of the community's groups has answered in this
-  /// community, as against a lookup of some groups by id (which also writes
-  /// [groups]): only the first says a group missing from them is gone.
+  /// Whether the latest full read of the community's groups has answered in
+  /// this community, as against a lookup of some groups by id (which also
+  /// writes [groups]): only the first says a group missing from them is gone.
+  /// Cleared when a full read is begun, so one that fails (after an earlier
+  /// that answered) leaves the list unknown, whatever lookups follow.
   bool discovered = false;
 }
 
@@ -166,6 +168,7 @@ class CommunityGroupsNotifier
     if (author == null) return memo.groups ?? const {};
     var disposed = false;
     ref.onDispose(() => disposed = true);
+    memo.discovered = false;
     // The relay labels a mentionable group's metadata `["t", "mentionable"]`,
     // so one read lists them all, named-only groups included.
     final events = await ref
