@@ -63,6 +63,8 @@ public struct BuzzNotificationAvatar: Codable, Equatable, Sendable {
 /// Failures callers must report; revoked accounts must never use stale cache results.
 public enum BuzzNotificationCacheError: Error {
   case revoked, invalidRecord, oversizedRecord, corruptStore
+  /// The write's commit check said no: the claim it would record no longer holds.
+  case withdrawn
 }
 
 /// Extension-owned metadata storage. Each operation reads current disk state under
@@ -292,9 +294,19 @@ public final class BuzzNotificationCache: @unchecked Sendable {
   /// can't claim against a stale view, and only a claim writes. A revoked scope is
   /// skipped. Broken storage must not hide messages, so a candidate whose store can't
   /// be read or written is returned without being recorded.
+  ///
+  /// A candidate is recorded only through `commit`, which runs under the lock as the
+  /// very last step, after every other check, and is given the write itself: it writes
+  /// only while the claim still holds (the wake not cancelled, its session current)
+  /// and says whether it did, so a wake invalidated at any point before claims
+  /// nothing.
   public func claimFirstUnpresented(
     _ candidates: [(event: VerifiedNostrEvent, scope: BuzzNotificationCacheScope)],
-    scopes: [BuzzNotificationCacheScope]
+    scopes: [BuzzNotificationCacheScope],
+    commit: @escaping (Int, () throws -> Void) throws -> Bool = { _, write in
+      try write()
+      return true
+    }
   ) throws -> Int? {
     try locked {
       var shown: [String: Result<[PresentedMessage], Error>] = [:]
@@ -322,13 +334,17 @@ public final class BuzzNotificationCache: @unchecked Sendable {
           }
         }
         do {
-          try unlockedAccess(candidate.scope, write: true) { state in
+          try unlockedAccess(
+            candidate.scope, write: true, commit: { write in try commit(index, write) }
+          ) { state in
             state.presented =
               [PresentedMessage(
                 id: candidate.event.id, createdAt: candidate.event.createdAt,
                 watermark: watermark)] + (state.presented ?? [])
           }
         } catch BuzzNotificationCacheError.revoked {
+          continue
+        } catch BuzzNotificationCacheError.withdrawn {
           continue
         } catch {
           NSLog("Notification dedupe not recorded: %@", String(describing: error))
@@ -386,9 +402,14 @@ public final class BuzzNotificationCache: @unchecked Sendable {
     try locked { try unlockedAccess(scope, write: write, operation) }
   }
 
-  /// ``access(_:write:_:)`` for a caller that already holds the lock.
+  /// ``access(_:write:_:)`` for a caller that already holds the lock. A `commit`
+  /// is given the final write, and throws `withdrawn` unless it ran it.
   private func unlockedAccess<T>(
     _ scope: BuzzNotificationCacheScope, write: Bool = false,
+    commit: (() throws -> Void) throws -> Bool = { publish in
+      try publish()
+      return true
+    },
     _ operation: (inout State) throws -> T
   ) throws -> T {
     guard isCurrent(scope) else { throw BuzzNotificationCacheError.revoked }
@@ -447,8 +468,11 @@ public final class BuzzNotificationCache: @unchecked Sendable {
         }
         data = try encoder.encode(state)
       }
-      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-      try data.write(to: file, options: .atomic)
+      let publish = {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: file, options: .atomic)
+      }
+      guard try commit(publish) else { throw BuzzNotificationCacheError.withdrawn }
     }
     return result
   }

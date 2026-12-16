@@ -136,6 +136,13 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       }
     }
     group.notify(queue: .global(qos: .userInitiated)) {
+      // Once the notification was delivered or expired (cancel), its generic
+      // text has gone out, so nothing is claimed: a claim now would hide the
+      // message from every later push.
+      guard !self.cancelled else {
+        completion(nil)
+        return
+      }
       // What the ordinary filters found comes first, so group mentions never
       // delay or cost it.
       if let newest = self.firstUnpresented(Self.newestFirst(candidates), communities: communities)
@@ -146,7 +153,8 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       // Nothing of theirs shows, so look for group mentions on the relays that
       // answered and offer them.
       self.groupMentions(read) { found in
-        guard let newest = self.firstUnpresented(Self.newestFirst(found), communities: communities)
+        guard !self.cancelled,
+          let newest = self.firstUnpresented(Self.newestFirst(found), communities: communities)
         else {
           completion(nil)
           return
@@ -154,6 +162,22 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
         self.present(newest, completion: completion)
       }
     }
+  }
+
+  /// Whether `cancel()` ran: the notification was delivered or expired.
+  private var cancelled: Bool {
+    retryLock.lock()
+    defer { retryLock.unlock() }
+    return isCancelled
+  }
+
+  /// Whether a later request or claim for `community` may still go ahead: not
+  /// cancelled, the same account key, and its assertion still current. A sign-out,
+  /// a cancel or an expiry ends the community's reads, unlike a failed read.
+  private func stillValid(
+    _ community: PushLeaseCommunity, privateKey: String, assertion: BuzzRelayAssertion?
+  ) -> Bool {
+    !cancelled && matchingPrivateKey(for: community) == privateKey && isCurrent(assertion)
   }
 
   private static func newestFirst(
@@ -179,11 +203,17 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
   /// The claim is made before presentation: if presenting then fails or expires, that
   /// push shows the generic text and the message isn't offered again, which is better
   /// than repeating a message in later notifications.
+  ///
+  /// A candidate is claimed only while the wake still holds: not cancelled, the same
+  /// account, and its assertion still current, checked as the claim is written.
   private func firstUnpresented(
     _ newestFirst: [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)],
     communities: [PushLeaseCommunity]
   ) -> (VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)? {
-    guard let notificationCache else { return newestFirst.first }
+    func holds(_ candidate: (VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)) -> Bool {
+      !cancelled && matchingPrivateKey(for: candidate.1) != nil && isCurrent(candidate.2)
+    }
+    guard let notificationCache else { return newestFirst.first(where: holds) }
     let candidates = newestFirst.compactMap { event, community, assertion in
       BuzzNotificationCacheScope(community: community).map {
         (candidate: (event, community, assertion), scope: $0)
@@ -194,12 +224,21 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       // community with nothing shown yet can't surface its old messages.
       return try notificationCache.claimFirstUnpresented(
         candidates.map { (event: $0.candidate.0, scope: $0.scope) },
-        scopes: communities.compactMap(BuzzNotificationCacheScope.init(community:))
+        scopes: communities.compactMap(BuzzNotificationCacheScope.init(community:)),
+        commit: { index, write in
+          // Under the lock cancel() takes, so a cancel lands wholly before this
+          // check, and nothing is written, or after the write.
+          self.retryLock.lock()
+          defer { self.retryLock.unlock() }
+          guard holds(candidates[index].candidate) else { return false }
+          try write()
+          return true
+        }
       ).map { candidates[$0].candidate }
     } catch {
       // Unusable storage must not hide new messages; it can only fail to dedupe them.
       NSLog("Notification dedupe unavailable: %@", String(describing: error))
-      return candidates.first?.candidate
+      return candidates.first { holds($0.candidate) }?.candidate
     }
   }
 
@@ -425,7 +464,10 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     func read(_ filters: [[String: Any]], then: @escaping ([VerifiedNostrEvent]?) -> Void) {
       let left = Double(deadline.uptimeNanoseconds) / 1e9
         - Double(DispatchTime.now().uptimeNanoseconds) / 1e9
-      guard left > 0.1, let body = try? JSONSerialization.data(withJSONObject: filters) else {
+      // Never signed with a key or assertion that is no longer current.
+      guard left > 0.1, self.stillValid(community, privateKey: privateKey, assertion: assertion),
+        let body = try? JSONSerialization.data(withJSONObject: filters)
+      else {
         then(nil)
         return
       }

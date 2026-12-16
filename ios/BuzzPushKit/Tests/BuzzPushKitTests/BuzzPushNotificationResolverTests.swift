@@ -261,6 +261,163 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     body.contains("44100") || body.contains("#g") || body.contains("\"#t\"")
   }
 
+  /// A cancel (the notification delivered or expired) or a sign-out while the
+  /// wake reads ends it, unlike a failed read: no later request is signed with
+  /// the old key and nothing is claimed, so a later push still shows the
+  /// message.
+  func testInvalidationStopsLaterReadsAndClaims() throws {
+    let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
+    let groupID = "223e4567-e89b-42d3-a456-426614174001"
+    func relayEvent(_ kind: Int, _ tags: [[String]]) throws -> VerifiedNostrEvent {
+      try Self.signedEvent(
+        privateKey: Self.relayPrivateKey, createdAt: Self.now - 600, kind: kind, tags: tags)
+    }
+    let groupState = [
+      try relayEvent(44100, [["p", Self.ownPubkey], ["h", groupID], ["t", "group"]]),
+      try relayEvent(
+        39000,
+        [["d", groupID], ["t", "group"], ["t", "mentionable"], ["handle", "eng"], ["mentionable"]]),
+      try relayEvent(39002, [["d", groupID], ["t", "group"], ["p", Self.ownPubkey]]),
+    ]
+    let mention = try Self.signedEvent(
+      privateKey: Self.profilePrivateKey, createdAt: Self.now, kind: 9,
+      tags: [["h", Self.channelID], ["g", groupID]], content: "@eng ship it")
+    let direct = try Self.signedEvent(
+      privateKey: Self.profilePrivateKey, createdAt: Self.now - 60, kind: 9,
+      tags: [["h", Self.channelID], ["p", Self.ownPubkey]], content: "direct ping")
+    let community = PushLeaseCommunity(
+      id: "community-id", name: "Community", relayUrl: "https://relay.example",
+      relayMetadataPubkey: relayPubkey, relayMentionableGroups: true, pubkey: Self.ownPubkey,
+      policies: [
+        PushResolutionPolicy(
+          filter: PushLeaseFilter(kinds: [9], pTags: [Self.ownPubkey]),
+          suppress: PushLeaseSuppression(pTagsMax: 20))
+      ],
+      notificationSessionID: "test-session")
+    let snapshot = try snapshotData([community])
+    let scope = try XCTUnwrap(BuzzNotificationCacheScope(community: community))
+    let now = Date(timeIntervalSince1970: TimeInterval(Self.now))
+
+    enum Invalidation { case cancel, signOut }
+    for (invalidation, during) in [
+      (Invalidation.cancel, "ordinary"), (.cancel, "#g"), (.signOut, "#g"),
+    ] {
+      URLProtocolStub.reset()
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+      let lock = NSLock()
+      var key = Self.privateKey
+      var bodies: [String] = []
+      var resolver: BuzzPushNotificationResolver?
+      var armed = true
+      let shown = during == "ordinary" ? [direct] : [direct, mention]
+      URLProtocolStub.handler = { request in
+        let body = String(decoding: Self.body(of: request), as: UTF8.self)
+        lock.lock()
+        bodies.append(body)
+        let trigger = armed && (during == "ordinary" ? body.contains("#p") : body.contains("#g"))
+        if trigger {
+          armed = false
+          if invalidation == .signOut { key = Self.profilePrivateKey }
+        }
+        let current = resolver
+        lock.unlock()
+        if trigger, invalidation == .cancel { current?.cancel() }
+        let events: [VerifiedNostrEvent] =
+          body.contains("44100") ? [groupState[0]]
+          : body.contains("#g") ? [groupState[1], mention]
+          : body.contains("39002") ? groupState
+          : body.contains("#p") ? (during == "ordinary" ? [direct] : []) : []
+        return Self.response(request, status: 200, data: try JSONEncoder().encode(events))
+      }
+      let configuration = URLSessionConfiguration.ephemeral
+      configuration.protocolClasses = [URLProtocolStub.self]
+      func push() -> String? {
+        let made = BuzzPushNotificationResolver(
+          session: URLSession(configuration: configuration), loadCommunitiesData: { snapshot },
+          loadPrivateKey: { _ in
+            lock.lock()
+            defer { lock.unlock() }
+            return key
+          },
+          notificationCache: BuzzNotificationCache(
+            directory: root, now: { now }, isCurrent: { $0 == scope }),
+          now: { now })
+        lock.lock()
+        resolver = made
+        lock.unlock()
+        return resolve(made)?.body
+      }
+
+      XCTAssertNil(push(), "\(invalidation) during \(during)")
+      lock.lock()
+      XCTAssertFalse(
+        bodies.contains { $0.contains("39002") }, "\(invalidation) during \(during)")
+      key = Self.privateKey
+      lock.unlock()
+      // Nothing was claimed, so the next push shows it.
+      XCTAssertEqual(push(), shown.last?.content, "\(invalidation) during \(during)")
+    }
+  }
+
+  /// A wake cancelled during the claim, at any of the cache's scope checks up
+  /// to the one just before its write, records nothing, so a later push still
+  /// shows the message. The claim checks the scope as it reads what was shown
+  /// (before and after) and as it writes (before and after the update, just
+  /// before the file is written).
+  func testCancelDuringTheClaimRecordsNothing() throws {
+    let message = try Self.signedEvent(
+      privateKey: Self.profilePrivateKey, createdAt: Self.now - 60, kind: 9,
+      tags: [["h", Self.channelID]], content: "hello")
+    URLProtocolStub.handler = { request in
+      Self.response(request, status: 200, data: try JSONEncoder().encode([message]))
+    }
+    let snapshot = try snapshotData([community()])
+    let scope = try XCTUnwrap(BuzzNotificationCacheScope(community: community()))
+    let now = Date(timeIntervalSince1970: TimeInterval(Self.now))
+    for check in 1...4 {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+      let lock = NSLock()
+      var target: BuzzPushNotificationResolver?
+      var checks = 0
+      var fired = false
+      // The cache asks whether the scope is current as the claim reads and
+      // writes it: the wake is cancelled at the `check`th, as an expiry can.
+      let cache = BuzzNotificationCache(
+        directory: root, now: { now },
+        isCurrent: { candidate in
+          lock.lock()
+          var resolver: BuzzPushNotificationResolver?
+          if let current = target {
+            checks += 1
+            if checks == check {
+              resolver = current
+              target = nil
+              fired = true
+            }
+          }
+          lock.unlock()
+          resolver?.cancel()
+          return candidate == scope
+        })
+      let first = makeResolver(communitiesData: snapshot, cacheOverride: cache, now: now)
+      lock.lock()
+      target = first
+      lock.unlock()
+      let result = resolve(first)
+      lock.lock()
+      let didFire = fired
+      target = nil
+      lock.unlock()
+      XCTAssertTrue(didFire, "check \(check)")
+      XCTAssertNil(result, "cancelled at check \(check)")
+      XCTAssertEqual(
+        resolve(makeResolver(communitiesData: snapshot, cacheOverride: cache, now: now))?.body,
+        "hello", "cancelled at check \(check)")
+    }
+  }
+
   /// Without the relay's key, or on a relay that doesn't advertise group
   /// mentions, the wake sends exactly main's one request.
   func testWithoutGroupMentionsTheWakeReadsAsBefore() throws {
