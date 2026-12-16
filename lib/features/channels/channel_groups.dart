@@ -84,6 +84,13 @@ class _GroupReads {
   Set<String> cachedGroupIds = const {};
   bool groupsKnown = false;
 
+  /// Whether the groups have been read, completely, in this session (or since
+  /// the community or identity changed). The first such read is blind to what
+  /// it gains over the saved list: a catch-up that ran before it, with only
+  /// the saved groups, dropped a post that only a group made a mention
+  /// wherever it was (the viewer may have joined a group while offline).
+  bool installedOnce = false;
+
   /// Forgets everything, for another community or identity: nothing counted
   /// or queued for one carries into the next.
   void reset() {
@@ -91,6 +98,7 @@ class _GroupReads {
     cachedGroupIds = const {};
     _unionOf = _unionWith = _union = null;
     groupsKnown = false;
+    installedOnce = false;
     mentionPending.clear();
     mentionRetry.cancel();
     mentionRead = Future.value();
@@ -680,7 +688,8 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // What was judged with until now: the installed groups, and the saved
       // list's.
       final before = _mentionGroups();
-      final blind = !_groups.groupsKnown;
+      final blind = !_groups.installedOnce;
+      final unknown = !_groups.groupsKnown;
       _lifecycleRef
           .read(channelGroupsProvider.notifier)
           .install(fence.scope, read?.groups ?? const {});
@@ -700,6 +709,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       final hadSaved = _groups.cachedGroupIds.isNotEmpty;
       _groups.cachedGroupIds = const {};
       _groups.groupsKnown = true;
+      _groups.installedOnce = true;
       final installed = _mentionGroups();
       // The installed groups may be none, as they were: nothing then tells the
       // kept evidence that the saved groups it was judged with are gone, so
@@ -712,7 +722,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       final channels = state.value;
       // Saved when the groups became known too, though they are none: the
       // next launch then knows that, and is not blind.
-      if (channels != null && (blind || !setEquals(before, installed))) {
+      if (channels != null && (unknown || !setEquals(before, installed))) {
         _saveSnapshot?.call(channels, _hiddenDmIds);
       }
     } catch (error) {

@@ -3673,6 +3673,121 @@ void main() {
     await app.quit();
   });
 
+  // The saved list says the phone was in no group; it joined one while offline,
+  // and someone posted, an hour ago, in a thread it never followed, in a
+  // channel it has not muted, naming the group. The catch-up wins the race
+  // against the read of the groups, judges the reply with the saved list (none),
+  // and drops it: the group that read gains over the saved list is gained
+  // blind, so every channel is read.
+  testWidgets('a group joined while offline is read for in every channel, '
+      'unmuted ones too, when the saved list did not have it', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general', _random: 'random'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: at - 10000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [avery.public], at: at - 9000);
+      },
+    );
+    // Pumps until [condition] holds, up to twenty seconds.
+    Future<void> until(bool Function() condition) async {
+      for (var i = 0; i < 200 && !condition(); i++) {
+        await app.settle(const Duration(milliseconds: 100));
+      }
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    Object? savedGroups() {
+      final key = prefs.getKeys().where(
+        (key) => key.startsWith('buzz.channel-list.v1'),
+      );
+      if (key.isEmpty) return 'no list saved';
+      return (jsonDecode(prefs.getString(key.single)!)
+          as Map<String, dynamic>)['group_ids'];
+    }
+
+    // The list is saved with the groups known to be none.
+    await until(() => savedGroups() is List);
+    expect(savedGroups(), isEmpty);
+    await app.quit();
+    // Joined while offline; a reply naming eng in a thread nobody followed.
+    final root = app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: 'release checklist',
+      createdAt: at - 3700,
+      author: avery,
+      tags: [
+        ['h', _random],
+      ],
+    );
+    app.relay.seed([
+      root,
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng can someone sign off?',
+        createdAt: at - 3600,
+        author: avery,
+        tags: [
+          ['h', _random],
+          ['e', root.id, '', 'root'],
+          ['e', root.id, '', 'reply'],
+          ['g', _eng],
+        ],
+      ),
+    ]);
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: at - 1800);
+    final roster = app.relay.delayQuery(readsGroupRoster);
+    await app.launch();
+    await app.openTab('Messages');
+    await until(
+      () => [
+        for (final query in app.relay.queries) ...query,
+      ].any(readsGroupRoster),
+    );
+    String? random() => app.badges.entries
+        .where((entry) => entry.key.startsWith('random'))
+        .map((entry) => entry.value)
+        .firstOrNull;
+    // The catch-up has run, with the saved list's groups: the root is unread,
+    // and the reply is not a mention.
+    await until(() => random() == 'Unread');
+    expect(random(), 'Unread');
+    roster.complete();
+    await until(() => random() == 'Needs your attention');
+    expect(random(), 'Needs your attention');
+    await app.quit();
+  });
+
   // The app in the background, or offline, reads nothing: the read of a gained
   // group's mentions waits for the foreground.
   testWidgets('a group gained while the app is in the background is read for '
