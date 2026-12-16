@@ -79,8 +79,10 @@ extension _ChannelThreadFollows on ChannelsNotifier {
     });
   }
 
-  /// Records again every kept unread message that names a group, with the
-  /// viewer's current groups. Returns whether any was.
+  /// Judges again every kept unread message that names a group, with the
+  /// viewer's current groups, and keeps one that now mentions the viewer as
+  /// such. Only ever adds: a message already kept stays kept, whatever the
+  /// groups are now. Returns whether any was upgraded.
   bool _rejudgeGroupMentions() {
     final myPk = ref.read(myPubkeyProvider);
     final channels = state.value;
@@ -92,50 +94,13 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       final channel = byId[channelId];
       if (channel == null) continue;
       for (final observed in events.values.toList()) {
+        if (observed.highPriority) continue;
         final event = observed.recapEvent ?? observed.activityEvent;
         if (event == null || readGroupMentionTags(event.tags).isEmpty) continue;
-        events.remove(observed.id);
-        // Kept again only if catch-up would keep it now: a reply outside
-        // the viewer's threads that only a group made a mention goes.
-        if (admitsUnread(event, channelId, isDm: channel.isDm)) {
-          _recordUnreadEvent(channel, event, myPk);
-        }
-        _observedUnreadRevisions.touch(channelId);
-        changed = true;
-      }
-    }
-    // What the unread catch-up read without these groups and did not admit
-    // is admitted now, if the groups make it a mention: judged again from
-    // memory, with no new read. It is unread still, and advances the
-    // channel's latest message like any admitted one.
-    final advanced = <String, Channel>{};
-    final readState = ref.read(readStateProvider);
-    for (final MapEntry(key: channelId, value: skipped)
-        in _groups.skipped.entries.toList()) {
-      final channel = byId[channelId];
-      if (channel == null) continue;
-      final readAt = readState.effectiveTimestamp(
-        channelId,
-        now: currentUnixSeconds(),
-      );
-      for (final event in skipped.values.toList()) {
-        if (event.createdAt <= (readAt ?? -1)) {
-          skipped.remove(event.id);
-        } else if (admitsUnread(event, channelId, isDm: channel.isDm) &&
-            _recordUnreadEvent(channel, event, myPk).recorded) {
-          skipped.remove(event.id);
-          advanced[channelId] = _advanceLastMessageAt(
-            advanced[channelId] ?? channel,
-            event.createdAt,
-          );
+        if (_recordUnreadEvent(channel, event, myPk, upgrade: true).inserted) {
           changed = true;
         }
       }
-    }
-    if (advanced.isNotEmpty) {
-      state = state.whenData(
-        (channels) => [for (final c in channels) advanced[c.id] ?? c],
-      );
     }
     return changed;
   }

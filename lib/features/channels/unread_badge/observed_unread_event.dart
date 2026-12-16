@@ -155,10 +155,18 @@ bool recordObservedUnreadEvent(
   Map<String, Map<String, ObservedUnreadEvent>> eventsByChannel,
   String channelId,
   ObservedUnreadEvent event,
-  int limit,
-) {
+  int limit, {
+  bool upgrade = false,
+}) {
   final eventsById = eventsByChannel.putIfAbsent(channelId, () => {});
-  if (eventsById.containsKey(event.id)) return false;
+  final kept = eventsById[event.id];
+  if (kept != null) {
+    // An event already kept is never dropped; with [upgrade] it is replaced
+    // by a judgment that makes it a mention it was not kept as.
+    if (!upgrade || !event.highPriority || kept.highPriority) return false;
+    eventsById[event.id] = event;
+    return true;
+  }
 
   eventsById[event.id] = event;
   if (eventsById.length <= limit) return true;

@@ -1,5 +1,7 @@
 part of 'channels_provider.dart';
 
+// ignore_for_file: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+
 /// The channel list is the one authority on membership, groups included: it
 /// reads the groups the viewer is in beside its channels, in the same
 /// refresh and under the same fence, so a stale group read never replaces a
@@ -7,20 +9,38 @@ part of 'channels_provider.dart';
 /// enter the channel list, its live `#h` chunks, or its unread, latest
 /// message and huddle reads.
 class _GroupReads {
-  /// A group join or leave notice came in (or may have been missed, while
-  /// disconnected) since the rosters were last read: the next read goes to
-  /// the writer pool.
+  /// A group join or leave notice came in since the rosters were last read:
+  /// the next roster read goes to the writer pool, because a replica can
+  /// still list the old roster. Reads after a reconnect or a reopened
+  /// subscription do not set it: they read a replica.
   bool noticed = false;
+
+  /// A read is queued and has not started, so another trigger needs none.
+  bool queued = false;
+
+  /// Backs off a failed or incomplete group read, which is then read again
+  /// by itself: it never schedules a channel list read.
+  final retry = _Backoff();
 
   /// Whether the last read had a relay that routes group mentions, or null
   /// before the first.
   bool? enabledSeen;
 
-  /// Unread messages that name a group and that the unread catch-up did not
-  /// admit, by channel and message id. Which groups the viewer is in can
-  /// arrive after that read, and then admits them (see
-  /// [_ChannelThreadFollows._rejudgeGroupMentions]).
-  final skipped = <String, Map<String, NostrEvent>>{};
+  /// The newest refresh's fence, which later group reads run under.
+  _ChannelRefreshFence? fence;
+
+  /// Completes once the newest refresh's group read has installed its groups,
+  /// or failed. Judging who a message mentions needs both of the viewer's
+  /// identities, its pubkey and its groups, so the unread catch-up waits for
+  /// this before it reads.
+  Future<void> settled = Future.value();
+
+  /// Completes once the last group read, of any kind, has: later reads wait
+  /// for it, so two never answer out of order.
+  Future<void> latest = Future.value();
+
+  /// The read a refused send started, which the next send waits for.
+  Future<void>? refusalRead;
 }
 
 /// The viewer's groups as one refresh read them. [complete] is false when
@@ -35,22 +55,121 @@ class _GroupsRead {
 /// What the composer asks of the channel list when a send's group tags were
 /// refused.
 extension ChannelGroupsRefresh on ChannelsNotifier {
-  /// Schedules a list read, which reads the viewer's groups' metadata again,
-  /// coalesced with the other reads waiting.
-  void readGroupsAgain() => _noteListChanged();
+  /// Reads the metadata of those of [ids] the viewer is in at once, after
+  /// the relay refused a send naming them. The refusal does not say which
+  /// group is off, so each is read again; the next send waits for this
+  /// ([waitForRefusalRead]), so it never sends a refused tag again.
+  void readGroupsAgain(Set<String> ids) {
+    final read = _afterGroupReads(() => _rereadGroupMetadata(ids));
+    _groups.refusalRead = read;
+    unawaited(
+      read.whenComplete(() {
+        if (identical(_groups.refusalRead, read)) _groups.refusalRead = null;
+      }),
+    );
+  }
+
+  /// Completes once the read a refusal started has installed its groups, or
+  /// failed. At once when none is running.
+  Future<void> waitForRefusalRead() => _groups.refusalRead ?? Future.value();
 }
 
 extension _ChannelGroupReads on ChannelsNotifier {
-  /// Keeps [event], which the unread catch-up did not admit, to judge again
-  /// once the viewer's groups are known, if it names a group.
-  void _retainGroupSkip(String channelId, NostrEvent event) {
-    if (readGroupMentionTags(event.tags).isEmpty) return;
-    final skipped = _groups.skipped.putIfAbsent(channelId, () => {});
-    if (skipped.length < _unreadCatchUpLimit) skipped[event.id] = event;
+  /// Runs [read] once the group reads before it have finished, so two reads
+  /// never answer out of order. [read] never throws out of here.
+  Future<void> _afterGroupReads(Future<void> Function() read) =>
+      _groups.latest = _groups.latest.then((_) async {
+        if (!_lifecycleRef.mounted) return;
+        try {
+          await read();
+        } catch (error) {
+          if (error is! StaleChannelRefresh) {
+            debugPrint('[ChannelsNotifier] group re-read failed: $error');
+          }
+        }
+      });
+
+  /// Reads the metadata of those of [ids] the viewer is in, and installs
+  /// what it finds in place of what the list has. A failed read changes
+  /// nothing.
+  Future<void> _rereadGroupMetadata(Set<String> ids) async {
+    final fence = _groups.fence;
+    final author = _lifecycleRef
+        .read(mentionableGroupsRelayProvider)
+        .value
+        ?.self;
+    final own = ids.where(
+      _lifecycleRef.read(channelGroupsProvider).containsKey,
+    );
+    if (fence == null || author == null || !fence.isCurrent || own.isEmpty) {
+      return;
+    }
+    final metadata = await _readGroupMetadata(
+      _lifecycleRef.read(relaySessionProvider.notifier),
+      own.toSet(),
+      author,
+    );
+    if (metadata == null || !fence.isCurrent) return;
+    final notifier = _lifecycleRef.read(channelGroupsProvider.notifier);
+    notifier.install(fence.scope, {
+      for (final entry in _lifecycleRef.read(channelGroupsProvider).entries)
+        entry.key: ids.contains(entry.key)
+            ? MyGroup(group: metadata[entry.key])
+            : entry.value,
+    });
   }
 
-  /// Reads again when the relay starts (or stops) routing group mentions
-  /// after a list read has already run without (or with) groups.
+  /// Reads the viewer's groups again (rosters, then metadata) and installs
+  /// them, after the group reads before it, under the newest refresh's fence.
+  /// A read already queued covers this one. It never reads the channel list.
+  /// [strong] sends the roster read to the writer pool. With [catchUp] the
+  /// unread catch-up runs again after it.
+  void _readGroupsSoon({bool strong = false, bool catchUp = false}) {
+    if (strong) _groups.noticed = true;
+    if (_groups.queued && !catchUp) return;
+    _groups.queued = true;
+    _afterGroupReads(() async {
+      _groups.queued = false;
+      final fence = _groups.fence;
+      final myPk = _lifecycleRef.read(myPubkeyProvider);
+      if (fence == null || myPk == null || !fence.isCurrent) return;
+      final author = _lifecycleRef
+          .read(mentionableGroupsRelayProvider)
+          .value
+          ?.self;
+      await _installGroupsWhenRead(
+        fence,
+        author,
+        author == null
+            ? Future.value()
+            : _readGroups(
+                fence,
+                _lifecycleRef.read(relaySessionProvider.notifier),
+                myPk,
+                author,
+              ),
+      );
+      if (catchUp) _catchUpAgain(fence);
+    });
+  }
+
+  /// Runs the unread catch-up again, after the one before it, over the
+  /// channels as listed now.
+  void _catchUpAgain(_ChannelRefreshFence fence) {
+    final channels = state.value;
+    if (channels == null || !fence.isCurrent) return;
+    final version = _subscriptionVersion;
+    _unreadCatchUp = _unreadCatchUp.then(
+      (_) => _catchUpUnreadEvents(channels, fence, version),
+    );
+    _notifyUnreadReadinessChanged();
+    unawaited(_unreadCatchUp);
+  }
+
+  /// Reads the groups again when the relay starts (or stops) routing group
+  /// mentions after a list read has already run without (or with) them. The
+  /// channel list is not read again: only the groups, and the unread catch-up
+  /// that judged without them.
   void _listenGroupsEnabled() {
     _lifecycleRef.listen(
       mentionableGroupsRelayProvider.select((info) => info.value?.self != null),
@@ -58,17 +177,26 @@ extension _ChannelGroupReads on ChannelsNotifier {
         if (_groups.enabledSeen == null || enabled == _groups.enabledSeen) {
           return;
         }
-        if (!enabled) _groupNotices.clear();
-        _noteListChanged();
+        _groups.enabledSeen = enabled;
+        final myPk = _lifecycleRef.read(myPubkeyProvider);
+        if (enabled && myPk != null) {
+          unawaited(_subscribeGroupNotices(myPk));
+        } else {
+          _groupNotices.clear();
+        }
+        // What a catch-up that ran before this judged without the groups is
+        // read again, from each channel's read time.
+        if (enabled) _unreadCaughtUpByChannel.clear();
+        _readGroupsSoon(catchUp: enabled);
       },
     );
   }
 
   /// Starts a refresh's group read, beside its channel reads: opens the
   /// group notices and reads the groups, only from a relay that routes group
-  /// mentions. Returns that relay's signing key, null when it routes none,
-  /// and the read.
-  (String?, Future<_GroupsRead?>) _beginGroupRead(
+  /// mentions. The groups install as soon as they are read, never holding the
+  /// channel list back; [_GroupReads.settled] says when.
+  void _beginGroupRead(
     _ChannelRefreshFence fence,
     RelaySessionNotifier session,
     String myPk,
@@ -78,12 +206,22 @@ extension _ChannelGroupReads on ChannelsNotifier {
         .value
         ?.self;
     _groups.enabledSeen = author != null;
+    _groups.fence = fence;
     if (author == null) {
       _groupNotices.clear();
-      return (null, Future.value());
+      _groups.latest = _groups.settled = _installGroupsWhenRead(
+        fence,
+        null,
+        Future.value(),
+      );
+      return;
     }
     unawaited(_subscribeGroupNotices(myPk));
-    return (author, _readGroups(fence, session, myPk, author));
+    _groups.latest = _groups.settled = _installGroupsWhenRead(
+      fence,
+      author,
+      _readGroups(fence, session, myPk, author),
+    );
   }
 
   /// The viewer's groups: rosters naming it, and their metadata. Null when
@@ -97,6 +235,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
   ) async {
     final strong = _groups.noticed;
     _groups.noticed = false;
+    // Whether the notices were opened yet decides if this read must be
+    // checked again when they are.
+    _groupNotices.readTaken = !_groupNotices.ready;
     var read = false;
     try {
       // A group roster read opts in with `#t: ["group"]`: groups are
@@ -126,11 +267,14 @@ extension _ChannelGroupReads on ChannelsNotifier {
         _readGroupMetadata(session, ids, relaySelf),
       );
       read = true;
+      // A group the relay's answer lacks is off. When there is no answer,
+      // nothing is known: a group keeps what it had, and one never read
+      // stays unknown rather than off.
       return _GroupsRead({
         for (final id in ids)
-          id: MyGroup(
-            group: metadata == null ? previous[id]?.group : metadata[id],
-          ),
+          id: metadata == null
+              ? previous[id] ?? const MyGroup(unknown: true)
+              : MyGroup(group: metadata[id]),
       }, complete: metadata != null);
     } catch (error) {
       if (error is! StaleChannelRefresh) {
@@ -179,30 +323,32 @@ extension _ChannelGroupReads on ChannelsNotifier {
     }
   }
 
-  /// Waits for a refresh's group read and installs it, if the refresh is
-  /// still the newest then: a read superseded meanwhile, or one for another
-  /// community or identity, writes nothing. A failed or partial read reads the
-  /// list again.
-  void _installGroupsWhenRead(
+  /// Waits for a group read and installs it, if its refresh is still the
+  /// newest then: a read superseded meanwhile, or one for another community
+  /// or identity, writes nothing. A failed or partial read is read again with
+  /// backoff, the groups alone. Completes once settled, and never throws.
+  Future<void> _installGroupsWhenRead(
     _ChannelRefreshFence fence,
-    (String?, Future<_GroupsRead?>) groupRead,
-  ) {
-    final (author, request) = groupRead;
-    unawaited(() async {
+    String? author,
+    Future<_GroupsRead?> request,
+  ) async {
+    try {
       final read = await request;
       if (!fence.isCurrent) return;
       if (author != null && read == null) {
-        _channelListChanges++;
-        _listReadRetry.schedule(_readListIfChanged);
+        _groups.retry.schedule(_readGroupsSoon);
         return;
       }
       _lifecycleRef
           .read(channelGroupsProvider.notifier)
           .install(fence.scope, read?.groups ?? const {});
       if (author != null && !read!.complete) {
-        _channelListChanges++;
-        _listReadRetry.schedule(_readListIfChanged);
+        _groups.retry.schedule(_readGroupsSoon);
+      } else {
+        _groups.retry.cancel();
       }
-    }());
+    } catch (error) {
+      debugPrint('[ChannelsNotifier] group install failed: $error');
+    }
   }
 }

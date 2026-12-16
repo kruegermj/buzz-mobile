@@ -67,6 +67,7 @@ class FakeRelay {
   Completer<void>? _okHold;
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
+  bool Function(Map<String, dynamic> filter)? _reqHoldMatch;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
   final _queryDelays =
@@ -195,7 +196,11 @@ class FakeRelay {
   /// Holds new REQs until the completer completes, as a relay's access checks
   /// would: they read stored events, start live fan-out and reach EOSE only
   /// once admitted. Events committed meanwhile reach them only through replay.
-  Completer<void> holdReq() => _reqHold = Completer<void>();
+  /// With [match], only the REQs with a filter it accepts are held.
+  Completer<void> holdReq([bool Function(Map<String, dynamic> filter)? match]) {
+    _reqHoldMatch = match;
+    return _reqHold = Completer<void>();
+  }
 
   /// Answers the next HTTP query a filter [match] accepts from the relay's
   /// state as of now, but delivers the answer only once the completer
@@ -287,7 +292,10 @@ class FakeRelay {
         }
 
         final hold = _reqHold;
-        hold == null ? admit() : hold.future.then((_) => admit());
+        final held =
+            hold != null &&
+            (_reqHoldMatch == null || filters.any(_reqHoldMatch!));
+        held ? hold.future.then((_) => admit()) : admit();
       case 'CLOSE':
         closes.add(message[1] as String);
         socket._live.remove(message[1]);

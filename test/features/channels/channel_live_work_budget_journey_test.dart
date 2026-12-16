@@ -173,11 +173,18 @@ void main() {
               has(f, 'authors', relayKeys.public),
         )
         .length;
-    // Every channel list read had its group read with it, and nothing but a
-    // list read made one.
-    expect(groupRosterReads(), listReads());
-    final atStart = (list: listReads(), metadata: metadataReads());
-    expect(atStart.metadata, 1);
+    int strongReads() =>
+        queries().where((f) => f['consistency'] == 'strong').length;
+    // A roster read is a page and the empty page after it: two queries.
+    const read = 2;
+    // A cold start on a relay with the flag reads the channel list once, and
+    // the groups beside it. The group notices open after that read was
+    // taken, so the groups are read once more, from a replica.
+    expect(listReads(), read);
+    expect(groupRosterReads(), 2 * read);
+    expect(metadataReads(), 2);
+    expect(strongReads(), 0);
+    final atStart = (list: listReads(), rosters: groupRosterReads());
 
     // A burst of live group mentions: no group work at all.
     for (var i = 0; i < 20; i++) {
@@ -196,11 +203,12 @@ void main() {
     }
     await app.settle(const Duration(seconds: 12));
     expect(listReads(), atStart.list);
-    expect(groupRosterReads(), atStart.list);
-    expect(metadataReads(), atStart.metadata);
+    expect(groupRosterReads(), atStart.rosters);
+    expect(metadataReads(), 2);
 
     // Five groups joined and left one after another: each notice costs one
-    // list read and so one group roster read and one metadata read.
+    // group read (a roster read from the writer, which a replica may not
+    // have caught up with, and one metadata read) and no channel list read.
     var notices = 0;
     for (final id in joined) {
       setRoster(app.relay, id, [app.relay.pubkey, avery.public]);
@@ -216,13 +224,12 @@ void main() {
       notices++;
       await app.settle(const Duration(seconds: 12));
     }
-    // A roster read is a page and the empty page after it, so a refresh
-    // costs the same number of list reads as it does group roster reads.
-    expect(metadataReads(), atStart.metadata + notices);
-    expect(listReads(), atStart.list * (1 + notices));
-    expect(groupRosterReads(), listReads());
+    expect(listReads(), atStart.list);
+    expect(groupRosterReads(), atStart.rosters + notices * read);
+    expect(strongReads(), notices * read);
+    expect(metadataReads(), 2 + notices);
     // A resume reads the list again with no notice: the groups are read with
-    // it.
+    // it, from a replica.
     for (final state in [
       AppLifecycleState.inactive,
       AppLifecycleState.hidden,
@@ -239,26 +246,26 @@ void main() {
       tester.binding.handleAppLifecycleStateChanged(state);
     }
     await app.settle(const Duration(seconds: 12));
-    expect(metadataReads(), atStart.metadata + notices + 1);
-    expect(groupRosterReads(), atStart.list * (2 + notices));
+    expect(listReads(), atStart.list + read);
+    expect(groupRosterReads(), atStart.rosters + (notices + 1) * read);
+    expect(metadataReads(), 2 + notices + 1);
+    expect(strongReads(), notices * read);
 
-    // A reconnect, with the phone in a group: the roster read goes to the
-    // writer pool, because notices may have been missed in the gap.
-    int strongReads() =>
-        queries().where((f) => f['consistency'] == 'strong').length;
+    // A reconnect, with the phone in a group, reads the list once and the
+    // groups with it, all from a replica: a notice proves the writer has
+    // something a replica may not, a reconnect proves nothing of the kind.
     final before = (
+      lists: listReads(),
       rosters: groupRosterReads(),
       metadata: metadataReads(),
-      queries: app.relay.queries.length,
       strong: strongReads(),
     );
     app.relay.drop();
     await app.settle(const Duration(seconds: 12));
-    // One group roster read (a page and the empty page after it) and one
-    // metadata read: two queries to the writer pool in all.
-    expect(groupRosterReads() - before.rosters, 2);
+    expect(listReads() - before.lists, read);
+    expect(groupRosterReads() - before.rosters, read);
     expect(metadataReads() - before.metadata, 1);
-    expect(strongReads() - before.strong, 2);
+    expect(strongReads() - before.strong, 0);
     final afterReconnect = (
       rosters: groupRosterReads(),
       metadata: metadataReads(),
@@ -269,16 +276,17 @@ void main() {
     expect(groupRosterReads(), afterReconnect.rosters);
     expect(metadataReads(), afterReconnect.metadata);
 
-    // Leaving the last group, a reconnect reads only the (empty) group roster.
+    // Leaving the last group: the notice reads the (now empty) roster from
+    // the writer, and with no group there is no metadata to read.
     setRoster(app.relay, eng, [avery.public]);
+    final listsBeforeLeave = listReads();
+    final metadataBeforeLeave = metadataReads();
     app.relay.deliver(
       notice(app.relay, eng, EventKind.memberRemovedNotification),
     );
     await app.settle(const Duration(seconds: 12));
-    final strongNone = strongReads();
-    app.relay.drop();
-    await app.settle(const Duration(seconds: 12));
-    expect(strongReads() - strongNone, 1);
+    expect(listReads(), listsBeforeLeave);
+    expect(metadataReads(), metadataBeforeLeave);
     await app.quit();
   });
 

@@ -217,6 +217,14 @@ extension _UnreadCatchUp on ChannelsNotifier {
       catchUpChannelIds = channelById.keys.toSet();
       _completeWindows.removeWhere((id, _) => !channelById.containsKey(id));
       _mutedSkips.removeWhere((id, _) => !channelById.containsKey(id));
+      // Who a message mentions depends on the viewer's groups as well as its
+      // pubkey. Live messages are judged as they arrive, with the groups
+      // known then; this read, sent once the groups are, covers them again.
+      await _groups.settled;
+      if (!_lifecycleRef.mounted ||
+          _isCatchUpRetired(fence, subscriptionGeneration)) {
+        return;
+      }
       final myPk = _lifecycleRef.read(myPubkeyProvider);
       if (myPk == null) return;
 
@@ -436,7 +444,6 @@ extension _UnreadCatchUp on ChannelsNotifier {
           mutedChannelIds: mutedChannelIds,
           channelId: channel.id,
         )) {
-          _retainGroupSkip(channelId, event);
           continue;
         }
         if (isQuietAgentMessage(event.tags)) {

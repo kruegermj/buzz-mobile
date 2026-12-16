@@ -245,10 +245,11 @@ class CommunityGroupsNotifier
 /// Reads a provider, as a widget's `ref.read` or a container's `read`.
 typedef ReadProvider = T Function<T>(ProviderListenable<T> provider);
 
-/// Before a send relies on the picked [groupIds], reads the metadata of those
-/// the viewer is not in again: the picker's list is read once per
-/// connection, and the relay refuses a `g` tag for a group turned off since.
-/// The viewer's own groups are kept current by the channel list.
+/// Before a send relies on the picked [groupIds], finishes the read a refusal
+/// started and reads the metadata of those the viewer is not in again: the
+/// picker's list is read once per connection, and the relay refuses a `g` tag
+/// for a group turned off since. The viewer's own groups are kept current by
+/// the channel list.
 Future<void> refreshOutsideGroups(
   ReadProvider read,
   Iterable<String> groupIds,
@@ -257,28 +258,36 @@ Future<void> refreshOutsideGroups(
   // checks decide then.
   if (read(relaySessionProvider).status != SessionStatus.connected) return;
   try {
-    final mine = read(channelGroupsProvider);
-    final outside = {
-      for (final id in groupIds)
-        if (!mine.containsKey(id)) id,
-    };
-    if (outside.isEmpty) return;
-    await read(_communityGroupsProvider.notifier).refreshGroups(outside);
+    await read(channelsProvider.notifier).waitForRefusalRead();
+    await _readOutsideGroups(read, groupIds);
   } catch (error) {
     debugPrint('[CommunityGroups] group refresh failed: $error');
   }
+}
+
+Future<void> _readOutsideGroups(
+  ReadProvider read,
+  Iterable<String> groupIds,
+) async {
+  final mine = read(channelGroupsProvider);
+  final outside = {
+    for (final id in groupIds)
+      if (mine[id]?.unknown ?? true) id,
+  };
+  if (outside.isEmpty) return;
+  await read(_communityGroupsProvider.notifier).refreshGroups(outside);
 }
 
 /// What the relay says when a `g` tag names a group that is not mentionable.
 const groupTagRefusal = 'invalid: g tag must name a mentionable group';
 
 /// After the relay refused a message for its `g` tags, reads the groups it
-/// names again. The refusal does not say which group is off, so none is
-/// dropped on its word: the groups the viewer is not in are read from the
-/// relay (one metadata read, which installs those still mentionable and drops
-/// the rest), and the viewer's own are read by the channel list, which stays
-/// their authority. The sender's next send then keeps the groups still on and
-/// sends the others as text.
+/// names again at once. The refusal does not say which group is off, so none
+/// is dropped on its word: the groups the viewer is in are read through the
+/// channel list, and the rest from the relay (one metadata read, which
+/// installs those still mentionable and drops the rest). The sender's next
+/// send waits for the reads, keeps the groups still on and sends the others
+/// as text.
 void refreshRefusedGroups(
   ReadProvider read,
   Object error,
@@ -287,11 +296,8 @@ void refreshRefusedGroups(
   if (!error.toString().contains(groupTagRefusal)) return;
   try {
     final ids = groupIds.toSet();
-    final mine = read(channelGroupsProvider);
-    if (ids.any(mine.containsKey)) {
-      read(channelsProvider.notifier).readGroupsAgain();
-    }
-    unawaited(refreshOutsideGroups(read, ids));
+    read(channelsProvider.notifier).readGroupsAgain(ids);
+    unawaited(_readOutsideGroups(read, ids));
   } catch (error) {
     debugPrint('[CommunityGroups] refresh after a refusal failed: $error');
   }
@@ -324,19 +330,23 @@ Map<String, MentionableGroup> mentionableGroupsFromEvents(
   };
 }
 
-/// One group the viewer is in: its metadata when it is mentionable (null
-/// when it is not, or the metadata is unknown).
+/// One group the viewer is in: its metadata when it is mentionable. A group
+/// with none is off (not mentionable, or archived) when the relay answered,
+/// and [unknown] when a read of it failed: nothing is known of it then, and it
+/// is never taken for off.
 @immutable
 class MyGroup {
   final MentionableGroup? group;
+  final bool unknown;
 
-  const MyGroup({this.group});
-
-  @override
-  bool operator ==(Object other) => other is MyGroup && other.group == group;
+  const MyGroup({this.group, this.unknown = false});
 
   @override
-  int get hashCode => group.hashCode;
+  bool operator ==(Object other) =>
+      other is MyGroup && other.group == group && other.unknown == unknown;
+
+  @override
+  int get hashCode => Object.hash(group, unknown);
 }
 
 /// The groups the viewer is in, by id. Written only by the channel list's
@@ -383,8 +393,10 @@ final mentionableGroupsProvider =
           .watch(_communityGroupsProvider)
           .whenData(
             (all) => mentionableGroupsById([
+              // A group of the viewer's the list knows nothing of yet is the
+              // community's.
               for (final group in all.values)
-                if (!mine.containsKey(group.id)) group,
+                if (mine[group.id]?.unknown ?? true) group,
               for (final entry in mine.values) ?entry.group,
             ]),
           );

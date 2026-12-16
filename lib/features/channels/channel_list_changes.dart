@@ -61,8 +61,13 @@ extension _ChannelListChanges on ChannelsNotifier {
   }) async {
     if (sub.subscribed) return;
     sub.subscribed = true;
+    sub.ready = false;
+    sub.readTaken = false;
     sub.retry.cancelPending();
     final generation = ++sub.generation;
+    // Group notices change only the groups, which have a read of their own:
+    // none of them costs a channel list read.
+    final groups = identical(sub, _groupNotices);
     var closed = false;
     try {
       final unsubscribe = await _lifecycleRef
@@ -71,12 +76,16 @@ extension _ChannelListChanges on ChannelsNotifier {
             filter,
             (event) {
               if (generation != sub.generation) return;
+              if (groups) {
+                // A notice proves a change a replica may not show yet, so
+                // the roster read goes to the writer.
+                _readGroupsSoon(strong: true);
+                return;
+              }
               _noteListChanged();
               if (event.kind == EventKind.memberAddedNotification) {
                 _recheckRefusedChannel(event.channelId);
               }
-              // A group notice makes the next group read authoritative.
-              if (identical(sub, _groupNotices)) _groups.noticed = true;
             },
             onClosed: (message) {
               if (generation != sub.generation) return;
@@ -100,9 +109,18 @@ extension _ChannelListChanges on ChannelsNotifier {
                 sub.interrupted = true;
               } else if (sub.interrupted) {
                 sub.interrupted = false;
-                sub.reopened = true;
-                _scheduleListRead();
+                // What it missed while down is not replayed.
+                if (groups) {
+                  _readGroupsSoon();
+                } else {
+                  sub.reopened = true;
+                  _scheduleListRead();
+                }
+              } else if (!sub.ready && sub.readTaken && groups) {
+                // Admitted after the roster read was taken: read it again.
+                _readGroupsSoon();
               }
+              if (status == RelaySubscriptionStatus.ready) sub.ready = true;
             },
           );
       if (generation != sub.generation || closed) {
@@ -111,9 +129,13 @@ extension _ChannelListChanges on ChannelsNotifier {
       }
       sub.unsubscribe = unsubscribe;
       if (isRetry) {
-        sub.reopened = true;
         sub.retry.opened();
-        _scheduleListRead();
+        if (groups) {
+          _readGroupsSoon();
+        } else {
+          sub.reopened = true;
+          _scheduleListRead();
+        }
       }
     } catch (error) {
       // A refusal before readiness also throws; onClosed has handled it.
@@ -211,6 +233,10 @@ class _NoticeSubscription {
   bool interrupted = false;
   // Reopened by a retry since the last list read was due.
   bool reopened = false;
+  // The relay has admitted it (its first EOSE came), and whether a read was
+  // taken before it did: a change between the two is in neither.
+  bool ready = false;
+  bool readTaken = false;
   int generation = 0;
   final retry = _Backoff();
 
@@ -229,6 +255,8 @@ class _NoticeSubscription {
     reopened = false;
     interrupted = false;
     refused = false;
+    ready = false;
+    readTaken = false;
     unsubscribe?.call();
     unsubscribe = null;
     subscribed = false;
