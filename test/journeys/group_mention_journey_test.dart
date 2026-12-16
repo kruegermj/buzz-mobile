@@ -2147,6 +2147,7 @@ void main() {
   startWithSlowGroups(
     WidgetTester tester, {
     List<Override> overrides = const [],
+    void Function(AppJourney app, nostr.Keys avery)? alsoBeforeLaunch,
   }) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
@@ -2199,6 +2200,7 @@ void main() {
           ),
         ]);
         slowRoster = app.relay.delayQuery(readsRosters);
+        alsoBeforeLaunch?.call(app, avery);
       },
     );
     final container = ProviderScope.containerOf(
@@ -2283,6 +2285,68 @@ void main() {
     expect(logged.where((line) => line.contains('group read failed')), isEmpty);
     await app.quit();
   });
+
+  // The Inbox's first read starts while the phone's groups are unknown, and
+  // answers after a newer read, begun once the groups install, has found a
+  // post that mentions eng alone in a channel the phone is not in. The older
+  // answer is the older read: it must not replace what the newer one found.
+  for (final reconnect in [false, true]) {
+    testWidgets('a slow first read of Activity does not erase a group mention '
+        'that a read begun after the groups installed has found'
+        '${reconnect ? ', across a reconnect' : ''}', (tester) async {
+      late final Completer<void> firstRead;
+      final run = await startWithSlowGroups(
+        tester,
+        alsoBeforeLaunch: (app, avery) {
+          app.relay.seed([
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: '@eng demo is at four',
+              createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 - 100,
+              author: avery,
+              tags: [
+                ['h', _launch],
+                ['g', _eng],
+              ],
+            ),
+          ]);
+          firstRead = app.relay.delayQuery(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(40002) == true &&
+                filter['#p'] != null,
+          );
+        },
+      );
+      final app = run.app;
+      bool shows() =>
+          run.container
+              .read(activityProvider)
+              .value
+              ?.mentions
+              .any((item) => item.content.contains('demo is at four')) ??
+          false;
+      expect(run.container.read(channelGroupsProvider), isEmpty);
+      // The groups install; the read that follows finds the post.
+      run.slowRoster.complete();
+      await app.settle(const Duration(seconds: 3));
+      expect(
+        run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+        'eng',
+      );
+      expect(shows(), isTrue);
+      if (reconnect) {
+        app.relay.drop();
+        await app.settle(const Duration(seconds: 10));
+        expect(app.relay.sockets.length, greaterThan(1), reason: 'reconnected');
+        expect(shows(), isTrue);
+      }
+      // The first read answers, from before the groups: it has no such post.
+      firstRead.complete();
+      await app.settle(const Duration(seconds: 2));
+      expect(shows(), isTrue);
+      await app.quit();
+    });
+  }
 
   testWidgets('a join that lands between the read of the phone’s groups and '
       'the relay admitting the group notices is read once they open', (

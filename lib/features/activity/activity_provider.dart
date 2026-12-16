@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:math' show min;
+import 'dart:math' show max, min;
 
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -91,6 +91,11 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   // periodic one publishes only a feed that differs from the one shown.
   bool _refreshPublishes = false;
   int _subscriptionGeneration = 0;
+  // Reads are numbered as they start; one publishes only if no read that
+  // started after it has published, so a slow older answer never replaces
+  // what a newer one found.
+  int _feedReads = 0;
+  int _feedPublished = 0;
   // Per-hidden-channel resurface coalescing. Presence of a key means an attempt
   // is in flight; the entry records the owning subscription generation and
   // whether a follower event arrived while it was running, so a failed reopen
@@ -158,10 +163,19 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       _clearLiveSubscriptions();
     });
 
+    final read = ++_feedReads;
     final response = await _fetch();
     if (sessionState.status == SessionStatus.connected &&
         generation == _subscriptionGeneration) {
       unawaited(_subscribeLive(generation));
+    }
+    // A refresh that began after this read may have published already.
+    if (generation == _subscriptionGeneration && read < _feedPublished) {
+      final newer = state.asData?.value;
+      if (newer != null) return newer;
+    }
+    if (generation == _subscriptionGeneration) {
+      _feedPublished = max(_feedPublished, read);
     }
     return response;
   }
@@ -686,10 +700,13 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         final publishes = _refreshPublishes;
         _refreshPublishes = false;
         try {
+          final read = ++_feedReads;
           final next = await _fetch();
           if (generation != _subscriptionGeneration) return;
           final shown = state.asData?.value;
-          if (publishes || shown == null || !_sameFeed(shown, next)) {
+          if (read > _feedPublished &&
+              (publishes || shown == null || !_sameFeed(shown, next))) {
+            _feedPublished = read;
             state = AsyncData(next);
           }
         } catch (error) {
