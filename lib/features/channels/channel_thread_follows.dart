@@ -94,11 +94,18 @@ extension _ChannelThreadFollows on ChannelsNotifier {
         in _observedUnreadEventsByChannel.entries.toList()) {
       final channel = byId[channelId];
       if (channel == null) continue;
+      var holdsGroupEvent = false;
       for (final observed in events.values.toList()) {
         final event = observed.recapEvent ?? observed.activityEvent;
         if (event == null || readGroupMentionTags(event.tags).isEmpty) continue;
+        holdsGroupEvent = true;
         _recordUnreadEvent(channel, event, myPk, rejudge: true);
       }
+      // Recording stamps a channel only when the kept entry changes, and a
+      // DM's never does (it is always high priority), yet what counts of it
+      // can still change; readers keyed on the revision, like Updates' cached
+      // window, would keep the old answer.
+      if (holdsGroupEvent) _observedUnreadRevisions.touch(channelId);
     }
   }
 
