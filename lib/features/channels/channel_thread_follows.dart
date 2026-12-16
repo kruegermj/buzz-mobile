@@ -2,6 +2,11 @@
 // ignore_for_file: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
 part of 'channels_provider.dart';
 
+/// The page size, and the most pages, of the read of an entered group's
+/// mentions.
+const _enteredMentionsPage = 50;
+const _enteredMentionPages = 6;
+
 /// Synced thread follow choices in unread admission and re-evaluation.
 extension _ChannelThreadFollows on ChannelsNotifier {
   Set<String> _followedRootIds() =>
@@ -76,7 +81,95 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       _rejudgeGroupMentions();
       // Admission reads the groups too (see [_admittedObserved]).
       state = state.whenData((channels) => List<Channel>.of(channels));
+      // Catch-up skipped what a new group now admits (a reply outside the
+      // viewer's threads, a muted channel's mention), as for a widened
+      // follow, but only in the channels that hold such a mention.
+      final entered = {
+        for (final MapEntry(:key, :value) in next.entries)
+          if (!previous.containsKey(key)) key: value,
+      };
+      if (entered.isNotEmpty) unawaited(_catchUpEnteredGroups(entered));
     });
+  }
+
+  /// Reads the mentions of the groups the viewer just entered, from when it
+  /// joined them (the same read Activity makes), and has only the channels
+  /// holding one catch up again, as for a widened follow. Nothing else is
+  /// touched, and nothing runs when the groups did not change, as on a
+  /// reconnect. A failed read, or one too long to read through, has every
+  /// channel catch up again.
+  Future<void> _catchUpEnteredGroups(GroupMentionScope entered) async {
+    final myPk = ref.read(myPubkeyProvider);
+    if (myPk == null) return;
+    final since = entered.values.contains(null)
+        ? null
+        : entered.values.whereType<int>().reduce(min);
+    Set<String>? channelIds;
+    try {
+      final events = await _readEnteredGroupMentions(
+        NostrFilter(
+          kinds: groupMentionKinds,
+          tags: {'#g': entered.keys.toList()..sort()},
+          since: since,
+          limit: _enteredMentionsPage,
+        ),
+      );
+      if (events != null) {
+        final groups = ref.read(myMentionableGroupsProvider);
+        channelIds = {
+          for (final event in events)
+            if (tagsAddress(
+              event.tags,
+              myPk,
+              groups: groups,
+              createdAt: event.createdAt,
+            ))
+              ?event.channelId,
+        };
+      }
+    } catch (error) {
+      debugPrint('[ChannelsNotifier] group mention catch-up failed: $error');
+    }
+    if (!ref.mounted) return;
+    if (channelIds == null) {
+      _unreadCaughtUpByChannel.clear();
+    } else if (channelIds.isEmpty) {
+      return;
+    } else {
+      channelIds.forEach(_unreadCaughtUpByChannel.remove);
+    }
+    unawaited(_refreshInBackground(queueIfBusy: true));
+  }
+
+  /// Every event [filter] matches, a page at a time and newest first, or null
+  /// when there are more than a few pages of them.
+  Future<List<NostrEvent>?> _readEnteredGroupMentions(
+    NostrFilter filter,
+  ) async {
+    final session = ref.read(relaySessionProvider.notifier);
+    final events = <NostrEvent>[];
+    var page = filter;
+    for (var pages = 0; pages < _enteredMentionPages; pages++) {
+      final fetched = await session.fetchHistory(page);
+      events.addAll(fetched);
+      if (fetched.length < _enteredMentionsPage) return events;
+      // The oldest row, and among those with its time the highest id: the
+      // cursor for the page after it.
+      final last = fetched.reduce(
+        (a, b) => a.createdAt != b.createdAt
+            ? (a.createdAt < b.createdAt ? a : b)
+            : (a.id.compareTo(b.id) >= 0 ? a : b),
+      );
+      page = NostrFilter(
+        kinds: filter.kinds,
+        tags: filter.tags,
+        since: filter.since,
+        limit: filter.limit,
+        until: last.createdAt,
+        extensions: {'before_id': last.id},
+      );
+    }
+    return null;
   }
 
   /// Judges again every kept unread message that names a group, with the
@@ -116,8 +209,7 @@ extension _ChannelThreadFollows on ChannelsNotifier {
   GroupMentionScope _mentionGroups() {
     final installed = ref.read(myMentionableGroupsProvider);
     final cached = _groups.cachedGroupIds;
-    if (cached.isEmpty) return installed;
-    return installed.isEmpty ? cached : _groups.union(installed, cached);
+    return _groups.scope(installed, cached);
   }
 
   static String _mutedChannelKey(ChannelMutesState mutes) =>
@@ -395,18 +487,19 @@ typedef _UnreadAdmissionRules = ({
 
 /// Numbers the admission rules by value: the number changes only when the
 /// reader, the muted chats, the followed or unfollowed threads or the
-/// viewer's groups change, not whenever their providers rebuild (a read mark
+/// viewer's groups (with their join times, which are part of what a group
+/// mention addresses) change, not whenever their providers rebuild (a read mark
 /// rebuilds thread follows).
 class _AdmissionVersion {
   int _version = 0;
-  (String?, Set<String>, Set<String>, Set<String>, Set<String>)? _last;
+  (String?, Set<String>, Set<String>, Set<String>, GroupMentionScope)? _last;
 
   int of(
     String? myPk,
     Set<String> muted,
     Set<String> followed,
     Set<String> unfollowed,
-    Set<String> groups,
+    GroupMentionScope groups,
   ) {
     final last = _last;
     if (last == null ||
@@ -414,7 +507,7 @@ class _AdmissionVersion {
         !setEquals(last.$2, muted) ||
         !setEquals(last.$3, followed) ||
         !setEquals(last.$4, unfollowed) ||
-        !setEquals(last.$5, groups)) {
+        !mapEquals(last.$5, groups)) {
       _version++;
     }
     // Kept even when equal, so the next read with these same sets stops at

@@ -514,6 +514,7 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     _liveFence = null;
     _clearRetainedLiveChunks();
     _clearChannelListNotices();
+    _clearGroupEdits();
     _subscriptionRelayBaseUrl = null;
     _cancelListRead();
   }

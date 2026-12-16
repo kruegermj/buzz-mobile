@@ -16,6 +16,10 @@ import '../../../shared/verified_profiles/verified_profile_directory.dart';
 /// The NIP-11 extension a relay advertises when it routes `g` mentions.
 const mentionableGroupsExtension = 'buzz-mentionable-groups';
 
+/// User-visible channel content that can mention a group: the kinds the
+/// relay validates group mentions on.
+const groupMentionKinds = [9, 40002, 45001, 45003];
+
 /// The most groups one read lists. A community with more lists the newest.
 const maxMentionableGroups = 1000;
 
@@ -122,6 +126,35 @@ final mentionableGroupsRelayProvider = Provider<AsyncValue<RelayInformation?>>((
   if (info == null) return const AsyncLoading();
   return AsyncData(
     info.extensions.contains(mentionableGroupsExtension) ? info : null,
+  );
+});
+
+/// The NIP-11 extension a relay advertises when a live subscription can
+/// follow mentions from channels the viewer isn't in (NIP-LM).
+const liveMentionsExtension = 'buzz-live-mentions';
+
+/// The `#t` value that opts a REQ in to live mentions (NIP-LM).
+const liveMentionsMarker = 'buzz:mentions';
+
+/// How the relay follows group mentions live (NIP-LM with `#g`): how many
+/// group ids each subscription may name, and how many such subscriptions a
+/// connection may hold. A `#g` subscription lists the group-mention kinds,
+/// not the descriptor's `kinds`, which are for `#p`. Null when it doesn't: it must
+/// advertise both `buzz-live-mentions` and `buzz-mentionable-groups`, with a
+/// `max_g_values`.
+typedef LiveGroupMentions = ({int maxGroups, int maxSubscriptions});
+
+final liveGroupMentionsProvider = Provider<LiveGroupMentions?>((ref) {
+  final info = ref.watch(mentionableGroupsRelayProvider).value;
+  final maxGroups = info?.liveMentionsMaxGroups;
+  if (info == null ||
+      maxGroups == null ||
+      !info.extensions.contains(liveMentionsExtension)) {
+    return null;
+  }
+  return (
+    maxGroups: maxGroups,
+    maxSubscriptions: info.liveMentionsMaxSubscriptions ?? 1,
   );
 });
 
@@ -353,20 +386,25 @@ Map<String, MentionableGroup> mentionableGroupsFromEvents(
 /// One group the viewer is in: its metadata when it is mentionable. A group
 /// with none is off (not mentionable, or archived) when the relay answered,
 /// and [unknown] when a read of it failed: nothing is known of it then, and it
-/// is never taken for off.
+/// is never taken for off. [joinedAt] is the time in Unix seconds the viewer
+/// joined it (null when no kind:44100 notice says).
 @immutable
 class MyGroup {
   final MentionableGroup? group;
   final bool unknown;
+  final int? joinedAt;
 
-  const MyGroup({this.group, this.unknown = false});
+  const MyGroup({this.group, this.unknown = false, this.joinedAt});
 
   @override
   bool operator ==(Object other) =>
-      other is MyGroup && other.group == group && other.unknown == unknown;
+      other is MyGroup &&
+      other.group == group &&
+      other.unknown == unknown &&
+      other.joinedAt == joinedAt;
 
   @override
-  int get hashCode => Object.hash(group, unknown);
+  int get hashCode => Object.hash(group, unknown, joinedAt);
 }
 
 /// The groups the viewer is in, by id. Written only by the channel list's
@@ -440,15 +478,15 @@ class _ScopeMemo {
 }
 
 /// The viewer's mentionable groups: the groups it is in whose `g` mentions
-/// address it. The same set until it changes.
+/// address it, each with its join time. The same map until either changes.
 final myMentionableGroupsProvider = Provider<GroupMentionScope>((ref) {
   final memo = ref.watch(_scopeMemoProvider);
-  final next = <String>{
+  final next = <String, int?>{
     for (final MapEntry(:key, :value)
         in ref.watch(channelGroupsProvider).entries)
-      if (value.group != null) key,
+      if (value.group != null) key: value.joinedAt,
   };
-  if (!setEquals(memo.value, next)) memo.value = next;
+  if (!mapEquals(memo.value, next)) memo.value = next;
   return memo.value;
 });
 

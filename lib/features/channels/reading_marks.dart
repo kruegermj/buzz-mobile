@@ -1,4 +1,5 @@
 import 'huddle_timeline.dart';
+
 import 'dart:async';
 
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -76,7 +77,12 @@ Map<String, int> readingMarks({
       isReply: message.parentId != null || _isBroadcast(message),
       highPriority:
           self == null ||
-          isHighPriorityEvent(message.tags, self, groups: mentionGroups),
+          isHighPriorityEvent(
+            message.tags,
+            self,
+            groups: mentionGroups,
+            createdAt: message.createdAt,
+          ),
     );
     final readAt = maxReadAt([
       markerOf(contextId),

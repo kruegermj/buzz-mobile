@@ -23,7 +23,14 @@ final observedActivityItemsProvider = Provider<List<FeedItem>>((ref) {
         channelId: event.channelId,
         channelName: '',
         tags: event.tags,
-        category: myPk != null && tagsAddress(event.tags, myPk, groups: groups)
+        category:
+            myPk != null &&
+                tagsAddress(
+                  event.tags,
+                  myPk,
+                  groups: groups,
+                  createdAt: event.createdAt,
+                )
             ? 'mention'
             : 'activity',
       ),
@@ -72,7 +79,12 @@ final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
           myPk != null &&
           feedMentionKinds.contains(item.kind) &&
           item.pubkey.toLowerCase() != myPk.toLowerCase() &&
-          tagsAddress(item.tags, myPk, groups: groups)
+          tagsAddress(
+            item.tags,
+            myPk,
+            groups: groups,
+            createdAt: item.createdAt,
+          )
       ? FeedItem(
           id: item.id,
           kind: item.kind,

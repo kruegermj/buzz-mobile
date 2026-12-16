@@ -70,6 +70,8 @@ class FakeRelay {
   Completer<void>? _okHold;
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
+  final _replicaLag = <String>{};
+  final _replicaOnly = <String>{};
   bool Function(Map<String, dynamic> filter)? _reqHoldMatch;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
@@ -189,6 +191,28 @@ class FakeRelay {
   /// neither stored nor fanned out.
   void rejectNext(String message, {bool Function(NostrEvent)? match}) =>
       _rejections.add((match: match ?? (_) => true, message: message));
+
+  /// Replicas have not replayed [events] yet: a WebSocket REQ or an HTTP query
+  /// without `consistency: strong` does not see them; a strong query, which
+  /// reads the writer pool, does.
+  void lagReplicas(Iterable<NostrEvent> events) =>
+      _replicaLag.addAll(events.map((event) => event.id));
+
+  /// The replicas have caught up with everything.
+  void catchUpReplicas() {
+    _replicaLag.clear();
+    _replicaOnly.clear();
+  }
+
+  /// [events] are what the replicas still hold of something the writer has
+  /// replaced or deleted: only reads that don't ask for strong consistency
+  /// see them.
+  void staleOnReplicas(Iterable<NostrEvent> events) {
+    for (final event in events) {
+      _replicaOnly.add(event.id);
+      if (!stored.contains(event)) stored.add(event);
+    }
+  }
 
   /// Withholds OK for accepted events until the completer completes.
   Completer<void> holdOk() => _okHold = Completer<void>();
@@ -384,8 +408,17 @@ class FakeRelay {
       final limit = filter['limit'] as int?;
       // Buzz offset pagination: `page` N (from 1) skips N-1 pages of `limit`.
       final page = filter['page'] as int?;
+      final strong = filter['consistency'] == 'strong';
       final matches =
-          (from ?? stored).where((e) => _matches(filter, e)).toList()
+          (from ?? stored)
+              .where(
+                (e) =>
+                    _matches(filter, e) &&
+                    (strong
+                        ? !_replicaOnly.contains(e.id)
+                        : !_replicaLag.contains(e.id)),
+              )
+              .toList()
             ..sort(_newestFirst);
       final skipped = page == null || limit == null
           ? matches
@@ -440,7 +473,13 @@ class FakeRelay {
     for (final MapEntry(:key, :value) in filter.entries) {
       if (!key.startsWith('#')) continue;
       final name = key.substring(1);
-      final wanted = (value as List).cast<String>();
+      // The live-mentions opt-in (NIP-LM) is removed before matching:
+      // events don't carry it.
+      final wanted = [
+        for (final value in (value as List).cast<String>())
+          if (!(name == 't' && value == 'buzz:mentions')) value,
+      ];
+      if (wanted.isEmpty) continue;
       if (!event.tags.any(
         (tag) => tag.length > 1 && tag[0] == name && wanted.contains(tag[1]),
       )) {
@@ -581,7 +620,15 @@ class FakeRelay {
         : filters.length == 1 && filters.single['resolve_thread_roots'] == true
         ? _threadRoots(filters.single)
         : _query(
-            filters,
+            [
+              // Only a WebSocket REQ understands the live-mentions marker
+              // (NIP-LM); over HTTP it is an ordinary `#t` that matches
+              // nothing.
+              for (final filter in filters)
+                if (!((filter['#t'] as List?)?.contains('buzz:mentions') ??
+                    false))
+                  filter,
+            ],
             from: filters.any((f) => f['consistency'] == 'strong')
                 ? null
                 : _replica,
@@ -804,8 +851,9 @@ const _filterKeys = {
   'limit',
   'before_id',
   'page',
-  // `strong` reads the writer pool; the fake answers it from its one store, and
-  // a lagging replica only when a test asks (see `lagReplica`).
+  // `strong` reads the writer pool; the fake answers it from its one store,
+  // and a lagging replica only when a test asks (see `lagReplica`). Events
+  // marked with [lagReplicas] are hidden from reads that don't ask for it.
   'consistency',
 };
 const _windowKeys = {

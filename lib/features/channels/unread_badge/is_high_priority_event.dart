@@ -8,4 +8,5 @@ bool isHighPriorityEvent(
   List<List<String>> tags,
   String currentPubkey, {
   GroupMentionScope groups = const {},
-}) => tagsAddress(tags, currentPubkey, groups: groups);
+  int? createdAt,
+}) => tagsAddress(tags, currentPubkey, groups: groups, createdAt: createdAt);

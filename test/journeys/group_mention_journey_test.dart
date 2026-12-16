@@ -3400,136 +3400,154 @@ void main() {
   // The Inbox's Summary keeps what it showed of a channel until that
   // channel's unread state changes. A muted DM is always high priority, so
   // leaving the group changes what counts of its message without changing the
-  // kept entry: the card must still go, and come back with the group.
-  testWidgets('a muted DM’s group-mention card leaves the Inbox’s Summary when '
-      'the phone leaves the group, and returns when it rejoins', (
-    tester,
-  ) async {
-    final relayKeys = nostr.Keys.generate();
-    final avery = nostr.Keys.generate();
-    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final app = await AppJourney.start(
-      tester,
-      channels: {_general: 'general'},
-      overrides: [
-        channelMutesProvider.overrideWith(() => _Muted({_dmChat})),
-        relayDocumentOverride(
-          () => Future.value(
-            RelayInformation(
-              self: relayKeys.public,
-              extensions: const {'buzz-mentionable-groups'},
+  // kept entry: the card must still go, and a message after the rejoin brings
+  // it back.
+  testWidgets(
+    'a muted DM’s group-mention card leaves the Inbox’s Summary when '
+    'the phone leaves the group, and returns with a message after it rejoins',
+    (tester) async {
+      final relayKeys = nostr.Keys.generate();
+      final avery = nostr.Keys.generate();
+      var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final app = await AppJourney.start(
+        tester,
+        channels: {_general: 'general'},
+        overrides: [
+          channelMutesProvider.overrideWith(() => _Muted({_dmChat})),
+          relayDocumentOverride(
+            () => Future.value(
+              RelayInformation(
+                self: relayKeys.public,
+                extensions: const {'buzz-mentionable-groups'},
+              ),
             ),
           ),
+        ],
+        beforeLaunch: (app) {
+          final members = [
+            ['p', app.relay.pubkey],
+            ['p', avery.public],
+          ];
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              tags: [
+                ['d', _dmChat],
+                ['t', 'dm'],
+                ['name', 'Private chat'],
+                ['private'],
+                ...members,
+              ],
+            ),
+            app.relay.sign(
+              kind: 39002,
+              tags: [
+                ['d', _dmChat],
+                ...members,
+              ],
+            ),
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: clock - 1000,
+              tags: [
+                ['d', _eng],
+                ['name', 'eng'],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', 'eng'],
+                ['mentionable'],
+              ],
+            ),
+          ]);
+          _setRoster(app.relay, relayKeys, _eng, [
+            app.relay.pubkey,
+            avery.public,
+          ], at: clock);
+        },
+      );
+      await app.openTab('Messages');
+      await app.settle(const Duration(seconds: 12));
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng standup moved',
+          createdAt: ++clock,
+          author: avery,
+          tags: [
+            ['h', _dmChat],
+            ['g', _eng],
+          ],
         ),
-      ],
-      beforeLaunch: (app) {
-        final members = [
-          ['p', app.relay.pubkey],
-          ['p', avery.public],
-        ];
-        app.relay.seed([
-          app.relay.sign(
-            kind: 39000,
-            tags: [
-              ['d', _dmChat],
-              ['t', 'dm'],
-              ['name', 'Private chat'],
-              ['private'],
-              ...members,
-            ],
-          ),
-          app.relay.sign(
-            kind: 39002,
-            tags: [
-              ['d', _dmChat],
-              ...members,
-            ],
-          ),
-          app.relay.sign(
-            kind: 39000,
-            author: relayKeys,
-            createdAt: clock - 1000,
-            tags: [
-              ['d', _eng],
-              ['name', 'eng'],
-              ['t', 'group'],
-              ['t', 'mentionable'],
-              ['handle', 'eng'],
-              ['mentionable'],
-            ],
-          ),
-        ]);
-        _setRoster(app.relay, relayKeys, _eng, [
-          app.relay.pubkey,
-          avery.public,
-        ], at: clock);
-      },
-    );
-    await app.openTab('Messages');
-    await app.settle(const Duration(seconds: 12));
-    app.relay.deliver(
-      app.relay.sign(
-        kind: EventKind.streamMessage,
-        content: '@eng standup moved',
-        createdAt: ++clock,
-        author: avery,
-        tags: [
-          ['h', _dmChat],
-          ['g', _eng],
-        ],
-      ),
-    );
-    await app.settle();
-    // The Summary is open and showing the card before anything changes.
-    await app.openTab('Activity');
-    await app.tapText('Updates');
-    Future<void> until(bool Function() condition) async {
-      for (var i = 0; i < 40 && !condition(); i++) {
-        await app.settle(const Duration(milliseconds: 250));
+      );
+      await app.settle();
+      // The Summary is open and showing the card before anything changes.
+      await app.openTab('Activity');
+      await app.tapText('Updates');
+      Future<void> until(bool Function() condition) async {
+        for (var i = 0; i < 40 && !condition(); i++) {
+          await app.settle(const Duration(milliseconds: 250));
+        }
       }
-    }
 
-    bool card() => app.sees('standup moved');
-    await until(card);
-    expect(card(), isTrue, reason: app.screen.join(' | '));
+      bool card() => app.sees('standup moved');
+      await until(card);
+      expect(card(), isTrue, reason: app.screen.join(' | '));
 
-    _setRoster(app.relay, relayKeys, _eng, [avery.public], at: ++clock);
-    app.relay.deliver(
-      app.relay.sign(
-        kind: EventKind.memberRemovedNotification,
-        createdAt: ++clock,
-        author: relayKeys,
-        tags: [
-          ['p', app.relay.pubkey],
-          ['h', _eng],
-          ['t', 'group'],
-        ],
-      ),
-    );
-    await app.settle(_listReads);
-    expect(card(), isFalse, reason: app.screen.join(' | '));
+      _setRoster(app.relay, relayKeys, _eng, [avery.public], at: ++clock);
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.memberRemovedNotification,
+          createdAt: ++clock,
+          author: relayKeys,
+          tags: [
+            ['p', app.relay.pubkey],
+            ['h', _eng],
+            ['t', 'group'],
+          ],
+        ),
+      );
+      await app.settle(_listReads);
+      expect(card(), isFalse, reason: app.screen.join(' | '));
 
-    _setRoster(app.relay, relayKeys, _eng, [
-      app.relay.pubkey,
-      avery.public,
-    ], at: ++clock);
-    app.relay.deliver(
-      app.relay.sign(
-        kind: EventKind.memberAddedNotification,
-        createdAt: ++clock,
-        author: relayKeys,
-        tags: [
-          ['p', app.relay.pubkey],
-          ['h', _eng],
-          ['t', 'group'],
-        ],
-      ),
-    );
-    await app.settle(_listReads);
-    await until(card);
-    expect(card(), isTrue, reason: app.screen.join(' | '));
-    await app.quit();
-  });
+      _setRoster(app.relay, relayKeys, _eng, [
+        app.relay.pubkey,
+        avery.public,
+      ], at: ++clock);
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.memberAddedNotification,
+          createdAt: ++clock,
+          author: relayKeys,
+          tags: [
+            ['p', app.relay.pubkey],
+            ['h', _eng],
+            ['t', 'group'],
+          ],
+        ),
+      );
+      await app.settle(_listReads);
+      // The join time moved past the message, so it no longer addresses the
+      // phone; a message after the rejoin does.
+      expect(card(), isFalse, reason: app.screen.join(' | '));
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng standup moved again',
+          createdAt: ++clock,
+          author: avery,
+          tags: [
+            ['h', _dmChat],
+            ['g', _eng],
+          ],
+        ),
+      );
+      await app.settle();
+      await until(card);
+      expect(card(), isTrue, reason: app.screen.join(' | '));
+      await app.quit();
+    },
+  );
 
   // A failed read of the phone's groups is read again by itself, and the
   // groups install.

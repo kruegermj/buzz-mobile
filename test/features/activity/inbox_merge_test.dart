@@ -5,6 +5,7 @@ import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart
 import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/shared/activity/feed_item.dart';
+import 'package:buzz/shared/mentions/mention_tags.dart' show GroupMentionScope;
 import 'package:buzz/shared/relay/relay_provider.dart';
 import 'package:buzz/shared/theme/theme_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -54,7 +55,7 @@ void main() {
   Future<List<InboxItem>> inbox({
     String? observed,
     required String fed,
-    Set<String> groups = const {groupId},
+    GroupMentionScope groups = const {groupId: null},
     FeedItem? feedItem,
   }) async {
     SharedPreferences.setMockInitialValues({});
@@ -101,7 +102,7 @@ void main() {
     final tie = await inbox(
       observed: 'activity',
       fed: 'activity',
-      groups: const {},
+      groups: const <String, int?>{},
     );
     expect(tie.single.item.category, 'activity');
   });
@@ -117,7 +118,7 @@ void main() {
     });
 
     test('stays activity when the group is not the viewer\'s', () async {
-      final rows = await inbox(fed: 'activity', groups: const {});
+      final rows = await inbox(fed: 'activity', groups: const <String, int?>{});
       expect(rows.single.item.category, 'activity');
     });
 

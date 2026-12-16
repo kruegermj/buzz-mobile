@@ -49,6 +49,7 @@ void main() {
       container.listen(relaySessionProvider, (_, _) {});
       container.listen(mentionableGroupsRelayProvider, (_, _) {});
       container.listen(mentionableGroupsEnabledProvider, (_, _) {});
+      container.listen(liveGroupMentionsProvider, (_, _) {});
       async.elapse(const Duration(seconds: 2));
 
       expect(

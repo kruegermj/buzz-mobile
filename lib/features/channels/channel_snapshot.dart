@@ -86,7 +86,7 @@ extension _ChannelSnapshots on ChannelsNotifier {
         ],
         hiddenDmIds: hiddenDmIds,
         verifiedHuddleIds: Set.of(_verifiedHuddleIds),
-        groupIds: _groups.groupsKnown ? _mentionGroups() : null,
+        groupIds: _groups.groupsKnown ? _mentionGroups().keys.toSet() : null,
       );
       unawaited(
         storage
