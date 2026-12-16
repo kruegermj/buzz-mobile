@@ -81,7 +81,9 @@ extension ChannelGroupsRefresh on ChannelsNotifier {
   /// ([waitForRefusalRead]), so it never sends a refused tag again.
   void readGroupsAgain(Set<String> ids) {
     final fence = _groups.fence;
-    final read = _afterGroupReads(() => _rereadGroupMetadata(fence, ids));
+    final read = _afterGroupReads(
+      () => _rereadGroupMetadata(fence, ids),
+    ).then((_) => _untilReadUnderCurrentFence(fence));
     _groups.refusalRead = read;
     unawaited(
       read.whenComplete(() {
@@ -90,8 +92,10 @@ extension ChannelGroupsRefresh on ChannelsNotifier {
     );
   }
 
-  /// Completes once the read a refusal started has installed its groups, or
-  /// failed. At once when none is running.
+  /// Completes once the groups have been read again after a refusal: by the
+  /// read it started, or, when a channel refresh replaced that one and so
+  /// dropped its answer, by the refresh's own group read (and so on, if that
+  /// is replaced too). At once when none is running.
   Future<void> waitForRefusalRead() => _groups.refusalRead ?? Future.value();
 }
 
@@ -109,6 +113,19 @@ extension _ChannelGroupReads on ChannelsNotifier {
           }
         }
       });
+
+  /// Waits out the group reads of the refreshes that came after [fence]: a
+  /// read under a fence that is no longer the newest installs nothing, so its
+  /// answer is the newest refresh's read of every group.
+  Future<void> _untilReadUnderCurrentFence(_ChannelRefreshFence? fence) async {
+    var waited = fence;
+    while (waited != null && !waited.isCurrent && _lifecycleRef.mounted) {
+      final newest = _groups.fence;
+      if (identical(newest, waited)) return;
+      waited = newest;
+      await _groups.latest;
+    }
+  }
 
   /// Reads the metadata of those of [ids] the viewer is in, and installs
   /// what it finds in place of what the list has. A failed read changes

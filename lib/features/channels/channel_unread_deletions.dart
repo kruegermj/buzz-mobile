@@ -39,6 +39,7 @@ extension _UnreadDeletions on ChannelsNotifier {
       }
       if (observed == null || observed.isEmpty) {
         _observedUnreadEventsByChannel.remove(id);
+        _groups.observedNamesGroup &= _observedUnreadEventsByChannel.isNotEmpty;
         _latestObservedByChannel.remove(id);
       } else {
         _latestObservedByChannel[id] = observed.values

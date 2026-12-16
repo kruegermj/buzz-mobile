@@ -931,172 +931,222 @@ void main() {
     await app.quit();
   });
 
-  testWidgets('a forum post the relay refuses for a group tag reads the group '
-      'again, and sending again goes as text', (tester) async {
-    const forum = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-    final relayKeys = nostr.Keys.generate();
-    final avery = nostr.Keys.generate();
-    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final launchedAt = clock;
-    NostrEvent engMetadata(FakeRelay relay, {required bool mentionable}) =>
-        relay.sign(
-          kind: 39000,
-          author: relayKeys,
-          createdAt: ++clock,
-          tags: [
-            ['d', _eng],
-            ['name', 'eng'],
-            ['t', 'group'],
-            if (mentionable) ['t', 'mentionable'],
-            ['handle', 'eng'],
-            if (mentionable) ['mentionable'],
-          ],
-        );
-    final app = await AppJourney.start(
-      tester,
-      channels: {forum: 'ideas'},
-      overrides: [
-        relayDocumentOverride(
-          () => Future.value(
-            RelayInformation(
-              self: relayKeys.public,
-              extensions: const {'buzz-mentionable-groups'},
+  bool readsGroupRoster(Map<String, dynamic> filter) =>
+      (filter['kinds'] as List?)?.contains(39002) == true &&
+      (filter['#t'] as List?)?.contains('group') == true;
+
+  Future<void> resume(WidgetTester tester) async {
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+  }
+
+  // A channel refresh may replace the read the refusal started, so that read
+  // installs nothing: the send then waits for the refresh's read instead.
+  for (final refresh in [false, true]) {
+    testWidgets(
+      'a forum post the relay refuses for a group tag reads the group '
+      'again, and sending again goes as text'
+      '${refresh ? ', though a refresh replaces that read' : ''}',
+      (tester) async {
+        const forum = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+        final relayKeys = nostr.Keys.generate();
+        final avery = nostr.Keys.generate();
+        var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        final launchedAt = clock;
+        NostrEvent engMetadata(FakeRelay relay, {required bool mentionable}) =>
+            relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: ++clock,
+              tags: [
+                ['d', _eng],
+                ['name', 'eng'],
+                ['t', 'group'],
+                if (mentionable) ['t', 'mentionable'],
+                ['handle', 'eng'],
+                if (mentionable) ['mentionable'],
+              ],
+            );
+        final app = await AppJourney.start(
+          tester,
+          channels: {forum: 'ideas'},
+          overrides: [
+            relayDocumentOverride(
+              () => Future.value(
+                RelayInformation(
+                  self: relayKeys.public,
+                  extensions: const {'buzz-mentionable-groups'},
+                ),
+              ),
             ),
-          ),
-        ),
-      ],
-      beforeLaunch: (app) {
-        app.relay.stored.removeWhere(
-          (event) => event.kind == 39000 && event.getTagValue('d') == forum,
+          ],
+          beforeLaunch: (app) {
+            app.relay.stored.removeWhere(
+              (event) => event.kind == 39000 && event.getTagValue('d') == forum,
+            );
+            app.relay.seed([
+              app.relay.sign(
+                kind: 39000,
+                tags: [
+                  ['d', forum],
+                  ['name', 'ideas'],
+                  ['t', 'forum'],
+                  ['public'],
+                ],
+              ),
+              engMetadata(app.relay, mentionable: true),
+              app.relay.sign(
+                kind: EventKind.forumPost,
+                content: 'first post',
+                createdAt: launchedAt - 100,
+                author: avery,
+                tags: [
+                  ['h', forum],
+                ],
+              ),
+              app.relay.sign(
+                kind: 39002,
+                author: relayKeys,
+                tags: [
+                  ['d', _eng],
+                  ['t', 'group'],
+                  ['p', app.relay.pubkey],
+                  ['p', avery.public],
+                ],
+              ),
+              app.relay.sign(
+                kind: EventKind.memberAddedNotification,
+                createdAt: launchedAt - 500,
+                author: relayKeys,
+                tags: [
+                  ['p', app.relay.pubkey],
+                  ['h', _eng],
+                  ['t', 'group'],
+                ],
+              ),
+            ]);
+          },
         );
-        app.relay.seed([
-          app.relay.sign(
-            kind: 39000,
-            tags: [
-              ['d', forum],
-              ['name', 'ideas'],
-              ['t', 'forum'],
-              ['public'],
-            ],
-          ),
-          engMetadata(app.relay, mentionable: true),
+        // Mobile lists no forums: this one is reached from a mention of the
+        // phone in a post, and answered in its thread.
+        app.relay.deliver(
           app.relay.sign(
             kind: EventKind.forumPost,
-            content: 'first post',
-            createdAt: launchedAt - 100,
+            content: 'please weigh in',
+            createdAt: ++clock,
             author: avery,
             tags: [
               ['h', forum],
-            ],
-          ),
-          app.relay.sign(
-            kind: 39002,
-            author: relayKeys,
-            tags: [
-              ['d', _eng],
-              ['t', 'group'],
               ['p', app.relay.pubkey],
-              ['p', avery.public],
             ],
           ),
-          app.relay.sign(
-            kind: EventKind.memberAddedNotification,
-            createdAt: launchedAt - 500,
-            author: relayKeys,
-            tags: [
-              ['p', app.relay.pubkey],
-              ['h', _eng],
-              ['t', 'group'],
-            ],
-          ),
-        ]);
+        );
+        await app.openTab('Activity');
+        await app.settle(const Duration(seconds: 3));
+        await app.tapText('please weigh in');
+        await app.settle(const Duration(seconds: 3));
+        await tester.tap(find.byTooltip('New post'));
+        await app.settle(const Duration(seconds: 1));
+        await tester.tap(find.text('Write your post…'));
+        await app.settle(const Duration(seconds: 1));
+        final composer = find.byType(TextField);
+        final popover = find.byKey(
+          const ValueKey('mention-suggestions-popover'),
+        );
+        await tester.enterText(composer, '@en');
+        await app.settle(const Duration(seconds: 1));
+        await tester.tap(
+          find.descendant(of: popover, matching: find.text('eng')),
+        );
+        await app.settle(const Duration(seconds: 1));
+        await tester.enterText(
+          composer,
+          '${tester.widget<TextField>(composer).controller!.text}new idea',
+        );
+        await app.settle(const Duration(seconds: 1));
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await app.settle();
+        app.expectSees(['1 member of @eng is not in this conversation']);
+        // An admin turns eng off with the prompt open, and the phone hears
+        // nothing of it. The relay rejects the post for its `g` tag.
+        _replaceMetadata(app.relay, engMetadata(app.relay, mentionable: false));
+        app.relay.rejectNext(
+          groupTagRefusal,
+          match: (event) =>
+              event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
+        );
+        final lists = _listRosterQueries(app.relay);
+        final reread = app.relay.holdReq(
+          (filter) =>
+              (filter['kinds'] as List?)?.contains(39000) == true &&
+              filter['#d'] != null &&
+              filter['#t'] == null &&
+              (filter['authors'] as List?)?.contains(relayKeys.public) == true,
+        );
+        await app.tapText('Invite');
+        await app.settle(const Duration(milliseconds: 500));
+        expect(app.sees('g tag must name a mentionable group'), isTrue);
+        await app.settle(const Duration(seconds: 1));
+        expect(
+          [
+            for (final event in app.relay.published)
+              if (event.kind == 9000) event.getTagValue('p'),
+          ],
+          [avery.public],
+        );
+        // The refusal read eng again at once, not after the channel list's own
+        // wait of ten seconds. The relay is slow to answer, and a send in the
+        // meantime waits for the answer instead of sending the refused tag again.
+        await app.settle(const Duration(seconds: 1));
+        expect(
+          find.textContaining('new idea', findRichText: true),
+          findsOneWidget,
+        );
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await app.settle(const Duration(seconds: 2));
+        expect(app.sent(EventKind.forumPost), hasLength(1));
+        if (refresh) {
+          // A refresh starts and its read of the groups is held; the refusal's
+          // read then answers, too late to install anything. The send keeps
+          // waiting, for the read that replaced it.
+          final replacement = app.relay.delayQuery(readsGroupRoster);
+          await resume(tester);
+          await app.settle(const Duration(seconds: 1));
+          reread.complete();
+          await app.settle(const Duration(seconds: 1));
+          // Nothing is published, not even to be refused again.
+          expect(
+            app.relay.published.where((e) => e.kind == EventKind.forumPost),
+            hasLength(1),
+          );
+          replacement.complete();
+          await app.settle();
+        } else {
+          reread.complete();
+          await app.settle();
+          // The refusal read the group, not the channel list.
+          expect(_listRosterQueries(app.relay), lists);
+        }
+        final posts = app.sent(EventKind.forumPost);
+        expect(posts, hasLength(2));
+        expect(posts.last.content, '@eng new idea');
+        expect(posts.last.tags.where((tag) => tag[0] == 'g'), isEmpty);
+        expect(
+          app.relay.published.where((event) => event.kind == 9000),
+          hasLength(1),
+        );
+        await app.quit();
       },
     );
-    // Mobile lists no forums: this one is reached from a mention of the
-    // phone in a post, and answered in its thread.
-    app.relay.deliver(
-      app.relay.sign(
-        kind: EventKind.forumPost,
-        content: 'please weigh in',
-        createdAt: ++clock,
-        author: avery,
-        tags: [
-          ['h', forum],
-          ['p', app.relay.pubkey],
-        ],
-      ),
-    );
-    await app.openTab('Activity');
-    await app.settle(const Duration(seconds: 3));
-    await app.tapText('please weigh in');
-    await app.settle(const Duration(seconds: 3));
-    await tester.tap(find.byTooltip('New post'));
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.text('Write your post…'));
-    await app.settle(const Duration(seconds: 1));
-    final composer = find.byType(TextField);
-    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
-    await tester.enterText(composer, '@en');
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
-    await app.settle(const Duration(seconds: 1));
-    await tester.enterText(
-      composer,
-      '${tester.widget<TextField>(composer).controller!.text}new idea',
-    );
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-    await app.settle();
-    app.expectSees(['1 member of @eng is not in this conversation']);
-    // An admin turns eng off with the prompt open, and the phone hears
-    // nothing of it. The relay rejects the post for its `g` tag.
-    _replaceMetadata(app.relay, engMetadata(app.relay, mentionable: false));
-    app.relay.rejectNext(
-      groupTagRefusal,
-      match: (event) =>
-          event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
-    );
-    final lists = _listRosterQueries(app.relay);
-    final reread = app.relay.holdReq(
-      (filter) =>
-          (filter['kinds'] as List?)?.contains(39000) == true &&
-          filter['#d'] != null &&
-          filter['#t'] == null &&
-          (filter['authors'] as List?)?.contains(relayKeys.public) == true,
-    );
-    await app.tapText('Invite');
-    await app.settle(const Duration(milliseconds: 500));
-    expect(app.sees('g tag must name a mentionable group'), isTrue);
-    await app.settle(const Duration(seconds: 1));
-    expect(
-      [
-        for (final event in app.relay.published)
-          if (event.kind == 9000) event.getTagValue('p'),
-      ],
-      [avery.public],
-    );
-    // The refusal read eng again at once, not after the channel list's own
-    // wait of ten seconds. The relay is slow to answer, and a send in the
-    // meantime waits for the answer instead of sending the refused tag again.
-    await app.settle(const Duration(seconds: 1));
-    expect(find.textContaining('new idea', findRichText: true), findsOneWidget);
-    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-    await app.settle(const Duration(seconds: 2));
-    expect(app.sent(EventKind.forumPost), hasLength(1));
-    reread.complete();
-    await app.settle();
-    // The refusal read the group, not the channel list.
-    expect(_listRosterQueries(app.relay), lists);
-    final posts = app.sent(EventKind.forumPost);
-    expect(posts, hasLength(2));
-    expect(posts.last.content, '@eng new idea');
-    expect(posts.last.tags.where((tag) => tag[0] == 'g'), isEmpty);
-    expect(
-      app.relay.published.where((event) => event.kind == 9000),
-      hasLength(1),
-    );
-    await app.quit();
-  });
+  }
 
   // A phone with the group eng and a relay slow to answer the first read of
   // the phone's groups. Returns once that read is waiting: it belongs to the
@@ -1755,23 +1805,6 @@ void main() {
       avery: avery,
       clock: clock,
     );
-  }
-
-  bool readsGroupRoster(Map<String, dynamic> filter) =>
-      (filter['kinds'] as List?)?.contains(39002) == true &&
-      (filter['#t'] as List?)?.contains('group') == true;
-
-  Future<void> resume(WidgetTester tester) async {
-    for (final state in [
-      AppLifecycleState.inactive,
-      AppLifecycleState.hidden,
-      AppLifecycleState.paused,
-      AppLifecycleState.hidden,
-      AppLifecycleState.inactive,
-      AppLifecycleState.resumed,
-    ]) {
-      tester.binding.handleAppLifecycleStateChanged(state);
-    }
   }
 
   NostrEvent leaveNotice(FakeRelay relay, nostr.Keys relayKeys, int at) =>
