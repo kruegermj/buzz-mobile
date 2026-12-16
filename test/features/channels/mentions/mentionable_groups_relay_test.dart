@@ -146,6 +146,83 @@ void main() {
       });
     });
 
+    // A lookup of one group answers and is cached, which is not the community
+    // read answering: the list stays unknown.
+    test('a lookup of one group does not settle a community read that '
+        'failed', () {
+      fakeAsync((async) {
+        final relay = FakeRelay();
+        final keys = nostr.Keys.generate();
+        relay.seed([
+          relay.sign(
+            kind: 39000,
+            author: keys,
+            tags: [
+              ['d', opsId],
+              ['name', 'ops'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'ops'],
+              ['mentionable'],
+            ],
+          ),
+        ]);
+        for (var i = 0; i < 20; i++) {
+          relay.refuseReq(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                filter['#d'] == null,
+            'error: unavailable',
+          );
+        }
+        final container = ProviderContainer(
+          overrides: [
+            ...relay.overrides,
+            verifiedProfileDiscoveryFetchProvider.overrideWith(
+              (ref) =>
+                  () async => {
+                    'self': keys.public,
+                    'supported_extensions': ['buzz-mentionable-groups'],
+                  },
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        container.listen(relaySessionProvider, (_, _) {});
+        container.listen(mentionableGroupsProvider, (_, _) {});
+        // Every state it takes, not only the one at the end: the cache says
+        // the list is known for a moment between a lookup and the next read.
+        final settled = <bool>[];
+        container.listen(
+          communityGroupsSettledProvider,
+          (_, value) => settled.add(value),
+          fireImmediately: true,
+        );
+        async.elapse(const Duration(seconds: 2));
+        expect(container.read(communityGroupsSettledProvider), isFalse);
+        Map<String, bool>? verdicts;
+        bool? settledAtOnce;
+        unawaited(
+          readNamedGroups(container.read, [opsId]).then((v) {
+            verdicts = v;
+            // As the send reads it, in the same turn as the answer.
+            settledAtOnce = container.read(communityGroupsSettledProvider);
+          }),
+        );
+        async.elapse(const Duration(seconds: 1));
+        // The lookup found ops, and the picker has it, but the list is not
+        // known.
+        expect(verdicts, {opsId: true});
+        expect(
+          container.read(mentionableGroupsProvider).value,
+          contains(opsId),
+        );
+        expect(container.read(communityGroupsSettledProvider), isFalse);
+        expect(settledAtOnce, isFalse);
+        expect(settled, isNot(contains(true)));
+      });
+    });
+
     test('a send that names no group reads no group', () {
       fakeAsync((async) {
         final run = start(async);

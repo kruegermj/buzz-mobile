@@ -2776,6 +2776,133 @@ void main() {
     await app.quit();
   });
 
+  // The community's list failing to be read, and a lookup of one of the phone's
+  // groups answering (it is cached), does not make the list known: a restored
+  // pick of a group outside whose own lookup fails keeps its `g` tag.
+  testWidgets('a lookup of one group does not settle a community read that '
+      'failed: an outside group’s tag stays when its lookup fails', (
+    tester,
+  ) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          for (final (id, handle) in [(_eng, 'eng'), (_ops, 'ops')])
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: clock - 1000,
+              tags: [
+                ['d', id],
+                ['name', handle],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', handle],
+                ['mentionable'],
+              ],
+            ),
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'morning',
+            createdAt: clock - 100,
+            author: avery,
+            tags: [
+              ['h', _general],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [
+          app.relay.pubkey,
+          avery.public,
+        ], at: clock);
+        _setRoster(app.relay, relayKeys, _ops, [avery.public], at: clock);
+        for (var i = 0; i < 50; i++) {
+          app.relay.refuseReq(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                (filter['#t'] as List?)?.contains('mentionable') == true &&
+                filter['#d'] == null,
+            'error: unavailable',
+          );
+        }
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.settle(const Duration(seconds: 12));
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    await app.tapText('Do nothing');
+    await app.settle(const Duration(seconds: 2));
+    expect(app.sent(EventKind.streamMessage), hasLength(1));
+    // Its lookup answered and was cached, but the community read never did.
+    expect(container.read(communityGroupsSettledProvider), isFalse);
+    // A restored draft naming ops, outside, whose own lookup fails.
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'compose_drafts_v1:https://relay.test:${app.relay.pubkey}',
+      jsonEncode([
+        {
+          'key': _general,
+          'channel_id': _general,
+          'text': '@ops hello',
+          'mentions': [
+            {'start': 0, 'end': 4, 'pubkey': groupMentionKey(_ops)},
+          ],
+          'updated_at': clock,
+        },
+      ]),
+    );
+    container.invalidate(composeDraftsProvider);
+    await app.settle(const Duration(seconds: 1));
+    app.relay.failQuery(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(39000) == true &&
+          (filter['#d'] as List?)?.contains(_ops) == true,
+    );
+    await app.back();
+    await app.tapText('general');
+    await app.settle(const Duration(seconds: 2));
+    await tester.tap(find.textContaining('hello', findRichText: true));
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    app.expectSees(['1 member of @ops is not in this conversation']);
+    await app.tapText('Do nothing');
+    final last = app.sent(EventKind.streamMessage).last;
+    expect(last.content, '@ops hello');
+    expect(last.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _ops],
+    ]);
+    await app.quit();
+  });
+
   // The check a send makes of its groups runs once for two taps.
   testWidgets('a second tap on Send, while the groups are being read for the '
       'first, reads nothing more', (tester) async {

@@ -135,6 +135,11 @@ final mentionableGroupsEnabledProvider = Provider<bool>(
 /// session reconnects so chips and the picker don't flicker away.
 class _GroupsMemo {
   Map<String, MentionableGroup>? groups;
+
+  /// Whether the full read of the community's groups has answered in this
+  /// community, as against a lookup of some groups by id (which also writes
+  /// [groups]): only the first says a group missing from them is gone.
+  bool discovered = false;
 }
 
 final _groupsMemoProvider = Provider<_GroupsMemo>((ref) {
@@ -176,6 +181,7 @@ class CommunityGroupsNotifier
           ),
         );
     if (disposed) return memo.groups ?? const {};
+    memo.discovered = true;
     final groups = mentionableGroupsFromEvents(events, author);
     final previous = memo.groups;
     return memo.groups = previous != null && mapEquals(previous, groups)
@@ -389,12 +395,16 @@ final mentionableGroupsProvider =
       return AsyncData(merged);
     });
 
-/// Whether the community's mentionable groups have been read (not still being
-/// read, nor failed): only then is a group missing from
+/// Whether the full read of the community's mentionable groups has answered
+/// (not still being read, nor failed, whatever lookups of single groups have
+/// put in the cache since): only then is a group missing from
 /// [mentionableGroupsProvider] known to be gone.
 final communityGroupsSettledProvider = Provider<bool>((ref) {
   final community = ref.watch(_communityGroupsProvider);
-  return community.hasValue && !community.isLoading && !community.hasError;
+  return ref.read(_groupsMemoProvider).discovered &&
+      community.hasValue &&
+      !community.isLoading &&
+      !community.hasError;
 });
 
 class _ScopeMemo {
