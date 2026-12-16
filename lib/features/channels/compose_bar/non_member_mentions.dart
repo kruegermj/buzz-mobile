@@ -471,8 +471,12 @@ class _OutgoingMentions {
   /// people invited only for it, so nobody is added for a mention the relay
   /// would refuse. Run right before the first add, after reading the
   /// invited groups' metadata afresh: a prompt or an upload can take a while.
+  /// When that read fails for a group whose members would be invited, nobody
+  /// is added: the send stops with the draft kept, rather than invite people
+  /// for a `g` tag the relay may refuse.
   Future<void> dropVanishedGroups(_Read read) async {
-    await refreshOutsideGroups(read, _invitedGroupMembers.keys);
+    final checked = await refreshOutsideGroups(read, _invitedGroupMembers.keys);
+    if (!checked) throw StateError('Couldn’t check members.');
     final gone = _vanishedGroups(read, groupIds);
     if (gone.isEmpty) return;
     referenceTags.removeWhere((tag) => tag[0] == 'g' && gone.contains(tag[1]));

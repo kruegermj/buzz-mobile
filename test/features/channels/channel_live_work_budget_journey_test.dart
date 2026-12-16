@@ -173,14 +173,16 @@ void main() {
               has(f, 'authors', relayKeys.public),
         )
         .length;
-    // History reads of the viewer's join and leave notices: the live
-    // notice subscription asks for none (`limit: 0`).
-    int joinTimeReads() => filters()
+    // History reads of the viewer's join and leave notices, from the writer
+    // pool (one query per kind, counted by the join kind's first page): the live notice
+    // subscription asks for none (`limit: 0`).
+    int joinTimeReads() => queries()
         .where(
           (f) =>
               has(f, 'kinds', EventKind.memberAddedNotification) &&
               has(f, '#t', 'group') &&
-              f['limit'] != 0,
+              f['consistency'] == 'strong' &&
+              f['until'] == null,
         )
         .length;
     bool editsOf(Map<dynamic, dynamic> f) =>

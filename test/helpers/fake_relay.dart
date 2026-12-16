@@ -67,6 +67,7 @@ class FakeRelay {
   Completer<void>? _okHold;
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
+  final _replicaLag = <String>{};
   bool Function(Map<String, dynamic> filter)? _reqHoldMatch;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
@@ -185,6 +186,12 @@ class FakeRelay {
   /// neither stored nor fanned out.
   void rejectNext(String message, {bool Function(NostrEvent)? match}) =>
       _rejections.add((match: match ?? (_) => true, message: message));
+
+  /// Replicas have not replayed [events] yet: a WebSocket REQ or an HTTP query
+  /// without `consistency: strong` does not see them; a strong query, which
+  /// reads the writer pool, does.
+  void lagReplicas(Iterable<NostrEvent> events) =>
+      _replicaLag.addAll(events.map((event) => event.id));
 
   /// Withholds OK for accepted events until the completer completes.
   Completer<void> holdOk() => _okHold = Completer<void>();
@@ -358,8 +365,16 @@ class FakeRelay {
       final limit = filter['limit'] as int?;
       // Buzz offset pagination: `page` N (from 1) skips N-1 pages of `limit`.
       final page = filter['page'] as int?;
-      final matches = stored.where((e) => _matches(filter, e)).toList()
-        ..sort(_newestFirst);
+      final strong = filter['consistency'] == 'strong';
+      final matches =
+          stored
+              .where(
+                (e) =>
+                    _matches(filter, e) &&
+                    (strong || !_replicaLag.contains(e.id)),
+              )
+              .toList()
+            ..sort(_newestFirst);
       final skipped = page == null || limit == null
           ? matches
           : matches.skip((page - 1) * limit);
@@ -785,8 +800,8 @@ const _filterKeys = {
   'limit',
   'before_id',
   'page',
-  // `strong` reads the writer pool; this fake has one store, so every read
-  // already sees every write.
+  // `strong` reads the writer pool; the fake has one store, and only events
+  // marked with [lagReplicas] are hidden from reads that don't ask for it.
   'consistency',
 };
 const _windowKeys = {

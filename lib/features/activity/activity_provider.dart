@@ -167,81 +167,100 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     final session = ref.read(relaySessionProvider.notifier);
     final since = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5;
     try {
-      final unsubscribeAddressed = await session.subscribe(
-        NostrFilter(
-          kinds: _addressedKinds,
-          tags: {
-            '#p': [myPk],
-          },
-          since: since,
-          limit: 100,
-        ),
-        (event) => _handleAddressedLiveEvent(event, generation),
-      );
-      if (generation != _subscriptionGeneration) {
-        unsubscribeAddressed();
+      if (!await _subscribeOrdinarySources(session, generation, myPk, since)) {
         return;
       }
-      _unsubscribeAddressed = unsubscribeAddressed;
-
-      final channels =
-          ref.read(channelsProvider).asData?.value ?? const <Channel>[];
-      final dmChannelIds = [
-        for (final channel in channels)
-          if (channel.isDm && channel.isMember) channel.id,
-      ];
-      // The relay rejects a REQ whose explicit `#h` values exceed
-      // [kMaxExplicitChannelValues]. A single over-cap visible-DM REQ would be
-      // rejected and, hitting the outer catch, abort the whole live setup —
-      // including the hidden batches below — so more than that many visible DMs
-      // used to silently disable resurfacing. Batch it under the same cap so no
-      // single REQ can be rejected for size and a per-batch rejection stays
-      // isolated to that batch.
-      final visibleUnsubscribers = await _subscribeChannelBatches(
-        session,
-        generation,
-        channelIds: dmChannelIds,
-        kinds: const [9],
-        since: since,
-        onEvent: (_) => _scheduleLiveRefresh(generation),
-      );
-      if (visibleUnsubscribers == null) return;
-      _unsubscribeDms.addAll(visibleUnsubscribers);
-
-      // Resurface trigger: hidden DMs are dropped from the visible-DM sub above,
-      // so subscribe to them separately. Channel messages carry a channel_id and
-      // the relay only fans channel-scoped events to channel-scoped subs, so an
-      // `#h` filter (never `#p`, which the relay treats as global) is required.
-      // Hiding never drops membership, so `#h` authorization holds. The hidden
-      // set is batched under the same cap and owned by this generation, so an
-      // over-limit hidden set no longer silently disables resurfacing.
-      // Muted hidden DMs stay subscribed: a relay that sends no visibility
-      // snapshot for a new message resurfaces them only from here, and the
-      // handler acts on a muted one only for an event the unread rule admits.
-      final hiddenDmIds = ref
-          .read(channelsProvider.notifier)
-          .hiddenDmIds
-          .toList();
-      final hiddenUnsubscribers = await _subscribeChannelBatches(
-        session,
-        generation,
-        channelIds: hiddenDmIds,
-        kinds: EventKind.channelMessageEventKinds,
-        since: since,
-        onEvent: (event) => _handleHiddenDmLiveEvent(event, generation),
-      );
-      if (hiddenUnsubscribers == null) return;
-      _unsubscribeHiddenDms.addAll(hiddenUnsubscribers);
-
-      // Group mentions come last and on their own: a relay that refuses
-      // them costs only live group mentions, never the subscriptions above.
-      _groupMentionsOpen = true;
+    } catch (error) {
+      if (generation != _subscriptionGeneration) return;
+      debugPrint('[ActivityNotifier] live subscription failed: $error');
+    }
+    // Group mentions are set up on their own: a source above that was
+    // refused costs only itself, never the live group mentions or the
+    // periodic read that backs them.
+    _groupMentionsOpen = true;
+    try {
       await _openGroupMentions(session, generation, since);
     } catch (error) {
       if (generation == _subscriptionGeneration) {
-        debugPrint('[ActivityNotifier] live subscription failed: $error');
+        debugPrint('[ActivityNotifier] group mentions failed: $error');
       }
     }
+  }
+
+  /// The addressed (`#p`) and direct-message live subscriptions. False when a
+  /// newer generation superseded this one.
+  Future<bool> _subscribeOrdinarySources(
+    RelaySessionNotifier session,
+    int generation,
+    String myPk,
+    int since,
+  ) async {
+    final unsubscribeAddressed = await session.subscribe(
+      NostrFilter(
+        kinds: _addressedKinds,
+        tags: {
+          '#p': [myPk],
+        },
+        since: since,
+        limit: 100,
+      ),
+      (event) => _handleAddressedLiveEvent(event, generation),
+    );
+    if (generation != _subscriptionGeneration) {
+      unsubscribeAddressed();
+      return false;
+    }
+    _unsubscribeAddressed = unsubscribeAddressed;
+
+    final channels =
+        ref.read(channelsProvider).asData?.value ?? const <Channel>[];
+    final dmChannelIds = [
+      for (final channel in channels)
+        if (channel.isDm && channel.isMember) channel.id,
+    ];
+    // The relay rejects a REQ whose explicit `#h` values exceed
+    // [kMaxExplicitChannelValues]. A single over-cap visible-DM REQ would be
+    // rejected and, hitting the outer catch, abort the whole live setup —
+    // including the hidden batches below — so more than that many visible DMs
+    // used to silently disable resurfacing. Batch it under the same cap so no
+    // single REQ can be rejected for size and a per-batch rejection stays
+    // isolated to that batch.
+    final visibleUnsubscribers = await _subscribeChannelBatches(
+      session,
+      generation,
+      channelIds: dmChannelIds,
+      kinds: const [9],
+      since: since,
+      onEvent: (_) => _scheduleLiveRefresh(generation),
+    );
+    if (visibleUnsubscribers == null) return false;
+    _unsubscribeDms.addAll(visibleUnsubscribers);
+
+    // Resurface trigger: hidden DMs are dropped from the visible-DM sub above,
+    // so subscribe to them separately. Channel messages carry a channel_id and
+    // the relay only fans channel-scoped events to channel-scoped subs, so an
+    // `#h` filter (never `#p`, which the relay treats as global) is required.
+    // Hiding never drops membership, so `#h` authorization holds. The hidden
+    // set is batched under the same cap and owned by this generation, so an
+    // over-limit hidden set no longer silently disables resurfacing.
+    // Muted hidden DMs stay subscribed: a relay that sends no visibility
+    // snapshot for a new message resurfaces them only from here, and the
+    // handler acts on a muted one only for an event the unread rule admits.
+    final hiddenDmIds = ref
+        .read(channelsProvider.notifier)
+        .hiddenDmIds
+        .toList();
+    final hiddenUnsubscribers = await _subscribeChannelBatches(
+      session,
+      generation,
+      channelIds: hiddenDmIds,
+      kinds: EventKind.channelMessageEventKinds,
+      since: since,
+      onEvent: (event) => _handleHiddenDmLiveEvent(event, generation),
+    );
+    if (hiddenUnsubscribers == null) return false;
+    _unsubscribeHiddenDms.addAll(hiddenUnsubscribers);
+    return true;
   }
 
   /// Opens the live subscriptions for group mentions (`g`) of the viewer's

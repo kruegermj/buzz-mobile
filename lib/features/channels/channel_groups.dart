@@ -125,6 +125,13 @@ extension _ChannelGroupReads on ChannelsNotifier {
         kind: 39002,
       );
       final ids = {for (final roster in rosters) ?roster.getTagValue('d')};
+      // The edits of these groups are followed before their metadata is
+      // read, so one made after that read is not missed.
+      if (_lifecycleRef.read(relaySessionProvider).status ==
+              SessionStatus.connected &&
+          fence.isCurrent) {
+        unawaited(_syncGroupEdits(ids));
+      }
       final previous = _lifecycleRef.read(channelGroupsProvider);
       // Join times are read when the group set changes, and when notices
       // may have been missed: the rosters carry none.
@@ -203,25 +210,35 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// When the viewer joined each group, from its membership notices: the
   /// earliest join since the last leave. The relay also sends a join notice
   /// when an admin re-adds someone already in the group, which must not move
-  /// the time mentions count from. Null when the read fails.
+  /// the time mentions count from. Read from the writer pool. Null when the
+  /// read fails.
   Future<Map<String, int>?> _readGroupJoinTimes(
     RelaySessionNotifier session,
     String myPk,
   ) async {
     try {
-      final notices = await session.fetchHistory(
-        NostrFilter(
-          kinds: const [
+      // From the writer pool: a replica that has the leave but not the
+      // rejoin would give no join time, and the old one would not be
+      // replaced.
+      final notices = [
+        for (final page in await Future.wait([
+          for (final kind in const [
             EventKind.memberAddedNotification,
             EventKind.memberRemovedNotification,
-          ],
-          tags: {
-            '#p': [myPk],
-            '#t': const ['group'],
-          },
-          limit: maxMentionableGroups,
-        ),
-      );
+          ])
+            _fetchPaginatedChannelEvents(
+              session,
+              kind: kind,
+              tags: {
+                '#p': [myPk],
+                '#t': const ['group'],
+              },
+              operation: 'Group join times',
+              strong: true,
+            ),
+        ]))
+          ...page,
+      ];
       final joinedAt = <String, int>{};
       // Oldest first; at the same second a leave before a join.
       notices.sort((a, b) {
@@ -272,7 +289,11 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// subscriptions are; one it refuses for another reason would be refused
   /// again, so the next list read (each launch, resume, reconnect and change)
   /// is what tries it afresh.
-  Future<void> _syncGroupEdits(Set<String> ids) async {
+  Future<void> _syncGroupEdits(
+    Set<String> ids, {
+    bool reopening = false,
+  }) async {
+    var opened = false;
     final generation = ++_groups.editsGeneration;
     _groups.wanted = ids;
     final desired = {
@@ -319,6 +340,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
             }
           },
         );
+        opened = true;
         final current = identical(_groups.edits[key], stopped);
         if (!_lifecycleRef.mounted ||
             !current ||
@@ -336,6 +358,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       if (!_lifecycleRef.mounted) return;
     }
     if (generation == _groups.editsGeneration) _groups.editsRetry.opened();
+    // Edits sent while it was down are not replayed: a reopening reads the
+    // list, as the notice subscriptions' does.
+    if (reopening && opened) _noteListChanged();
   }
 
   void _retryGroupEdits() {
@@ -345,7 +370,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
               SessionStatus.connected) {
         return;
       }
-      unawaited(_syncGroupEdits(_groups.wanted));
+      unawaited(_syncGroupEdits(_groups.wanted, reopening: true));
     });
   }
 
