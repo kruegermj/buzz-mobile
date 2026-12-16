@@ -2,6 +2,10 @@ part of 'channels_provider.dart';
 
 // ignore_for_file: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
 
+/// The most posts naming a group that the catch-up keeps for a channel, to
+/// judge again when the groups install.
+const _keptGroupPostsPerChannel = 50;
+
 /// The channel list is the one authority on membership, groups included: it
 /// reads the groups the viewer is in beside its channels, in the same
 /// refresh and under the same fence, so a stale group read never replaces a
@@ -93,6 +97,28 @@ class _GroupReads {
     return _union!;
   }
 
+  /// Counts the times everything was forgotten, so a read begun before one
+  /// can tell, and drop what it found instead of keeping it for the next
+  /// community.
+  int scopes = 0;
+
+  /// The groups the viewer gained, held until this refresh's channel list has
+  /// landed ([listFence] is the newest fence), and the channels they are not
+  /// yet read in, with the read that runs them one after another, its own
+  /// backoff for one that fails, and [mentionDue], a retry that came due in
+  /// the background or offline.
+  final gainHeld = <String>{};
+  _ChannelRefreshFence? listFence;
+  final mentionPending = <String, Set<String>>{};
+  final mentionRetry = Backoff();
+  Future<void> mentionRead = Future.value();
+  bool mentionDue = false;
+
+  /// The posts that name a group which the unread catch-up fetched and could
+  /// not admit without it, by channel: the groups installing later judge them
+  /// again, with no request.
+  final kept = <String, Map<String, NostrEvent>>{};
+
   /// The mentionable groups the saved channel list says the viewer was in,
   /// judged with until the first complete read of them replaces them, and
   /// whether the groups are known at all (from that snapshot or a read), so
@@ -103,6 +129,14 @@ class _GroupReads {
   /// Forgets everything, for another community or identity: nothing counted
   /// or queued for one carries into the next.
   void reset() {
+    scopes++;
+    gainHeld.clear();
+    listFence = null;
+    mentionPending.clear();
+    mentionRetry.cancel();
+    mentionRead = Future.value();
+    mentionDue = false;
+    kept.clear();
     cachedGroupIds = const {};
     _savedOf = _saved = _unionOf = _unionWith = _union = null;
     groupsKnown = false;
@@ -199,6 +233,389 @@ extension _ChannelGroupReads on ChannelsNotifier {
     });
   }
 
+  /// The viewer's groups gained [gained]: what only a group made a mention is
+  /// recovered, and only once this refresh's channel list has landed (the
+  /// list restored from the snapshot may name channels the viewer has left
+  /// and miss ones it joined). Gained ids wait for it ([_groupsListLanded]).
+  void _groupsGained(Set<String> gained) {
+    if (gained.isEmpty) return;
+    _groups.gainHeld.addAll(gained);
+    _runGainWhenReady();
+  }
+
+  /// This refresh's channel list has landed and its unread catch-up has
+  /// finished (or failed): the channels the viewer is in are known, and what
+  /// the catch-up fetched is in hand.
+  void _groupsListLanded(_ChannelRefreshFence fence) {
+    if (!identical(_groups.fence, fence)) return;
+    _groups.listFence = fence;
+    _runGainWhenReady();
+  }
+
+  /// Recovers the posts the gained groups make mentions, once the list is
+  /// fresh. A post the unread catch-up fetched and could not admit, for want
+  /// of the group, was kept: it is judged again here, with no request. Only
+  /// the channels the catch-up could not cover go to the writer: those whose
+  /// window failed, hit its limit or was skipped (a live post in a muted
+  /// channel), and the muted ones, whose posts it does not count.
+  void _runGainWhenReady() {
+    final fence = _groups.fence;
+    if (_groups.gainHeld.isEmpty ||
+        fence == null ||
+        !identical(_groups.listFence, fence)) {
+      return;
+    }
+    final gained = {..._groups.gainHeld};
+    _groups.gainHeld.clear();
+    final channels = _joinedChannels();
+    _rejudgeKeptPosts(gained, channels);
+    final muted = _mutedChannelIds();
+    for (final channel in channels) {
+      if (muted.contains(channel.id) ||
+          !_completeWindows.containsKey(channel.id)) {
+        _groups.mentionPending.putIfAbsent(channel.id, () => {}).addAll(gained);
+      }
+    }
+    if (_groups.mentionPending.isNotEmpty) unawaited(_runGroupMentionRead());
+  }
+
+  /// Keeps a post that names a group and that the unread catch-up could not
+  /// admit, the newest [_keptGroupPostsPerChannel] of a channel.
+  void _keepGroupPost(String channelId, NostrEvent event) {
+    final kept = _groups.kept.putIfAbsent(channelId, () => {});
+    kept[event.id] = event;
+    if (kept.length > _keptGroupPostsPerChannel) {
+      final oldest = kept.values.reduce(
+        (a, b) => a.createdAt <= b.createdAt ? a : b,
+      );
+      kept.remove(oldest.id);
+    }
+  }
+
+  /// Judges again the kept posts that name a gained group, in the channels
+  /// the viewer is in, and drops what was judged.
+  void _rejudgeKeptPosts(Set<String> gained, List<Channel> channels) {
+    final myPk = _lifecycleRef.read(myPubkeyProvider);
+    if (myPk == null || _groups.kept.isEmpty) return;
+    final byId = {for (final channel in channels) channel.id: channel};
+    _groups.kept.removeWhere((id, _) => !byId.containsKey(id));
+    final reads = _lifecycleRef.read(readStateProvider);
+    final now = currentUnixSeconds();
+    final muted = _mutedChannelIds();
+    final follows = _lifecycleRef.read(threadFollowsProvider);
+    final recordedAt = <String, int>{};
+    for (final MapEntry(key: channelId, value: posts) in _groups.kept.entries) {
+      final channel = byId[channelId]!;
+      final readAt = reads.effectiveTimestamp(channelId, now: now);
+      for (final event in posts.values.toList()) {
+        if (!readGroupMentionTags(event.tags).any(gained.contains)) continue;
+        posts.remove(event.id);
+        if (_judgeHistoryEvent(event, channel, myPk, readAt, muted, follows)) {
+          recordedAt[channelId] = max(
+            recordedAt[channelId] ?? 0,
+            event.createdAt,
+          );
+        }
+      }
+    }
+    _groups.kept.removeWhere((_, posts) => posts.isEmpty);
+    if (recordedAt.isNotEmpty) _publishUnreadCatchUp(recordedAt);
+  }
+
+  /// A failed read of group mentions comes due again, like [_retryGroupRead].
+  void _retryGroupMentions() {
+    if (!_lifecycleRef.mounted) return;
+    if (!_mentionGateOpen()) {
+      _groups.mentionDue = true;
+      return;
+    }
+    _groups.mentionDue = false;
+    unawaited(_runGroupMentionRead());
+  }
+
+  /// Whether the group mentions may be read now: in the foreground and
+  /// connected. A read that finds it closed waits ([_GroupReads.mentionDue])
+  /// for the foreground or a reconnect.
+  bool _mentionGateOpen() =>
+      _lifecycleRef.read(appForegroundProvider) &&
+      _lifecycleRef.read(relaySessionProvider).status ==
+          SessionStatus.connected;
+
+  /// Reads the pending gained groups' mentions in the channels joined now,
+  /// after the read before it. What it reads is taken out of the pending set
+  /// first, so a gain that arrives meanwhile stays pending for the next read;
+  /// only the channels that failed are put back, and retried on the backoff of
+  /// their own.
+  Future<void> _runGroupMentionRead() =>
+      _groups.mentionRead = _groups.mentionRead.then((_) async {
+        final channels = state.value;
+        if (!_lifecycleRef.mounted || _groups.mentionPending.isEmpty) return;
+        if (!_mentionGateOpen()) {
+          _groups.mentionDue = true;
+          return;
+        }
+        final scope = _groups.scopes;
+        // A group the viewer has left since is not read for.
+        final current = _mentionGroups().keys.toSet();
+        _groups.mentionPending.removeWhere((_, ids) {
+          ids.retainAll(current);
+          return ids.isEmpty;
+        });
+        if (_groups.mentionPending.isEmpty) return;
+        final joined = {
+          for (final channel in channels ?? const <Channel>[])
+            if (channel.isMember && !channel.isArchived) channel.id: channel,
+        };
+        final taken = {
+          for (final entry in _groups.mentionPending.entries)
+            if (joined.containsKey(entry.key)) entry.key: entry.value,
+        };
+        _groups.mentionPending.clear();
+        // Channels asked about the same groups go in one read.
+        final byGroups =
+            <String, ({Set<String> ids, List<Channel> channels})>{};
+        for (final entry in taken.entries) {
+          final key = (entry.value.toList()..sort()).join(',');
+          (byGroups[key] ??= (
+            ids: entry.value,
+            channels: [],
+          )).channels.add(joined[entry.key]!);
+        }
+        final failed = <String, Set<String>>{};
+        var requestFailed = false;
+        for (final group in byGroups.values) {
+          var left = {for (final c in group.channels) c.id};
+          try {
+            final result = await _readGroupMentions(
+              group.ids,
+              group.channels,
+              scope,
+            );
+            left = result.left;
+            requestFailed |= result.requestFailed;
+          } catch (error) {
+            debugPrint('[ChannelsNotifier] group mentions failed: $error');
+            requestFailed = true;
+          }
+          for (final id in left) {
+            failed[id] = group.ids;
+          }
+        }
+        // What failed in a community left meanwhile is not the next one's.
+        if (!_lifecycleRef.mounted || scope != _groups.scopes) return;
+        for (final entry in failed.entries) {
+          _groups.mentionPending
+              .putIfAbsent(entry.key, () => {})
+              .addAll(entry.value);
+        }
+        // A retry is for requests that failed: what was parked for the
+        // foreground waits for it, with no timer.
+        if (requestFailed) {
+          _groups.mentionRetry.schedule(_retryGroupMentions);
+        } else if (_groups.mentionPending.isEmpty) {
+          _groups.mentionRetry.cancel();
+        }
+      });
+
+  /// Reads, from history, the posts that name any of [groupIds] in
+  /// [channels], and judges each as the unread catch-up judges a post, so
+  /// threads, mutes and read marks decide what counts. A post was judged
+  /// with the groups known when it arrived: one that only a group made a
+  /// mention was dropped, in a muted channel or an unfollowed thread, and no
+  /// later group can bring it back but this read. Each channel is asked for
+  /// exactly the window the catch-up judges (everything after its read mark,
+  /// newest [_unreadCatchUpLimit]), by the `g` tag, so ordinary traffic cannot
+  /// crowd a quiet channel out; the filters go out batched, up to the relay's
+  /// cap of channels to a request. The read goes to the writer pool
+  /// (`consistency: strong`): the post that gained the group may be a live one
+  /// a replica has not heard of, and only the HTTP query honors that, so there
+  /// is no websocket fallback, which would read a replica. What each request
+  /// answers is applied (a refresh of the same community does not retire the
+  /// read; leaving it does); before each wave the app is checked to be in front
+  /// and connected, and groups the viewer has left are dropped. Returns the
+  /// channels still to read (`left`): those of the requests that failed or
+  /// never went, or all of them when the community was left; and whether a
+  /// request failed (as against a read parked for the foreground).
+  Future<({Set<String> left, bool requestFailed})> _readGroupMentions(
+    Set<String> groupIds,
+    List<Channel> channels,
+    int scope,
+  ) async {
+    final all = {for (final channel in channels) channel.id};
+    final myPk = _lifecycleRef.read(myPubkeyProvider);
+    if (myPk == null || channels.isEmpty || groupIds.isEmpty) {
+      return (left: <String>{}, requestFailed: false);
+    }
+    final byId = {for (final channel in channels) channel.id: channel};
+    final now = currentUnixSeconds();
+    final readAt = {
+      for (final channel in channels)
+        channel.id: _lifecycleRef
+            .read(readStateProvider)
+            .effectiveTimestamp(channel.id, now: now),
+    };
+    final gained = groupIds.toList()..sort();
+    // One request is a run of channels, for a run of groups.
+    final jobs = [
+      for (var g = 0; g < gained.length; g += kMaxExplicitChannelValues)
+        for (var c = 0; c < channels.length; c += kMaxExplicitChannelValues)
+          (
+            groups: gained.sublist(
+              g,
+              min(g + kMaxExplicitChannelValues, gained.length),
+            ),
+            channels: channels.sublist(
+              c,
+              min(c + kMaxExplicitChannelValues, channels.length),
+            ),
+          ),
+    ];
+    final session = _lifecycleRef.read(relaySessionProvider.notifier);
+    final failed = <String>{};
+    var requestFailed = false;
+    final events = <NostrEvent>[];
+    for (
+      var start = 0;
+      start < jobs.length;
+      start += _historyRequestConcurrency
+    ) {
+      final wave = jobs.sublist(
+        start,
+        min(start + _historyRequestConcurrency, jobs.length),
+      );
+      // A community switch rebuilds the session under this read: a request
+      // sent now would carry this scope's groups, channels and read marks to
+      // the next one's relay. Retired, none is sent. (A refresh of the same
+      // community does not retire it: what was answered stands.)
+      if (scope != _groups.scopes || !_lifecycleRef.mounted) {
+        return (left: all, requestFailed: false);
+      }
+      // The app went to the background or the connection was lost: what is
+      // left waits, as a retry does.
+      if (!_mentionGateOpen()) {
+        _groups.mentionDue = true;
+        failed.addAll([
+          for (final job in jobs.sublist(start))
+            for (final channel in job.channels) channel.id,
+        ]);
+        break;
+      }
+      // A group the viewer has left since is not read for, nor is a channel
+      // it has left.
+      final current = _mentionGroups().keys.toSet();
+      final joinedNow = _joinedChannelIds();
+      await Future.wait([
+        for (final job in wave)
+          () async {
+            final ids = [
+              for (final id in job.groups)
+                if (current.contains(id)) id,
+            ];
+            final inJob = [
+              for (final channel in job.channels)
+                if (joinedNow.contains(channel.id)) channel,
+            ];
+            if (ids.isEmpty || inJob.isEmpty) return;
+            final request = [
+              for (final channel in inJob)
+                NostrFilter(
+                  kinds: EventKind.channelMessageEventKinds,
+                  tags: {
+                    '#g': ids,
+                    '#h': [channel.id],
+                  },
+                  since: (readAt[channel.id] ?? -1) + 1,
+                  limit: _unreadCatchUpLimit,
+                  extensions: const {'consistency': 'strong'},
+                ),
+            ];
+            try {
+              events.addAll(await session.queryRelay(request));
+            } catch (error) {
+              debugPrint('[ChannelsNotifier] group mentions failed: $error');
+              requestFailed = true;
+              failed.addAll([for (final channel in inJob) channel.id]);
+            }
+          }(),
+      ]);
+    }
+    if (scope != _groups.scopes || !_lifecycleRef.mounted) {
+      return (left: all, requestFailed: false);
+    }
+    final joinedNow = _joinedChannelIds();
+    final mutedChannelIds = _mutedChannelIds();
+    final follows = _lifecycleRef.read(threadFollowsProvider);
+    final recordedAt = <String, int>{};
+    for (final event in events) {
+      final channel = byId[event.channelId];
+      // A channel left while the read was out is not recorded into.
+      if (channel == null || !joinedNow.contains(channel.id)) continue;
+      if (_judgeHistoryEvent(
+        event,
+        channel,
+        myPk,
+        readAt[channel.id],
+        mutedChannelIds,
+        follows,
+      )) {
+        recordedAt[channel.id] = max(
+          recordedAt[channel.id] ?? 0,
+          event.createdAt,
+        );
+      }
+    }
+    if (recordedAt.isNotEmpty) _publishUnreadCatchUp(recordedAt);
+    return (left: failed, requestFailed: requestFailed);
+  }
+
+  /// The channels the viewer is in now, not archived.
+  List<Channel> _joinedChannels() => [
+    for (final channel in state.value ?? const <Channel>[])
+      if (channel.isMember && !channel.isArchived) channel,
+  ];
+
+  Set<String> _joinedChannelIds() => {
+    for (final channel in _joinedChannels()) channel.id,
+  };
+
+  /// Judges one post read from history as the unread catch-up does, and
+  /// records it as unread when it counts. Returns whether it was recorded.
+  bool _judgeHistoryEvent(
+    NostrEvent event,
+    Channel channel,
+    String myPk,
+    int? readAt,
+    Set<String> mutedChannelIds,
+    ThreadFollowsState follows,
+  ) {
+    if (!EventKind.channelMessageEventKinds.contains(event.kind) ||
+        event.pubkey.toLowerCase() == myPk.toLowerCase() ||
+        (readAt != null && event.createdAt <= readAt) ||
+        _unscopedUnreadDeletedIds.contains(event.id) ||
+        _unreadDeletedIdsByChannel[channel.id]?.contains(event.id) == true ||
+        isQuietAgentMessage(event.tags)) {
+      return false;
+    }
+    if (!shouldNotifyForEvent(
+      event,
+      myPk,
+      groups: _mentionGroups(),
+      participatedRootIds: _participatedRootIds,
+      followedRootIds: follows.followedRootIds,
+      authoredRootIds: _authoredRootIds,
+      mutedRootIds: _unfollowedRootIdsIn(
+        channel.isDm,
+        mutedChannelIds.contains(channel.id),
+        follows.unfollowedRootIds,
+      ),
+      mutedChannelIds: mutedChannelIds,
+      channelId: channel.id,
+    )) {
+      return false;
+    }
+    return _recordUnreadEvent(channel, event, myPk).recorded;
+  }
+
   /// The app's clock in Unix seconds, for when the group notices were live.
   int _noticeClockSeconds() =>
       _lifecycleRef
@@ -225,6 +642,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// was not runs now. (A reconnect reads the groups with its own refresh.)
   void _resumeGroupRetry() {
     if (_groups.retryDue) _retryGroupRead();
+    if (_groups.mentionDue) _retryGroupMentions();
     if (_groups.editsDue) _reopenGroupEdits();
   }
 
@@ -277,6 +695,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
     _groups.enabledSeen = author != null;
     _groups.fence = fence;
     _groups.retryDue = false;
+    // A retry of the mentions that came due offline runs now that the
+    // connection is back and this refresh has its fence.
+    if (_groups.mentionDue) _retryGroupMentions();
     if (author == null) {
       _groupNotices.clear();
       _clearGroupEdits();
@@ -579,6 +1000,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
         _rejudgeGroupMentions();
         state = state.whenData((channels) => List<Channel>.of(channels));
       }
+      _groupsGained(installed.difference(before));
       final channels = state.value;
       // Saved when the groups became known too, though they are none: the
       // next launch then knows that.

@@ -443,6 +443,11 @@ extension _UnreadCatchUp on ChannelsNotifier {
           mutedChannelIds: mutedChannelIds,
           channelId: channel.id,
         )) {
+          // Only a group may have made it a mention: the groups installing
+          // later judge it again, from here, with no request.
+          if (readGroupMentionTags(event.tags).isNotEmpty) {
+            _keepGroupPost(channelId, event);
+          }
           continue;
         }
         if (isQuietAgentMessage(event.tags)) {
@@ -570,6 +575,9 @@ extension _UnreadCatchUp on ChannelsNotifier {
             .setIncomplete(incomplete);
         _settledUnreadGeneration = subscriptionGeneration;
         _notifyUnreadReadinessChanged();
+        // The channel list is fresh and what the catch-up fetched is in hand:
+        // the groups gained meanwhile are recovered (see [_groupsGained]).
+        _groupsListLanded(fence);
         if (incomplete) {
           _unreadCatchUpRetry.schedule(_retryUnreadCatchUp);
         } else {

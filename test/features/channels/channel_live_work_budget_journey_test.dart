@@ -5,6 +5,8 @@ import 'package:buzz/features/activity/activity_provider.dart'
     show activityProvider, groupMentionsRecoveryInterval;
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
 import 'package:buzz/features/channels/message_content.dart';
 import 'package:buzz/features/channels/message_content/linked_message_author.dart';
@@ -383,6 +385,154 @@ void main() {
     // The empty roster is one empty page.
     expect(strongRosterReads() - strongRostersBeforeLeave, 1);
     await app.quit();
+  });
+
+  // What a gained group costs the writer: one filter for each muted channel
+  // (or one whose catch-up could not cover it) that the fresh membership list
+  // confirms, in as few requests as the relay allows, and nothing for a launch
+  // whose groups are those saved, however many channels the saved list holds.
+  testWidgets('group mentions: a gain costs the writer one filter per muted '
+      'channel the fresh list confirms, and nothing is read otherwise', (
+    tester,
+  ) async {
+    String channelId(int i) =>
+        '00000000-0000-4000-8000-${i.toRadixString(16).padLeft(12, '0')}';
+    const eng = '22222222-2222-4222-8222-222222222222';
+    const ops = '88888888-8888-4888-8888-888888888888';
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final channels = {
+      for (var i = 1; i <= 130; i++)
+        channelId(i): 'c${i.toString().padLeft(3, '0')}',
+    };
+    final ids = channels.keys.toList();
+    void setRoster(FakeRelay relay, String id, List<String> members) {
+      relay.stored.removeWhere(
+        (event) => event.kind == 39002 && event.getTagValue('d') == id,
+      );
+      relay.seed([
+        relay.sign(
+          kind: 39002,
+          author: relayKeys,
+          createdAt: at,
+          tags: [
+            ['d', id],
+            ['t', 'group'],
+            for (final member in members) ['p', member],
+          ],
+        ),
+      ]);
+    }
+
+    final app = await AppJourney.start(
+      tester,
+      channels: channels,
+      overrides: [
+        channelMutesProvider.overrideWith(() => _Muted(ids.toSet())),
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        for (final (id, handle) in [(eng, 'eng'), (ops, 'ops')]) {
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: at - 1000,
+              tags: [
+                ['d', id],
+                ['name', handle],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', handle],
+                ['mentionable'],
+              ],
+            ),
+          ]);
+        }
+        setRoster(app.relay, eng, [app.relay.pubkey, avery.public]);
+        setRoster(app.relay, ops, [avery.public]);
+      },
+    );
+    await app.openTab('Messages');
+    await app.settle(const Duration(seconds: 12));
+    await app.quit();
+
+    // The writer's reads for the posts that name a gained group (a request is
+    // a run of channel filters), by a launch, read before it is closed.
+    Future<List<List<Map<dynamic, dynamic>>>> relaunch({
+      bool slowList = false,
+    }) async {
+      // With [slowList] the groups install before the channel list lands.
+      final list = slowList
+          ? app.relay.delayQuery(
+              (f) =>
+                  (f['kinds'] as List?)?.contains(39002) == true &&
+                  f['#p'] != null &&
+                  f['#t'] == null,
+            )
+          : null;
+      await app.launch();
+      await app.openTab('Messages');
+      await app.settle(Duration(seconds: slowList ? 2 : 12));
+      if (list != null) {
+        list.complete();
+        await app.settle(const Duration(seconds: 12));
+      }
+      final requests = [
+        for (final query in app.relay.queries)
+          if (query.any(
+            (f) =>
+                f['#g'] != null &&
+                f['#h'] != null &&
+                f['consistency'] == 'strong',
+          ))
+            query,
+      ];
+      await app.quit();
+      return requests;
+    }
+
+    // Unchanged groups: saved with the list, read again, no gain.
+    expect(await relaunch(), isEmpty);
+
+    // While the app is closed it leaves 128 channels and joins ops.
+    for (final id in ids.sublist(2)) {
+      app.relay.stored.removeWhere(
+        (event) => event.kind == 39002 && event.getTagValue('d') == id,
+      );
+    }
+    setRoster(app.relay, ops, [app.relay.pubkey, avery.public]);
+    app.relay.seed([
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: at,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', ops],
+          ['t', 'group'],
+        ],
+      ),
+    ]);
+    // One request, one filter for each of the two channels it is still in.
+    final requests = await relaunch(slowList: true);
+    expect(requests, hasLength(1));
+    expect(
+      {for (final f in requests.single) ...(f['#h'] as List)},
+      {ids[0], ids[1]},
+    );
+    expect(requests.single, hasLength(2));
+
+    // The groups are saved now: the same launch again reads nothing more.
+    expect(await relaunch(), isEmpty);
   });
 
   // NIP-LM's periodic read: while a marked group REQ is open, Activity reads
@@ -2108,4 +2258,21 @@ class _LinkChannels extends ChannelsNotifier {
       memberCount: 1,
     ),
   ];
+}
+
+/// A reader who has muted [muted] channels.
+class _Muted extends ChannelMutesNotifier {
+  _Muted(this.muted);
+  final Set<String> muted;
+
+  @override
+  ChannelMutesState build() => ChannelMutesState(
+    isReady: true,
+    store: ChannelMuteStore(
+      channels: {
+        for (final id in muted)
+          id: const ChannelMuteEntry(muted: true, updatedAt: 1),
+      },
+    ),
+  );
 }
