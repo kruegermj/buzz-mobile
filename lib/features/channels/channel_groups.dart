@@ -15,6 +15,12 @@ class _GroupReads {
   /// Whether the last read had a relay that routes group mentions, or null
   /// before the first.
   bool? enabledSeen;
+
+  /// Unread messages that name a group and that the unread catch-up did not
+  /// admit, by channel and message id. Which groups the viewer is in can
+  /// arrive after that read, and then admits them (see
+  /// [_ChannelThreadFollows._rejudgeGroupMentions]).
+  final skipped = <String, Map<String, NostrEvent>>{};
 }
 
 /// The viewer's groups as one refresh read them. [complete] is false when
@@ -35,6 +41,14 @@ extension ChannelGroupsRefresh on ChannelsNotifier {
 }
 
 extension _ChannelGroupReads on ChannelsNotifier {
+  /// Keeps [event], which the unread catch-up did not admit, to judge again
+  /// once the viewer's groups are known, if it names a group.
+  void _retainGroupSkip(String channelId, NostrEvent event) {
+    if (readGroupMentionTags(event.tags).isEmpty) return;
+    final skipped = _groups.skipped.putIfAbsent(channelId, () => {});
+    if (skipped.length < _unreadCatchUpLimit) skipped[event.id] = event;
+  }
+
   /// Reads again when the relay starts (or stops) routing group mentions
   /// after a list read has already run without (or with) groups.
   void _listenGroupsEnabled() {

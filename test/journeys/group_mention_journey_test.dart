@@ -6,6 +6,9 @@ import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
+import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/shared/profile/profile_event_parser.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
@@ -1079,7 +1082,10 @@ void main() {
       int clock,
     })
   >
-  startWithSlowGroups(WidgetTester tester) async {
+  startWithSlowGroups(
+    WidgetTester tester, {
+    List<Override> overrides = const [],
+  }) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
     var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -1092,6 +1098,7 @@ void main() {
       tester,
       channels: {_general: 'general', _random: 'random'},
       overrides: [
+        ...overrides,
         relayDocumentOverride(
           () => Future.value(
             RelayInformation(
@@ -1214,4 +1221,95 @@ void main() {
     expect(logged.where((line) => line.contains('group read failed')), isEmpty);
     await app.quit();
   });
+
+  for (final muted in [false, true]) {
+    testWidgets('a ${muted ? 'muted ' : ''}channel whose latest message '
+        'mentions the phone’s group shows it once a slow read of the groups '
+        'answers, with no new list read', (tester) async {
+      // A first launch reads the channels; while the app is closed a message
+      // mentions eng.
+      final first = await startWithSlowGroups(
+        tester,
+        overrides: [
+          if (muted) channelMutesProvider.overrideWith(() => _Muted({_random})),
+        ],
+      );
+      first.slowRoster.complete();
+      await first.app.settle(const Duration(seconds: 3));
+      final app = first.app;
+      await app.quit();
+      app.relay.seed([
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng standup moved',
+          createdAt: first.clock + 20,
+          author: first.avery,
+          tags: [
+            ['h', _random],
+            ['g', _eng],
+          ],
+        ),
+      ]);
+      // On this launch the first read of the phone's groups is the slow one.
+      bool readsRosters(Map<String, dynamic> filter) =>
+          (filter['kinds'] as List?)?.contains(39002) == true &&
+          (filter['#t'] as List?)?.contains('group') == true;
+      final slowRoster = app.relay.delayQuery(readsRosters);
+      final before = app.relay.queries.length;
+      await app.launch();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      );
+      await app.openTab('Messages');
+      for (var i = 0; i < 150; i++) {
+        final held = [
+          for (final query in app.relay.queries.skip(before)) ...query,
+        ].any(readsRosters);
+        if (held) break;
+        await app.settle(const Duration(milliseconds: 100));
+      }
+      await app.settle(const Duration(milliseconds: 500));
+      String? random() => app.badges.entries
+          .where((entry) => entry.key.startsWith('random'))
+          .map((entry) => entry.value)
+          .firstOrNull;
+      // The channel list's own roster reads: those without the group opt-in.
+      int listReads() =>
+          [for (final query in app.relay.queries.skip(before)) ...query]
+              .where(
+                (f) =>
+                    (f['kinds'] as List?)?.contains(39002) == true &&
+                    f['#p'] != null &&
+                    f['#t'] == null,
+              )
+              .length;
+      expect(container.read(channelGroupsProvider), isEmpty);
+      expect(random(), muted ? isNull : 'Unread');
+      final reads = listReads();
+      slowRoster.complete();
+      await app.settle(const Duration(seconds: 1));
+      expect(container.read(channelGroupsProvider), isNotEmpty);
+      expect(random(), 'Needs your attention');
+      expect(listReads(), reads);
+      await app.quit();
+    });
+  }
+}
+
+/// A reader who has muted [muted] channels.
+class _Muted extends ChannelMutesNotifier {
+  _Muted(this.muted);
+  final Set<String> muted;
+
+  @override
+  ChannelMutesState build() => ChannelMutesState(
+    isReady: true,
+    store: ChannelMuteStore(
+      channels: {
+        for (final id in muted)
+          id: const ChannelMuteEntry(muted: true, updatedAt: 1),
+      },
+    ),
+  );
 }

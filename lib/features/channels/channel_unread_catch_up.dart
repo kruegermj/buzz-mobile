@@ -436,6 +436,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           mutedChannelIds: mutedChannelIds,
           channelId: channel.id,
         )) {
+          _retainGroupSkip(channelId, event);
           continue;
         }
         if (isQuietAgentMessage(event.tags)) {

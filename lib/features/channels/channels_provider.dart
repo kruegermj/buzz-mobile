@@ -344,6 +344,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       _clearLiveSubscriptions();
       _latestObservedByChannel.clear();
       _observedUnreadEventsByChannel.clear();
+      _groups.skipped.clear();
       _observedUnreadRevisions.touchAll();
       _unreadCaughtUpByChannel.clear();
       _completeWindows.clear();
