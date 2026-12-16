@@ -66,6 +66,13 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
   // content plus JSON escaping, tags, and envelopes.
   // Each record still passes the cache's separate content and signature checks.
   static let maximumPresentationResponseBytes = 2 * 1_024 * 1_024
+  // Each `/query` read (the wake's first read and its group reads) has the same
+  // limit. The extension has about 24 MB, and each community has one read in
+  // flight, so its buffer and decoded events stay a few MB. 2 MB holds the first
+  // read's ten messages per lease and 500 group notices with room to spare, and
+  // about 29,000 roster entries across the reach read's groups. A read past it
+  // fails like any other failed read.
+  static let maximumQueryResponseBytes = 2 * 1_024 * 1_024
 
   private let session: URLSession
   private let makeRetrySession: () -> URLSession
@@ -217,19 +224,22 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       return
     }
     withFederatedIdentity(relayURL: relayURL, privateKey: privateKey) {
-      (assertion, finish: @escaping ((Data?, URLResponse?), Bool) -> Void) in
+      (assertion, finish: @escaping (Result<Data, Error>, Bool) -> Void) in
       self.send(
         url: url, body: body, privateKey: privateKey, federatedIdentity: assertion?.header,
         session: self.session,
         canRetry: {
           self.matchingPrivateKey(for: community) == privateKey && self.isCurrent(assertion)
         }
-      ) { data, response in
-        finish((data, response), BuzzRelayAssertionIssuer.isChallenge(response))
+      ) { result in
+        guard case .failure(BuzzNotificationDownload.Failure.challenged) = result else {
+          finish(result, false)
+          return
+        }
+        finish(result, true)
       }
     } completion: { result, assertion in
-      let (data, response) = result
-      guard let events = self.decode(data, response, community: community, assertion: assertion)
+      guard let events = self.decode(result, community: community, assertion: assertion)
       else {
         completion([], assertion)
         return
@@ -244,8 +254,8 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
         self.send(
           url: url, body: groupBody, privateKey: privateKey,
           federatedIdentity: assertion?.header, session: self.session, timeout: 4, canRetry: nil
-        ) { data, response in
-          then(self.decode(data, response, community: community, assertion: assertion))
+        ) { result in
+          then(self.decode(result, community: community, assertion: assertion))
         }
       }
       func finish(_ found: [VerifiedNostrEvent], _ groups: PushWakeGroups) {
@@ -310,15 +320,14 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     }
   }
 
-  /// `data` as events, when the account and its assertion are still current
-  /// and the relay answered with success.
+  /// The response as events, when the account and its assertion are still current
+  /// and the relay answered with success within the size limit.
   private func decode(
-    _ data: Data?, _ response: URLResponse?, community: PushLeaseCommunity,
+    _ result: Result<Data, Error>, community: PushLeaseCommunity,
     assertion: BuzzRelayAssertion?
   ) -> [VerifiedNostrEvent]? {
     guard matchingPrivateKey(for: community) != nil, isCurrent(assertion),
-      let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
-      let data
+      case .success(let data) = result
     else { return nil }
     return try? JSONDecoder().decode([VerifiedNostrEvent].self, from: data)
   }
@@ -374,10 +383,6 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     return assertionIssuer?.isCurrent(assertion) ?? false
   }
 
-  /// Sends one signed `/query`. A timeout or dropped connection is retried once on a new
-  /// session, because the failed attempt may have used a pooled connection that went stale
-  /// when the network path changed. Each attempt is signed afresh so the relay's NIP-98
-  /// replay guard accepts it. `canRetry` rechecks the account first; nil means no retry.
   public func cancel() {
     retryLock.lock()
     isCancelled = true
@@ -387,11 +392,16 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     sessions.forEach { $0.invalidateAndCancel() }
   }
 
+  /// Sends one signed `/query`, reading at most `maximumQueryResponseBytes`; a larger,
+  /// non-2xx or challenged response fails. A timeout or dropped connection is retried once
+  /// on a new session, because the failed attempt may have used a pooled connection that
+  /// went stale when the network path changed. Each attempt is signed afresh so the relay's
+  /// NIP-98 replay guard accepts it. `canRetry` rechecks the account first; nil means no retry.
   private func send(
     url: URL, body: Data, privateKey: String, federatedIdentity: String?, session: URLSession,
     timeout: TimeInterval = 8,
     canRetry: (() -> Bool)?,
-    completion: @escaping (Data?, URLResponse?) -> Void
+    completion: @escaping (Result<Data, Error>) -> Void
   ) {
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
@@ -403,25 +413,29 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
         url: url, method: "POST", body: body, privateKeyHex: privateKey
       )
     else {
-      completion(nil, nil)
+      completion(.failure(URLError(.userAuthenticationRequired)))
       return
     }
     request.setValue(auth, forHTTPHeaderField: "Authorization")
     if let federatedIdentity {
       request.setValue(federatedIdentity, forHTTPHeaderField: "Nostr-Federated-Identity")
     }
-    let task = session.dataTask(with: request) { data, response, error in
-      guard let error = error as? URLError,
+    // The transfer refuses redirects for a signed request, which would otherwise forward
+    // its proof and federated identity header to the target.
+    BuzzNotificationDownload.start(
+      request: request, session: session, maximumBytes: Self.maximumQueryResponseBytes
+    ) { result in
+      guard case .failure(let error as URLError) = result,
         [.timedOut, .networkConnectionLost].contains(error.code), canRetry?() == true
       else {
-        completion(data, response)
+        completion(result)
         return
       }
       // Creating the retry under the lock means cancel() either stops it or sees its session.
       self.retryLock.lock()
       guard !self.isCancelled else {
         self.retryLock.unlock()
-        completion(data, response)
+        completion(result)
         return
       }
       defer { self.retryLock.unlock() }
@@ -430,14 +444,11 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       self.send(
         url: url, body: body, privateKey: privateKey, federatedIdentity: federatedIdentity,
         session: retrySession, canRetry: nil
-      ) { data, response in
+      ) { result in
         retrySession.finishTasksAndInvalidate()
-        completion(data, response)
+        completion(result)
       }
     }
-    // A redirect would forward the federated identity header to its target, so it is refused.
-    task.delegate = BuzzRedirectRefusal.shared
-    task.resume()
   }
 
   private func resolvePresentation(
@@ -908,18 +919,5 @@ extension PushLeaseCommunity {
       }
     components.path = ""
     return components.url
-  }
-}
-
-/// Refuses every redirect, so a signed relay request never forwards its proof or assertion.
-final class BuzzRedirectRefusal: NSObject, URLSessionTaskDelegate, Sendable {
-  static let shared = BuzzRedirectRefusal()
-
-  func urlSession(
-    _ session: URLSession, task: URLSessionTask,
-    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-    completionHandler: @escaping (URLRequest?) -> Void
-  ) {
-    completionHandler(nil)
   }
 }

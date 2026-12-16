@@ -20,6 +20,17 @@ final class BuzzNotificationDownload: NSObject, URLSessionDataDelegate, @uncheck
     self.completion = completion
   }
 
+  /// Runs the transfer on `session` as the task's own delegate, so the caller keeps
+  /// owning (and can cancel) the session.
+  static func start(
+    request: URLRequest, session: URLSession,
+    maximumBytes: Int, completion: @escaping (Result<Data, Error>) -> Void
+  ) {
+    let task = session.dataTask(with: request)
+    task.delegate = BuzzNotificationDownload(maximumBytes: maximumBytes, completion: completion)
+    task.resume()
+  }
+
   static func start(
     request: URLRequest, configuration: URLSessionConfiguration,
     maximumBytes: Int, completion: @escaping (Result<Data, Error>) -> Void
@@ -67,8 +78,11 @@ final class BuzzNotificationDownload: NSObject, URLSessionDataDelegate, @uncheck
     _ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?
   ) {
     defer {
-      session.finishTasksAndInvalidate()
-      self.session = nil
+      // Only a session this transfer created is its to end.
+      if let owned = self.session {
+        owned.finishTasksAndInvalidate()
+        self.session = nil
+      }
     }
     if let error = failure ?? error {
       completion(.failure(error))

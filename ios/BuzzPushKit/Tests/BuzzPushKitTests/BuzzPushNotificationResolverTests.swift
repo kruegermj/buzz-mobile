@@ -129,14 +129,21 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
   }
 
   func testGroupOnlyMentionResolvesThroughTheMentionLease() throws {
-    try assertGroupOnlyMention(rosterReadable: true)
+    try assertGroupOnlyMention(.readable)
   }
 
-  func testGroupOnlyMentionWithAnUnreadableRosterIsWithheld() throws {
-    try assertGroupOnlyMention(rosterReadable: false)
+  /// A group read that fails, including one past the size limit, keeps the
+  /// direct mention the first read found and withholds the group-only one.
+  func testGroupOnlyMentionWithAFailedGroupReadIsWithheld() throws {
+    for failure in [GroupRead.unreadableRoster, .oversizedRoster, .oversizedGroupMessages] {
+      URLProtocolStub.reset()
+      try assertGroupOnlyMention(failure)
+    }
   }
 
-  private func assertGroupOnlyMention(rosterReadable: Bool) throws {
+  private enum GroupRead { case readable, unreadableRoster, oversizedRoster, oversizedGroupMessages }
+
+  private func assertGroupOnlyMention(_ groupRead: GroupRead) throws {
     let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
     let groupID = "223e4567-e89b-42d3-a456-426614174001"
     func relayEvent(_ kind: Int, _ tags: [[String]]) throws -> VerifiedNostrEvent {
@@ -152,6 +159,9 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     let mention = try Self.signedEvent(
       privateKey: Self.profilePrivateKey, createdAt: Self.now, kind: 9,
       tags: [["h", Self.channelID], ["g", groupID]], content: "@eng ship it")
+    let direct = try Self.signedEvent(
+      privateKey: Self.profilePrivateKey, createdAt: Self.now - 60, kind: 9,
+      tags: [["h", Self.channelID], ["p", Self.ownPubkey]], content: "direct ping")
     // Group state signed by someone else counts for nothing.
     let forged = try Self.signedEvent(
       privateKey: Self.profilePrivateKey, createdAt: Self.now - 600, kind: 44100,
@@ -164,15 +174,24 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
       bodies.append(body)
       lock.unlock()
       let events: [VerifiedNostrEvent]
+      var oversized = false
       if body.contains("39002") {
         // The reach read asks for the named groups' metadata and rosters.
-        events = rosterReadable ? [metadata, roster] : [metadata]
+        events = groupRead == .unreadableRoster ? [metadata] : [metadata, roster]
+        oversized = groupRead == .oversizedRoster
       } else if body.contains("#g") {
         events = [metadata, mention]
+        oversized = groupRead == .oversizedGroupMessages
       } else {
-        events = [joined, forged]
+        events = [joined, forged, direct]
       }
-      return Self.response(request, status: 200, data: try JSONEncoder().encode(events))
+      // Valid JSON, but past the limit, so it would decode if read in full.
+      var data =
+        oversized
+        ? Data(repeating: 0x20, count: BuzzPushNotificationResolver.maximumQueryResponseBytes)
+        : Data()
+      data.append(try JSONEncoder().encode(events))
+      return Self.response(request, status: 200, data: data)
     }
     let community = PushLeaseCommunity(
       id: "community-id", name: "Community", relayUrl: "https://relay.example",
@@ -185,9 +204,9 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
       notificationSessionID: "test-session")
     let result = resolve(makeResolver(communitiesData: try snapshotData([community])))
 
-    guard rosterReadable else {
+    guard groupRead == .readable else {
       // A group-only mention whose reach can't be counted doesn't show.
-      XCTAssertNil(result)
+      XCTAssertEqual(result?.body, "direct ping", "\(groupRead)")
       return
     }
     XCTAssertEqual(result?.body, "@eng ship it")
