@@ -59,9 +59,15 @@ class _GroupReads {
   /// connection asks for notices from then on.
   int? noticesLiveAt;
 
+  /// Counts the times everything was forgotten, so a read begun before one
+  /// can tell, and drop what it found instead of keeping it for the next
+  /// community.
+  int scopes = 0;
+
   /// Forgets everything, for another community or identity: nothing counted
   /// or queued for one carries into the next.
   void reset() {
+    scopes++;
     mentionPending.clear();
     mentionRetry.cancel();
     mentionRead = Future.value();
@@ -179,6 +185,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
         final fence = _groups.fence;
         final channels = state.value;
         if (!_lifecycleRef.mounted || _groups.mentionPending.isEmpty) return;
+        final scope = _groups.scopes;
         final joined = {
           for (final channel in channels ?? const <Channel>[])
             if (channel.isMember && !channel.isArchived) channel.id: channel,
@@ -216,7 +223,8 @@ extension _ChannelGroupReads on ChannelsNotifier {
             failed[id] = group.ids;
           }
         }
-        if (!_lifecycleRef.mounted) return;
+        // What failed in a community left meanwhile is not the next one's.
+        if (!_lifecycleRef.mounted || scope != _groups.scopes) return;
         for (final entry in failed.entries) {
           _groups.mentionPending
               .putIfAbsent(entry.key, () => {})
@@ -296,6 +304,10 @@ extension _ChannelGroupReads on ChannelsNotifier {
           min(start + _historyRequestConcurrency, requests.length),
         ))
           () async {
+            // A community switch rebuilds the session under this read: a
+            // request sent now would carry this scope's groups, channels and
+            // read marks to the next one's relay. Retired, none is sent.
+            if (!fence.isCurrent) return;
             try {
               events.addAll(await session.queryRelay(request));
             } catch (error) {
@@ -480,6 +492,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
               '#t': const ['group'],
             },
             operation: 'Group memberships',
+            ensureCurrent: fence.ensureCurrent,
             // After a notice a replica can still list a group the viewer
             // has left.
             strong: strong,

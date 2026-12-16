@@ -14,6 +14,7 @@ import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
 import 'package:buzz/shared/mentions/mention_tags.dart';
 import 'package:buzz/shared/relay/relay_author_provider.dart';
+import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
 import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -2322,6 +2323,103 @@ void main() {
     await app.quit();
   });
 
+  // When the first read of the relay's document failed, Retry reads it again
+  // at once instead of waiting for the next scheduled read (five minutes).
+  testWidgets('Retry of a send that waits on a relay document that failed to '
+      'load reads it again, and the send carries its group', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    var answers = true;
+    var reads = 0;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        verifiedProfileDiscoveryFetchProvider.overrideWith(
+          (ref) => () async {
+            reads++;
+            if (!answers) throw Exception('NIP-11 status 503');
+            return {
+              'self': relayKeys.public,
+              'supported_extensions': ['buzz-mentionable-groups'],
+            };
+          },
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: clock - 1000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'morning',
+            createdAt: clock - 100,
+            author: avery,
+            tags: [
+              ['h', _general],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [
+          app.relay.pubkey,
+          avery.public,
+        ], at: clock);
+      },
+    );
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      composer,
+      '${tester.widget<TextField>(composer).controller!.text}hello',
+    );
+    await app.settle(const Duration(seconds: 2));
+    // The draft is saved, and the document fails on the next start.
+    await app.quit();
+    answers = false;
+    await app.launch();
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.textContaining('hello', findRichText: true));
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle(const Duration(seconds: 2));
+    expect(app.sees('Couldn’t check members'), isTrue);
+    expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
+    // The endpoint is back; Retry reads the document now, not in five minutes.
+    answers = true;
+    final before = reads;
+    await app.tapText('Retry');
+    await app.settle(const Duration(seconds: 2));
+    expect(reads, greaterThan(before));
+    app.expectSees(['1 member of @eng is not in this conversation']);
+    await app.tapText('Do nothing');
+    final sent = app.sent(EventKind.streamMessage).single;
+    expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
+    await app.quit();
+  });
+
   // The check a send makes of its groups runs once for two taps.
   testWidgets('a second tap on Send, while the groups are being read for the '
       'first, reads nothing more', (tester) async {
@@ -2425,6 +2523,44 @@ void main() {
     now = now.add(const Duration(minutes: 5));
     await app.settle(_listReads);
     expect(container.read(channelGroupsProvider)[_eng]?.group?.handle, 'eng');
+    await app.quit();
+  });
+
+  // A tap on a draft that has changed since is another send: the one waiting
+  // on the group lookup stops, and the edited message goes out.
+  testWidgets('Send tapped on an edited draft, while the groups of the first '
+      'are being read, sends the edited one', (tester) async {
+    final run = await startInEng(tester);
+    final app = run.app;
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    final held = app.relay.delayQuery(sendTimeRead);
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle(const Duration(milliseconds: 300));
+    await tester.enterText(composer, 'a plain note');
+    await app.settle(const Duration(milliseconds: 300));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle(const Duration(seconds: 1));
+    expect(
+      [for (final m in app.sent(EventKind.streamMessage)) m.content],
+      ['a plain note'],
+    );
+    // The lookup of the first answers, too late for that draft.
+    held.complete();
+    await app.settle(const Duration(seconds: 2));
+    if (app.sees('1 member of @eng')) await app.tapText('Do nothing');
+    expect(
+      [for (final m in app.sent(EventKind.streamMessage)) m.content],
+      ['a plain note'],
+    );
     await app.quit();
   });
 

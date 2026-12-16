@@ -132,6 +132,21 @@ class _GroupSupportUnknown implements Exception {
   const _GroupSupportUnknown();
 }
 
+/// Retry for a send that waits on the relay's document: the document is read
+/// again at once (or the read already out is joined), then the send is.
+Future<void> _readRelayDocumentThen(
+  BuildContext context,
+  WidgetRef ref,
+  VoidCallback send,
+) async {
+  try {
+    await ref.read(verifiedProfilesProvider.notifier).refreshRelayDocument();
+  } catch (error) {
+    debugPrint('[CommunityGroups] relay document read failed: $error');
+  }
+  if (context.mounted) send();
+}
+
 /// A mentioned group whose members can't be read offline.
 class _GroupReachUnknown implements Exception {
   final String handle;
@@ -580,7 +595,11 @@ _scanAndChooseMentions(
         _scanFailureMessage(error),
         kind: ToastKind.error,
         // A failed roster read is worth another try; a mention limit is not.
-        onRetry: error is MentionTagException ? null : retrySend,
+        onRetry: error is MentionTagException
+            ? null
+            : error is _GroupSupportUnknown
+            ? () => unawaited(_readRelayDocumentThen(context, ref, retrySend))
+            : retrySend,
       );
     }
     return null;

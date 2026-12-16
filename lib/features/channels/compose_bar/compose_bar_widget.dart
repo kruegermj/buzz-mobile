@@ -127,9 +127,10 @@ class ComposeBar extends HookConsumerWidget {
       [iosAttachmentPopover],
     );
     final isSending = useState(false);
-    // Set from the start of a send's checks: a second tap meanwhile would
-    // read the groups again.
-    final checkingSend = useRef(false);
+    // The draft revision a send's checks are running for: a second tap on the
+    // same draft meanwhile would read the groups again. A tap on a newer
+    // draft is another send, and the older one stops at its revision check.
+    final checkingSend = useRef<int?>(null);
     final uploadError = useState<String?>(null);
     final uploadingCount = useState(0);
     final uploadProgress = useState(0.0);
@@ -622,8 +623,8 @@ class ComposeBar extends HookConsumerWidget {
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
       final channelActions = ref.read(channelActionsProvider);
-      if (checkingSend.value) return;
-      checkingSend.value = true;
+      if (checkingSend.value == submittedDraftRevision) return;
+      checkingSend.value = submittedDraftRevision;
       final ({_NonMemberMentionScan scan, _OutgoingMentions outgoing})? checked;
       try {
         checked = await _scanAndChooseMentions(
@@ -638,7 +639,9 @@ class ComposeBar extends HookConsumerWidget {
           retrySend: () => unawaited(send(retry)),
         );
       } finally {
-        checkingSend.value = false;
+        if (checkingSend.value == submittedDraftRevision) {
+          checkingSend.value = null;
+        }
       }
       // Null: nothing is sent and the draft is untouched.
       if (checked == null) return;

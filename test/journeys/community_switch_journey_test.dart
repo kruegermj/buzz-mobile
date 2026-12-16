@@ -37,6 +37,8 @@ Future<(AppJourney, FakeRelay, Community, Community)> _start(
   bool extraChats = false,
   bool sameKey = false,
   List<Override> overrides = const [],
+  Map<String, String>? channels,
+  void Function(AppJourney app)? seed,
 }) async {
   late Community first, second;
   late FakeRelay other;
@@ -48,10 +50,13 @@ Future<(AppJourney, FakeRelay, Community, Community)> _start(
   );
   final app = await AppJourney.start(
     tester,
-    channels: {_channel: 'general', if (extraChats) _otherChannel: 'projects'},
+    channels:
+        channels ??
+        {_channel: 'general', if (extraChats) _otherChannel: 'projects'},
     useSavedCommunities: true,
     overrides: overrides,
     beforeLaunch: (app) {
+      seed?.call(app);
       other = FakeRelay(keys: sameKey ? app.relay.keys : null);
       app.relay.otherHosts['second.test'] = other;
       if (extraChats) {
@@ -327,6 +332,108 @@ void main() {
     for (final held in slowRosters) {
       held.complete();
     }
+    await app.quit();
+  });
+
+  // The read of a gained group's mentions goes out in batches of 128
+  // channels, four at a time. Switching community while they are out must not
+  // send the rest to the new community's relay, which would learn the old
+  // one's groups, channels and read marks.
+  testWidgets('a switch while the mentions of a gained group are read sends '
+      'no later batch to the next community', (tester) async {
+    String channelId(int i) =>
+        '00000000-0000-4000-8000-${i.toRadixString(16).padLeft(12, '0')}';
+    const eng = '22222222-2222-4222-8222-222222222222';
+    final relayKeys = nostr.Keys.generate();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    late final Completer<void> roster;
+    bool readsGroups(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39002) == true &&
+        (filter['#t'] as List?)?.contains('group') == true;
+    final (app, other, _, _) = await _start(
+      tester,
+      channels: {
+        for (var i = 1; i <= 513; i++)
+          channelId(i): 'c${i.toString().padLeft(3, '0')}',
+      },
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      seed: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: at - 1000,
+            tags: [
+              ['d', eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            createdAt: at,
+            tags: [
+              ['d', eng],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+            ],
+          ),
+        ]);
+        roster = app.relay.delayQuery(readsGroups);
+      },
+    );
+    await app.openTab('Home');
+    // The first wave of four batches is held (a request waits eight seconds
+    // for its answer); the fifth is yet to be sent.
+    final held = [
+      for (var i = 0; i < 4; i++)
+        app.relay.delayQuery((filter) => filter['#g'] != null),
+    ];
+    roster.complete();
+    await app.settle(const Duration(seconds: 1));
+    expect(
+      app.relay.queries.where((q) => q.any((f) => f['#g'] != null)),
+      hasLength(4),
+    );
+    tester
+        .widget<CatchUpPage>(find.byType(CatchUpPage))
+        .communityActions
+        .firstWhere((action) => action.label == 'Switch community')
+        .onPressed();
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.text('second').first);
+    await app.settle(const Duration(seconds: 2));
+    // Switched, with the first four still out.
+    expect(
+      ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      ).read(activeCommunityProvider).value?.name,
+      'second',
+    );
+    for (final request in held) {
+      request.complete();
+    }
+    await app.settle(const Duration(seconds: 15));
+    // Nothing of the first community's groups reached the second relay.
+    expect([
+      for (final query in other.queries)
+        for (final filter in query)
+          if (filter['#g'] != null) filter,
+    ], isEmpty);
     await app.quit();
   });
 

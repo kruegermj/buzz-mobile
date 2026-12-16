@@ -241,6 +241,18 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
     });
   }
 
+  /// Reads the community's NIP-11 document now, for a caller that cannot wait
+  /// for the next scheduled read (a failed one is not tried again for five
+  /// minutes): starts the discovery read, or joins the one already out.
+  /// Completes when it has settled, read or not; the document is in
+  /// [relayDocumentProvider] if it was.
+  Future<void> refreshRelayDocument() {
+    _documentWanted = true;
+    if (!_connected) return Future.value();
+    if (_discoveryInFlight) return _discoveryDone?.future ?? Future.value();
+    return _refreshDiscovery(_generation);
+  }
+
   Future<void> _onConnected(int generation) async {
     if (generation != _generation) return;
     await _refreshDiscovery(generation);

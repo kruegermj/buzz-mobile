@@ -86,6 +86,8 @@ import 'mentions/mention_candidates.dart';
 import 'mentions/mention_candidates_provider.dart';
 import 'mentions/mention_ranking.dart';
 import 'mentions/mentionable_groups_provider.dart';
+import '../../shared/verified_profiles/verified_profile_directory.dart'
+    show verifiedProfilesProvider;
 import 'mentions/stable_mention_rows.dart';
 import 'photo_library.dart';
 import 'voice_note_attachment.dart';
