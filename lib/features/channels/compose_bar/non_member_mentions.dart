@@ -582,13 +582,11 @@ _scanAndChooseMentions(
   required List<ChannelMember>? draftMembers,
   required bool queuesOffline,
   required VoidCallback retrySend,
-  required int Function() draftRevision,
-  required int submittedRevision,
+  required bool Function() applies,
 }) async {
-  // Whether the draft is still the one this send was made of. A check that
-  // outlived its draft says nothing of it: no prompt, no toast, and a Retry it
-  // offered sends nothing for another draft.
-  bool applies() => draftRevision() == submittedRevision;
+  // [applies]: whether the draft is still the one this send was made of. A
+  // check that outlived its draft says nothing of it: no prompt, no toast, and
+  // a Retry it offered sends nothing for another draft.
   void retryIfApplies(VoidCallback retry) {
     if (applies()) retry();
   }

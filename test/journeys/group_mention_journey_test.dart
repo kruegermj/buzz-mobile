@@ -13,6 +13,7 @@ import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart'
 import 'package:buzz/shared/profile/profile_event_parser.dart';
 import 'package:buzz/shared/profile/user_cache_provider.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
+import 'package:buzz/shared/drafts/compose_drafts_provider.dart';
 import 'package:buzz/shared/mentions/mention_tags.dart';
 import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
@@ -2484,6 +2485,194 @@ void main() {
     });
   }
 
+  // A failed send's row in the composer, as a recovered upload leaves one:
+  // saved text that names eng, with a Retry of its own.
+  Future<void> seedFailedRow(
+    ({
+      AppJourney app,
+      ProviderContainer container,
+      nostr.Keys relayKeys,
+      nostr.Keys avery,
+      int clock,
+    })
+    run,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'compose_drafts_v1:https://relay.test:${run.app.relay.pubkey}',
+      jsonEncode([
+        {
+          'key': 'upload:row-1',
+          'channel_id': _general,
+          'text': '@eng from a row',
+          'mentions': [
+            {'start': 0, 'end': 4, 'pubkey': groupMentionKey(_eng)},
+          ],
+          'updated_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+        },
+      ]),
+    );
+    run.container.invalidate(composeDraftsProvider);
+  }
+
+  // A row's Retry and the composer's Send are different sends: one waiting on
+  // its check of the groups does not hold up the other.
+  testWidgets('a composer Send during a failed row’s check of its groups '
+      'still sends', (tester) async {
+    final run = await startInEng(tester);
+    final app = run.app;
+    await seedFailedRow(run);
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await app.settle(const Duration(seconds: 1));
+    // The composer's draft is written first, so its revision is the one the
+    // row's check starts under.
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(find.byType(TextField), 'a plain note');
+    await app.settle(const Duration(milliseconds: 500));
+    final held = app.relay.delayQuery(sendTimeRead);
+    await tester.tap(find.bySemanticsLabel(RegExp('^Retry @eng')));
+    await app.settle(const Duration(milliseconds: 500));
+    expect(sendTimeReads(app.relay), 1);
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle(const Duration(seconds: 1));
+    expect(
+      [for (final m in app.sent(EventKind.streamMessage)) m.content],
+      ['a plain note'],
+    );
+    held.complete();
+    await app.settle(const Duration(seconds: 1));
+    await app.quit();
+  });
+
+  testWidgets('a failed row’s Retry during the composer’s check of its groups '
+      'still runs', (tester) async {
+    final run = await startInEng(tester);
+    final app = run.app;
+    await seedFailedRow(run);
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    final held = app.relay.delayQuery(sendTimeRead);
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle(const Duration(milliseconds: 500));
+    expect(sendTimeReads(app.relay), 1);
+    await tester.tap(find.bySemanticsLabel(RegExp('^Retry @eng')));
+    await app.settle(const Duration(milliseconds: 500));
+    // The row's own check read the group too.
+    expect(sendTimeReads(app.relay), 2);
+    held.complete();
+    await app.settle(const Duration(seconds: 1));
+    await app.quit();
+  });
+
+  // The Retry a failed check of a row offers is the row's: typing in the
+  // composer meanwhile does not take it away.
+  testWidgets('typing in the composer before the Retry of a failed row’s '
+      'check of its groups still sends the row', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    var answers = false;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        verifiedProfileDiscoveryFetchProvider.overrideWith(
+          (ref) => () async {
+            if (!answers) throw Exception('NIP-11 status 503');
+            return {
+              'self': relayKeys.public,
+              'supported_extensions': ['buzz-mentionable-groups'],
+            };
+          },
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: clock - 1000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'morning',
+            createdAt: clock - 100,
+            author: avery,
+            tags: [
+              ['h', _general],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [
+          app.relay.pubkey,
+          avery.public,
+        ], at: clock);
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'compose_drafts_v1:https://relay.test:${app.relay.pubkey}',
+      jsonEncode([
+        {
+          'key': 'upload:row-1',
+          'channel_id': _general,
+          'text': '@eng from a row',
+          'mentions': [
+            {'start': 0, 'end': 4, 'pubkey': groupMentionKey(_eng)},
+          ],
+          'updated_at': clock,
+        },
+      ]),
+    );
+    container.invalidate(composeDraftsProvider);
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await app.settle(const Duration(seconds: 1));
+    // The relay's document is unread, so the check of the row's group fails.
+    await tester.tap(find.bySemanticsLabel(RegExp('^Retry @eng')));
+    await app.settle(const Duration(seconds: 2));
+    expect(app.sees('Couldn’t check members'), isTrue);
+    // Something typed in the composer, the endpoint back, and Retry on the
+    // error: the row's, not the composer's.
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(find.byType(TextField), 'meanwhile');
+    await app.settle(const Duration(milliseconds: 500));
+    answers = true;
+    await tester.tap(find.text('Retry').last);
+    await app.settle(const Duration(seconds: 2));
+    app.expectSees(['1 member of @eng is not in this conversation']);
+    await app.tapText('Do nothing');
+    final sent = app.sent(EventKind.streamMessage).single;
+    expect(sent.content, '@eng from a row');
+    expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
+    await app.quit();
+  });
+
   // The check a send makes of its groups runs once for two taps.
   testWidgets('a second tap on Send, while the groups are being read for the '
       'first, reads nothing more', (tester) async {
@@ -4168,6 +4357,73 @@ void main() {
     await app.settle(const Duration(seconds: 30));
     // The four answered, the fifth sent: five, not another round of them.
     expect(mentionReads(app.relay), 5);
+    await app.quit();
+  });
+
+  // A channel left in the middle of a read is not asked about in the waves
+  // still to go.
+  testWidgets('a channel left while the mentions of a group are read in 513 '
+      'channels is dropped from the waves to come', (tester) async {
+    String channelId(int i) =>
+        '00000000-0000-4000-8000-${i.toRadixString(16).padLeft(12, '0')}';
+    final run = await startManyMuted(tester, 513);
+    final app = run.app;
+    final left = channelId(513);
+    final held = [
+      for (var i = 0; i < 4; i++)
+        app.relay.delayQuery((filter) => filter['#g'] != null),
+    ];
+    run.roster.complete();
+    await app.settle(const Duration(seconds: 1));
+    expect(mentionReads(app.relay), 4);
+    // Removed from the last channel, whose request would be the fifth.
+    app.relay.stored.removeWhere(
+      (event) => event.kind == 39002 && event.getTagValue('d') == left,
+    );
+    app.relay.seed([
+      app.relay.sign(
+        kind: 39002,
+        author: run.relayKeys,
+        createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 5,
+        tags: [
+          ['d', left],
+          ['p', run.avery.public],
+        ],
+      ),
+    ]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberRemovedNotification,
+        createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 6,
+        author: run.relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', left],
+        ],
+      ),
+    );
+    // The list is read again, and no longer holds the channel; the first wave
+    // is let go only then (its requests wait eight seconds).
+    for (var n = 0; n < 70; n++) {
+      final listed = run.container
+          .read(channelsProvider)
+          .value
+          ?.any((channel) => channel.id == left && channel.isMember);
+      if (listed == false) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    for (final request in held) {
+      request.complete();
+    }
+    await app.settle(const Duration(seconds: 10));
+    expect(
+      app.relay.queries.where(
+        (q) =>
+            q.any((f) => f['#g'] != null && (f['#h'] as List).contains(left)),
+      ),
+      isEmpty,
+    );
+    expect(mentionReads(app.relay), 4);
     await app.quit();
   });
 

@@ -262,18 +262,22 @@ extension _ChannelGroupReads on ChannelsNotifier {
           )).channels.add(joined[entry.key]!);
         }
         final failed = <String, Set<String>>{};
+        var requestFailed = false;
         for (final group in byGroups.values) {
-          Set<String> failedIds = {for (final c in group.channels) c.id};
+          var left = {for (final c in group.channels) c.id};
           try {
-            failedIds = await _readGroupMentions(
+            final result = await _readGroupMentions(
               group.ids,
               group.channels,
               scope,
             );
+            left = result.left;
+            requestFailed |= result.requestFailed;
           } catch (error) {
             debugPrint('[ChannelsNotifier] group mentions failed: $error');
+            requestFailed = true;
           }
-          for (final id in failedIds) {
+          for (final id in left) {
             failed[id] = group.ids;
           }
         }
@@ -284,7 +288,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
               .putIfAbsent(entry.key, () => {})
               .addAll(entry.value);
         }
-        if (failed.isNotEmpty) {
+        // A retry is for requests that failed: what was parked for the
+        // foreground waits for it, with no timer.
+        if (requestFailed) {
           _groups.mentionRetry.schedule(_retryGroupMentions);
         } else if (_groups.mentionPending.isEmpty) {
           _groups.mentionRetry.cancel();
@@ -307,16 +313,19 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// answers is applied (a refresh of the same community does not retire the
   /// read; leaving it does); before each wave the app is checked to be in front
   /// and connected, and groups the viewer has left are dropped. Returns the
-  /// channels still to read: those of the requests that failed or never went,
-  /// or all of them when the community was left.
-  Future<Set<String>> _readGroupMentions(
+  /// channels still to read (`left`): those of the requests that failed or
+  /// never went, or all of them when the community was left; and whether a
+  /// request failed (as against a read parked for the foreground).
+  Future<({Set<String> left, bool requestFailed})> _readGroupMentions(
     Set<String> groupIds,
     List<Channel> channels,
     int scope,
   ) async {
     final all = {for (final channel in channels) channel.id};
     final myPk = _lifecycleRef.read(myPubkeyProvider);
-    if (myPk == null || channels.isEmpty || groupIds.isEmpty) return {};
+    if (myPk == null || channels.isEmpty || groupIds.isEmpty) {
+      return (left: <String>{}, requestFailed: false);
+    }
     final byId = {for (final channel in channels) channel.id: channel};
     final now = currentUnixSeconds();
     final readAt = {
@@ -343,6 +352,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
     ];
     final session = _lifecycleRef.read(relaySessionProvider.notifier);
     final failed = <String>{};
+    var requestFailed = false;
     final events = <NostrEvent>[];
     for (
       var start = 0;
@@ -357,7 +367,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // sent now would carry this scope's groups, channels and read marks to
       // the next one's relay. Retired, none is sent. (A refresh of the same
       // community does not retire it: what was answered stands.)
-      if (scope != _groups.scopes || !_lifecycleRef.mounted) return all;
+      if (scope != _groups.scopes || !_lifecycleRef.mounted) {
+        return (left: all, requestFailed: false);
+      }
       // The app went to the background or the connection was lost: what is
       // left waits, as a retry does.
       if (!_mentionGateOpen()) {
@@ -368,8 +380,10 @@ extension _ChannelGroupReads on ChannelsNotifier {
         ]);
         break;
       }
-      // A group the viewer has left since is not read for.
+      // A group the viewer has left since is not read for, nor is a channel
+      // it has left.
       final current = _mentionGroups();
+      final joinedNow = _joinedChannelIds();
       await Future.wait([
         for (final job in wave)
           () async {
@@ -377,9 +391,13 @@ extension _ChannelGroupReads on ChannelsNotifier {
               for (final id in job.groups)
                 if (current.contains(id)) id,
             ];
-            if (ids.isEmpty) return;
-            final request = [
+            final inJob = [
               for (final channel in job.channels)
+                if (joinedNow.contains(channel.id)) channel,
+            ];
+            if (ids.isEmpty || inJob.isEmpty) return;
+            final request = [
+              for (final channel in inJob)
                 NostrFilter(
                   kinds: EventKind.channelMessageEventKinds,
                   tags: {
@@ -395,18 +413,23 @@ extension _ChannelGroupReads on ChannelsNotifier {
               events.addAll(await session.queryRelay(request));
             } catch (error) {
               debugPrint('[ChannelsNotifier] group mentions failed: $error');
-              failed.addAll([for (final channel in job.channels) channel.id]);
+              requestFailed = true;
+              failed.addAll([for (final channel in inJob) channel.id]);
             }
           }(),
       ]);
     }
-    if (scope != _groups.scopes || !_lifecycleRef.mounted) return all;
+    if (scope != _groups.scopes || !_lifecycleRef.mounted) {
+      return (left: all, requestFailed: false);
+    }
+    final joinedNow = _joinedChannelIds();
     final mutedChannelIds = _mutedChannelIds();
     final follows = _lifecycleRef.read(threadFollowsProvider);
     final recordedAt = <String, int>{};
     for (final event in events) {
       final channel = byId[event.channelId];
-      if (channel == null) continue;
+      // A channel left while the read was out is not recorded into.
+      if (channel == null || !joinedNow.contains(channel.id)) continue;
       if (_judgeHistoryEvent(
         event,
         channel,
@@ -422,8 +445,14 @@ extension _ChannelGroupReads on ChannelsNotifier {
       }
     }
     if (recordedAt.isNotEmpty) _publishUnreadCatchUp(recordedAt);
-    return failed;
+    return (left: failed, requestFailed: requestFailed);
   }
+
+  /// The channels the viewer is in now, not archived.
+  Set<String> _joinedChannelIds() => {
+    for (final channel in state.value ?? const <Channel>[])
+      if (channel.isMember && !channel.isArchived) channel.id,
+  };
 
   /// Judges one post read from history as the unread catch-up does, and
   /// records it as unread when it counts. Returns whether it was recorded.
@@ -496,7 +525,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// mentions after a list read has already run without (or with) them. The
   /// channel list is not read again: only the groups, whose arrival also
   /// recovers what the unread catch-up could not judge (see
-  /// [_recoverGroupMentions]).
+  /// [_readGroupMentions]).
   void _listenGroupsEnabled() {
     _lifecycleRef.listen(
       // Null while the relay's document is unread.
@@ -688,6 +717,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // What was judged with until now: the installed groups, and the saved
       // list's.
       final before = _mentionGroups();
+      final providerBefore = _lifecycleRef.read(myMentionableGroupsProvider);
       final blind = !_groups.installedOnce;
       final unknown = !_groups.groupsKnown;
       _lifecycleRef
@@ -711,10 +741,16 @@ extension _ChannelGroupReads on ChannelsNotifier {
       _groups.groupsKnown = true;
       _groups.installedOnce = true;
       final installed = _mentionGroups();
-      // The installed groups may be none, as they were: nothing then tells the
-      // kept evidence that the saved groups it was judged with are gone, so
-      // it is judged again, and shown so, here.
-      if (hadSaved && !setEquals(before, installed)) {
+      // The installed groups may be none, as they were: the listener then
+      // hears of no change, and nothing tells the kept evidence that the saved
+      // groups it was judged with are gone, so it is judged again, and shown
+      // so, here. (When they changed, the listener does it.)
+      if (hadSaved &&
+          !setEquals(before, installed) &&
+          setEquals(
+            providerBefore,
+            _lifecycleRef.read(myMentionableGroupsProvider),
+          )) {
         _rejudgeGroupMentions();
         state = state.whenData((channels) => List<Channel>.of(channels));
       }

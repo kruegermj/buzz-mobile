@@ -127,10 +127,11 @@ class ComposeBar extends HookConsumerWidget {
       [iosAttachmentPopover],
     );
     final isSending = useState(false);
-    // The draft revision a send's checks are running for: a second tap on the
-    // same draft meanwhile would read the groups again. A tap on a newer
-    // draft is another send, and the older one stops at its revision check.
-    final checkingSend = useRef<int?>(null);
+    // What a send's checks are running for (the composer's draft revision, or
+    // a row's key): a second tap on the same meanwhile would read the groups
+    // again. A tap on a newer composer draft is another send, and the older
+    // one stops at its revision check.
+    final checkingSend = useRef(<Object>{});
     final uploadError = useState<String?>(null);
     final uploadingCount = useState(0);
     final uploadProgress = useState(0.0);
@@ -623,8 +624,16 @@ class ComposeBar extends HookConsumerWidget {
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
       final channelActions = ref.read(channelActionsProvider);
-      if (checkingSend.value == submittedDraftRevision) return;
-      checkingSend.value = submittedDraftRevision;
+      // A composer send is told by its draft's revision, a row's Retry by its
+      // row: one does not hold up the other, and each tap on the same one is
+      // dropped.
+      final Object checkSlot = retry?.key ?? submittedDraftRevision;
+      if (!checkingSend.value.add(checkSlot)) return;
+      // Whether this send still applies: the composer's draft is unchanged, or
+      // the row is still the saved one.
+      bool applies() => retry == null
+          ? draftRevision.value == submittedDraftRevision
+          : attachments.drafts.draftFor(retry.key) == retry;
       final ({_NonMemberMentionScan scan, _OutgoingMentions outgoing})? checked;
       try {
         checked = await _scanAndChooseMentions(
@@ -637,13 +646,10 @@ class ComposeBar extends HookConsumerWidget {
           queuesOffline:
               retry == null && onQueueText != null && attachments.value.isEmpty,
           retrySend: () => unawaited(send(retry)),
-          draftRevision: () => draftRevision.value,
-          submittedRevision: submittedDraftRevision,
+          applies: applies,
         );
       } finally {
-        if (checkingSend.value == submittedDraftRevision) {
-          checkingSend.value = null;
-        }
+        checkingSend.value.remove(checkSlot);
       }
       // Null: nothing is sent and the draft is untouched.
       if (checked == null) return;
