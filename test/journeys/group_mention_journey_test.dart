@@ -3539,23 +3539,46 @@ void main() {
       }
     }
 
-    await until(
-      () => [
-        for (final query in app.relay.queries) ...query,
-      ].any(readsGroupRoster),
+    int rosterQueries() => [
+      for (final query in app.relay.queries) ...query,
+    ].where(readsGroupRoster).length;
+    await until(() => rosterQueries() > 0);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
     );
+    final asked = rosterQueries();
+    // A held request waits eight seconds for its answer, so each step below
+    // pumps in short steps, only until what it waits for is there.
+    Future<void> tapTab(String name) async {
+      await tester.tap(find.bySemanticsLabel(RegExp('^$name(,|\$)')).last);
+      await app.settle(const Duration(milliseconds: 300));
+    }
+
+    Future<void> pumpUntilSeen() async {
+      for (var i = 0; i < 20 && !app.sees('standup moved'); i++) {
+        await app.settle(const Duration(milliseconds: 100));
+      }
+    }
+
     Future<void> expectShown(String where) async {
-      await app.openTab('Home');
+      await tapTab('Home');
+      await pumpUntilSeen();
       expect(
         app.sees('standup moved'),
         isTrue,
         reason: 'Home, $where: ${app.screen.join(' | ')}',
       );
-      await app.openTab('Activity');
+      await tapTab('Activity');
       // The Activity type menu: Mentions.
       await tester.tap(find.bySemanticsLabel(RegExp('^Activity type')));
-      await app.settle(const Duration(seconds: 1));
-      await app.tapText('Mentions');
+      // The menu's own entries (the header may already read Mentions).
+      for (var i = 0; i < 20 && find.text('Threads').evaluate().isEmpty; i++) {
+        await app.settle(const Duration(milliseconds: 100));
+      }
+      await tester.tap(find.text('Mentions').last);
+      await app.settle(const Duration(milliseconds: 300));
+      await pumpUntilSeen();
       expect(
         app.sees('standup moved'),
         isTrue,
@@ -3564,8 +3587,12 @@ void main() {
     }
 
     await expectShown('with the roster held');
+    // Still held: no group has been read, and nothing asked for them again.
+    expect(container.read(channelGroupsProvider), isEmpty);
+    expect(rosterQueries(), asked);
     slowRoster.complete();
-    await app.settle(const Duration(seconds: 5));
+    await until(() => container.read(channelGroupsProvider).containsKey(_eng));
+    expect(container.read(channelGroupsProvider), contains(_eng));
     await expectShown('once the roster is read');
     await app.quit();
   });
