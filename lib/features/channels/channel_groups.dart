@@ -560,7 +560,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       final previous = _lifecycleRef.read(channelGroupsProvider);
       final metadata = await _fenced(
         fence,
-        _readGroupMetadata(session, ids, relaySelf),
+        _readGroupMetadata(session, ids, relaySelf, strong: strong),
       );
       // A group the relay's answer lacks is off. When there is no answer,
       // nothing is known: a group keeps what it had, and one never read
@@ -584,12 +584,16 @@ extension _ChannelGroupReads on ChannelsNotifier {
   }
 
   /// The mentionable groups among [ids], by id, from the relay's own
-  /// metadata. Null when the read fails.
+  /// metadata. Null when the read fails. A [strong] read goes to the writer,
+  /// over HTTP (a WebSocket REQ reads replicas), as the roster read it follows
+  /// did: a group just created or turned on may not be on a replica yet, and
+  /// would install as off.
   Future<Map<String, MentionableGroup>?> _readGroupMetadata(
     RelaySessionNotifier session,
     Set<String> ids,
-    String relaySelf,
-  ) async {
+    String relaySelf, {
+    bool strong = false,
+  }) async {
     if (ids.isEmpty) return const {};
     final sorted = ids.toList()..sort();
     try {
@@ -599,8 +603,8 @@ extension _ChannelGroupReads on ChannelsNotifier {
           start < sorted.length;
           start += kMaxExplicitChannelValues
         )
-          session.fetchHistory(
-            NostrFilter(
+          () {
+            final filter = NostrFilter(
               kinds: const [39000],
               authors: [relaySelf],
               tags: {
@@ -610,8 +614,12 @@ extension _ChannelGroupReads on ChannelsNotifier {
                 ),
               },
               limit: min(kMaxExplicitChannelValues, sorted.length - start),
-            ),
-          ),
+              extensions: strong ? const {'consistency': 'strong'} : const {},
+            );
+            return strong
+                ? session.queryRelay([filter])
+                : session.fetchHistory(filter);
+          }(),
       ]);
       return mentionableGroupsFromEvents(events.expand((e) => e), relaySelf);
     } catch (error) {

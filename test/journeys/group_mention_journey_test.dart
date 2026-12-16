@@ -2730,6 +2730,54 @@ void main() {
     await app.quit();
   });
 
+  // The read of the groups after a notice is from the writer all through: the
+  // metadata of a group just created is not on a replica yet, and a read from
+  // there would install the group as off.
+  testWidgets('a group created and joined while a replica lags its metadata '
+      'installs as mentionable after the notice', (tester) async {
+    final run = await startInEng(tester);
+    final app = run.app;
+    var clock = run.clock + 10;
+    app.relay.lagReplica();
+    app.relay.seed([
+      app.relay.sign(
+        kind: 39000,
+        author: run.relayKeys,
+        createdAt: ++clock,
+        tags: [
+          ['d', _ops],
+          ['name', 'ops'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'ops'],
+          ['mentionable'],
+        ],
+      ),
+    ]);
+    _setRoster(app.relay, run.relayKeys, _ops, [
+      app.relay.pubkey,
+      run.avery.public,
+    ], at: ++clock);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: run.relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _ops],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(_listReads);
+    expect(
+      run.container.read(channelGroupsProvider)[_ops]?.group?.handle,
+      'ops',
+    );
+    await app.quit();
+  });
+
   // The phone leaves eng, and its writer read of the groups is waiting when
   // the channel list starts a refresh, whose read reaches a replica that
   // still lists eng. Whichever answers first, the phone ends up out of eng.

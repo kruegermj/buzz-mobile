@@ -170,21 +170,28 @@ void main() {
     int groupRosterReads() => queries()
         .where((f) => has(f, 'kinds', 39002) && has(f, '#t', 'group'))
         .length;
-    int metadataReads() => filters()
-        .where(
-          (f) =>
-              has(f, 'kinds', 39000) &&
-              f['#d'] != null &&
-              has(f, 'authors', relayKeys.public),
-        )
-        .length;
+    // A group's metadata is read by REQ from a replica, and by query from the
+    // writer after a notice.
+    bool readsMetadata(Map<dynamic, dynamic> f) =>
+        has(f, 'kinds', 39000) &&
+        f['#d'] != null &&
+        has(f, 'authors', relayKeys.public);
+    int metadataReads() =>
+        filters().where(readsMetadata).length +
+        queries().where(readsMetadata).length;
     // The requests for the posts that name a group the phone has just gained.
     int mentionReads() => app.relay.queries
         .where((query) => query.any((f) => f['#g'] != null))
         .length;
-    // Roster reads from the writer; the reads of mentions are strong too.
+    // Roster reads from the writer (the metadata read after a notice, and
+    // the reads of mentions, are strong too).
     int strongReads() => queries()
-        .where((f) => f['consistency'] == 'strong' && f['#g'] == null)
+        .where(
+          (f) =>
+              f['consistency'] == 'strong' &&
+              f['#g'] == null &&
+              !has(f, 'kinds', 39000),
+        )
         .length;
     // A roster read is a page and the empty page after it: two queries.
     const read = 2;

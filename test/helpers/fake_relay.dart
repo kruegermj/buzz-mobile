@@ -289,7 +289,17 @@ class FakeRelay {
             return;
           }
           if (!socket._authenticated) return;
-          final history = _query(filters);
+          // A WebSocket REQ reads a replica, as an HTTP query without
+          // `consistency: strong` does; the relay's member notices come from
+          // the writer, which is where they are made.
+          final notices = filters.any(
+            (f) =>
+                (f['kinds'] as List?)?.any(
+                  (kind) => kind == 44100 || kind == 44101,
+                ) ==
+                true,
+          );
+          final history = _query(filters, from: notices ? null : _replica);
           if (history == null) return;
           socket._live[subId] = filters;
           final stall = _stalls.indexWhere((d) => filters.any(d.match));
