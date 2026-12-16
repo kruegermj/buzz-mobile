@@ -15,6 +15,10 @@ import 'push_subscription.dart';
 
 const buzzPushLeaseKind = 30350;
 const buzzPushTransport = 'apns';
+
+/// The NIP-11 extension a relay advertises while it reads and pushes group
+/// mentions (`#g`).
+const buzzMentionableGroupsExtension = 'buzz-mentionable-groups';
 const _maxSafeJsonInteger = 9007199254740991;
 const _maxLeaseLifetimeSeconds = 2592000;
 const _lowercaseHex64Pattern = r'^[0-9a-f]{64}$';
@@ -33,6 +37,11 @@ class BuzzPushLeaseDescriptor {
   /// [executorPubkey], which only signs push, this is the key a client
   /// trusts for what the relay says.
   final String? relayMetadataPubkey;
+
+  /// Whether the relay reads and pushes group mentions: NIP-11
+  /// `supported_extensions` lists `buzz-mentionable-groups`. A push wake
+  /// looks for group mentions only on such a relay.
+  final bool mentionableGroups;
   final String transport;
   final int maxLeaseTtlSeconds;
   final int maxContentLength;
@@ -46,6 +55,7 @@ class BuzzPushLeaseDescriptor {
     required this.executorKeyId,
     required this.executorPubkey,
     this.relayMetadataPubkey,
+    this.mentionableGroups = false,
     required this.transport,
     required this.maxLeaseTtlSeconds,
     required this.maxContentLength,
@@ -206,6 +216,7 @@ class BuzzPushLeaseDescriptor {
       executorKeyId: currentKey['id'] as String,
       executorPubkey: currentKey['pubkey'] as String,
       relayMetadataPubkey: _relaySelf(information['self']),
+      mentionableGroups: extensions.contains(buzzMentionableGroupsExtension),
       transport: transport,
       maxLeaseTtlSeconds: maxLeaseTtl,
       maxContentLength: limitation['max_content_len'] as int,

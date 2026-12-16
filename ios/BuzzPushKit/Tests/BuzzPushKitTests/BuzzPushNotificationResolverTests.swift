@@ -195,7 +195,7 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     }
     let community = PushLeaseCommunity(
       id: "community-id", name: "Community", relayUrl: "https://relay.example",
-      relayMetadataPubkey: relayPubkey, pubkey: Self.ownPubkey,
+      relayMetadataPubkey: relayPubkey, relayMentionableGroups: true, pubkey: Self.ownPubkey,
       policies: [
         PushResolutionPolicy(
           filter: PushLeaseFilter(kinds: [9, 40002, 45001, 45003], pTags: [Self.ownPubkey]),
@@ -216,29 +216,39 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     XCTAssertFalse(bodies.contains { $0.contains("323e4567") && $0.contains("#g") })
   }
 
-  func testWithoutTheRelayKeyGroupStateIsNotRead() throws {
-    let lock = NSLock()
-    var bodies: [String] = []
-    URLProtocolStub.handler = { request in
+  /// Without the relay's key, or on a relay that doesn't advertise group
+  /// mentions, the wake sends exactly main's one request.
+  func testWithoutGroupMentionsTheWakeReadsAsBefore() throws {
+    let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
+    for (key, offered) in [(nil, true), (relayPubkey, nil), (relayPubkey, false)] as [(String?, Bool?)] {
+      URLProtocolStub.reset()
+      let lock = NSLock()
+      var bodies: [Data] = []
+      URLProtocolStub.handler = { request in
+        lock.lock()
+        bodies.append(Self.body(of: request))
+        lock.unlock()
+        return Self.response(request, status: 200, data: Data("[]".utf8))
+      }
+      let community = PushLeaseCommunity(
+        id: "community-id", name: "Community", relayUrl: "https://relay.example",
+        relayMetadataPubkey: key, relayMentionableGroups: offered, pubkey: Self.ownPubkey,
+        policies: [
+          PushResolutionPolicy(
+            filter: PushLeaseFilter(kinds: [9], pTags: [Self.ownPubkey]),
+            suppress: PushLeaseSuppression(pTagsMax: 20))
+        ],
+        notificationSessionID: "test-session")
+      XCTAssertNil(resolve(makeResolver(communitiesData: try snapshotData([community]))))
       lock.lock()
-      bodies.append(String(decoding: Self.body(of: request), as: UTF8.self))
-      lock.unlock()
-      return Self.response(request, status: 200, data: Data("[]".utf8))
+      defer { lock.unlock() }
+      let expected = try JSONSerialization.data(
+        withJSONObject: community.policies.map { $0.filter.queryFilter(since: nil, limit: 10) })
+      XCTAssertEqual(bodies.count, 1, "\(String(describing: key)) \(String(describing: offered))")
+      XCTAssertEqual(
+        try bodies.map { try JSONSerialization.jsonObject(with: $0) as? NSArray },
+        [try JSONSerialization.jsonObject(with: expected) as? NSArray])
     }
-    let community = PushLeaseCommunity(
-      id: "community-id", name: "Community", relayUrl: "https://relay.example",
-      relayMetadataPubkey: nil, pubkey: Self.ownPubkey,
-      policies: [
-        PushResolutionPolicy(
-          filter: PushLeaseFilter(kinds: [9], pTags: [Self.ownPubkey]),
-          suppress: PushLeaseSuppression(pTagsMax: 20))
-      ],
-      notificationSessionID: "test-session")
-    XCTAssertNil(resolve(makeResolver(communitiesData: try snapshotData([community]))))
-    lock.lock()
-    defer { lock.unlock() }
-    XCTAssertEqual(bodies.count, 1)
-    XCTAssertFalse(bodies.contains { $0.contains("44100") })
   }
 
   func testResolveReturnsNilForNon2xxRelayResponse() throws {

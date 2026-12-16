@@ -426,7 +426,9 @@ bool _wanted() => true;
 /// needs the relay's push key [relayPubkey] and metadata key
 /// [relayMetadataPubkey] (null when it advertises none) from its descriptor,
 /// where iOS native code fetches them itself. The metadata key is what the
-/// background wake trusts for channel titles. As on iOS, the state is kept
+/// background wake trusts for channel titles, and [relayMentionableGroups]
+/// says whether it reads and pushes group mentions, which the wake looks for
+/// only then. As on iOS, the state is kept
 /// under the origin of [relayUrl], the relay the phone is configured for, not
 /// the origin the relay advertises: one relay can't name another's origin and
 /// change what is trusted for it. A [relayUrl] with no such origin (a path,
@@ -443,6 +445,7 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   List<Community>? communitiesForSnapshotRefresh,
   String? relayPubkey,
   String? relayMetadataPubkey,
+  bool relayMentionableGroups = false,
   Set<String> Function()? desiredRelays,
   bool Function() stillWanted = _wanted,
   DiagnosticReporter diagnostics = const NoopDiagnosticReporter(),
@@ -460,6 +463,7 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
         relayOrigin: relayOrigin,
         relayPubkey: relayPubkey,
         relayMetadataPubkey: relayMetadataPubkey,
+        mentionableGroups: relayMentionableGroups,
         endpoint: token,
         stillWanted: stillWanted,
         desiredRelays: desiredRelays,

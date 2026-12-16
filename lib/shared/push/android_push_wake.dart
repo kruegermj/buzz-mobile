@@ -126,6 +126,7 @@ Future<void> runAndroidPushWake() async {
         store: store,
         relayHeaders: relayHeaders,
         relayMetadataKey: _enrolledRelayMetadataKey(),
+        relayGroupMentions: _enrolledMentionableGroups(),
         avatars: _savedAvatars(),
         timeouts: timeouts,
       ),
@@ -189,6 +190,31 @@ Future<String?> Function(Community) _enrolledRelayMetadataKey() {
     }
     keys ??= readAndroidPushRelayMetadataKeys(store, gatewayUrl: gatewayUrl);
     return (await keys!)[origin];
+  };
+}
+
+/// Whether each community's relay reads and pushes group mentions, as the
+/// foreground app learned when it last enrolled for that relay. False for a
+/// relay it hasn't enrolled for, so the wake reads that relay as before group
+/// mentions. Read once per wake, on the first lookup, which comes only once a
+/// wake has found nothing else to show.
+Future<bool> Function(Community) _enrolledMentionableGroups() {
+  if (!Env.pushGatewayConfigured) return (_) async => false;
+  final store = SecureAndroidPushStateStore.readOnly();
+  final gatewayUrl = Uri.parse(Env.pushGatewayUrl);
+  Future<Set<String>>? origins;
+  return (community) async {
+    final String origin;
+    try {
+      origin = canonicalBuzzPushRelayOrigin(community.relayUrl);
+    } on FormatException {
+      return false;
+    }
+    origins ??= readAndroidPushMentionableGroupOrigins(
+      store,
+      gatewayUrl: gatewayUrl,
+    );
+    return (await origins!).contains(origin);
   };
 }
 

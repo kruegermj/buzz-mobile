@@ -14,6 +14,10 @@ public struct PushLeaseCommunity: Codable, Equatable, Sendable {
   public let relayUrl: String
   /// Relay NIP-11 `self` key used to verify NIP-29 channel metadata.
   public let relayMetadataPubkey: String?
+  /// Whether the relay reads and pushes group mentions (NIP-11
+  /// `buzz-mentionable-groups`). A wake looks for group mentions only then;
+  /// nil, as in a snapshot that predates it, is no.
+  public let relayMentionableGroups: Bool?
   public let pubkey: String?
   /// Identity of this local sign-in, renewed after account removal.
   public var notificationSessionID: String?
@@ -24,6 +28,7 @@ public struct PushLeaseCommunity: Codable, Equatable, Sendable {
     name: String,
     relayUrl: String,
     relayMetadataPubkey: String? = nil,
+    relayMentionableGroups: Bool? = nil,
     pubkey: String?,
     policies: [PushResolutionPolicy],
     notificationSessionID: String? = nil
@@ -32,6 +37,7 @@ public struct PushLeaseCommunity: Codable, Equatable, Sendable {
     self.name = name
     self.relayUrl = relayUrl
     self.relayMetadataPubkey = relayMetadataPubkey
+    self.relayMentionableGroups = relayMentionableGroups
     self.pubkey = pubkey
     self.policies = policies
     self.notificationSessionID = notificationSessionID

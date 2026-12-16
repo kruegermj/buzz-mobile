@@ -275,7 +275,10 @@ const pushWakeAnswerMargin = Duration(milliseconds: 100);
 /// organization relay requires. [relayMetadataKey] says which key a community's
 /// relay signs its channel metadata with (NIP-11 `self`); channel titles come
 /// only from that key's events, so a community whose key it doesn't know (or
-/// that has none) gets no titles. With [avatars], each notification also gets
+/// that has none) gets no titles. [relayGroupMentions] says whether a
+/// community's relay reads and pushes group mentions (NIP-11
+/// `buzz-mentionable-groups`); only then does the wake look for them, so a
+/// relay without it is read exactly as before. With [avatars], each notification also gets
 /// its sender's profile picture when the open app has saved it.
 ///
 /// It runs headless, with no UI and no Riverpod state, so it is safe to run
@@ -287,6 +290,7 @@ Future<PushWakeResult> resolvePushWake({
   http.Client? httpClient,
   Future<Map<String, String>> Function(Community community)? relayHeaders,
   Future<String?> Function(Community community)? relayMetadataKey,
+  Future<bool> Function(Community community)? relayGroupMentions,
   PushWakeAvatars? avatars,
   PushWakeTimeouts timeouts = const PushWakeTimeouts(),
   DateTime Function()? now,
@@ -322,6 +326,7 @@ Future<PushWakeResult> resolvePushWake({
           client: client,
           relayHeaders: relayHeaders,
           relayMetadataKey: relayMetadataKey,
+          relayGroupMentions: relayGroupMentions,
           avatars: avatars,
           timeouts: timeouts,
           clock: clock,
@@ -433,6 +438,7 @@ Future<void> _resolveCommunity(
   required Future<Map<String, String>> Function(Community community)?
   relayHeaders,
   required Future<String?> Function(Community community)? relayMetadataKey,
+  required Future<bool> Function(Community community)? relayGroupMentions,
   required PushWakeAvatars? avatars,
   required PushWakeTimeouts timeouts,
   required DateTime Function() clock,
@@ -551,9 +557,16 @@ Future<void> _resolveCommunity(
   // [PushWakeGroups]), only when a mention lease exists; a read too big to
   // take drops the group reads rather than failing the page.
   var groups = PushWakeGroups.none;
-  var readGroupNotices = subscriptions.any(
-    (subscription) => pushWakeIsMentionLease(subscription, mine),
-  );
+  // Only a relay that advertises group mentions is asked about groups.
+  final groupMentions =
+      subscriptions.any(
+        (subscription) => pushWakeIsMentionLease(subscription, mine),
+      ) &&
+      relayGroupMentions != null &&
+      await Future.sync(
+        () => relayGroupMentions(community),
+      ).catchError((Object _) => false);
+  var readGroupNotices = groupMentions;
   var readGroupMetadata = false;
   final sources =
       <({Map<String, dynamic> query, bool Function(NostrEvent) matches})>[
@@ -719,7 +732,7 @@ Future<void> _resolveCommunity(
       if (candidate.matching.any((s) => s.suppress?.pTagsMax != null))
         candidate.event,
   ]);
-  if (named.isNotEmpty && !run.expired(timeouts)) {
+  if (groupMentions && named.isNotEmpty && !run.expired(timeouts)) {
     try {
       final authority = await groupAuthority();
       if (authority != null) {

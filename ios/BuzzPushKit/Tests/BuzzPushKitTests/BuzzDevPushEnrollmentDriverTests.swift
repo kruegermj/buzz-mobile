@@ -1180,6 +1180,7 @@ final class BuzzDevPushEnrollmentDriverTests: XCTestCase {
         status: 200,
         json: [
           "self": Self.relayPubkey,
+          "supported_extensions": ["buzz-push-v1", "buzz-mentionable-groups"],
           "push": [
             "keys": [
               ["pubkey": pushPubkey, "current": true]
@@ -1193,6 +1194,8 @@ final class BuzzDevPushEnrollmentDriverTests: XCTestCase {
 
     XCTAssertEqual(record.relayPubkey, pushPubkey)
     XCTAssertEqual(record.relayMetadataPubkey, Self.relayPubkey)
+    // Recorded with the key, so the wake looks for group mentions on this relay.
+    XCTAssertEqual(record.relayMentionableGroups, true)
     XCTAssertNotEqual(record.relayMetadataPubkey, oldMetadataPubkey)
     XCTAssertEqual(record.endpointGrant, existing.endpointGrant)
     XCTAssertEqual(store.saved, [record])
@@ -1232,6 +1235,7 @@ final class BuzzDevPushEnrollmentDriverTests: XCTestCase {
 
     XCTAssertEqual(record.relayPubkey, Self.relayPubkey)
     XCTAssertNil(record.relayMetadataPubkey)
+    XCTAssertNil(record.relayMentionableGroups)
     XCTAssertEqual(record.endpointGrant, existing.endpointGrant)
     XCTAssertEqual(store.saved, [record])
     XCTAssertEqual(URLProtocolStub.requests.count, 1)
@@ -1260,6 +1264,7 @@ final class BuzzDevPushEnrollmentDriverTests: XCTestCase {
         status: 200,
         json: [
           "self": 42,
+          "supported_extensions": 7,
           "push": [
             "keys": [["pubkey": Self.relayPubkey, "current": true]]
           ],
@@ -1271,6 +1276,7 @@ final class BuzzDevPushEnrollmentDriverTests: XCTestCase {
 
     XCTAssertEqual(record.relayPubkey, Self.relayPubkey)
     XCTAssertNil(record.relayMetadataPubkey)
+    XCTAssertNil(record.relayMentionableGroups)
     XCTAssertEqual(record.endpointGrant, existing.endpointGrant)
     XCTAssertEqual(store.saved, [record])
     XCTAssertEqual(URLProtocolStub.requests.count, 1)

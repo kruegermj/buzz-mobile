@@ -84,6 +84,10 @@ class PushWakeFixture {
             .firstWhere((relay) => relay.communityId == community.id)
             .relayKey
             .public,
+    // As the relay advertises group mentions (NIP-11).
+    relayGroupMentions: (community) async => relays
+        .firstWhere((relay) => relay.communityId == community.id)
+        .groupMentions,
     avatars: avatars,
     httpClient: client,
     timeouts: timeouts,
@@ -115,6 +119,11 @@ class FakePushRelay {
   final nostr.Keys relayKey = nostr.Keys.generate();
   final events = <NostrEvent>[];
   final queries = <List<Map<String, dynamic>>>[];
+
+  /// Whether the relay advertises group mentions (NIP-11
+  /// `buzz-mentionable-groups`), as the phone recorded when it enrolled. Off,
+  /// as on a relay that predates them, unless a journey turns it on.
+  bool groupMentions = false;
   final _channels = <FakeChannel>[];
   final _muted = <String>{};
   var _sequence = 0;

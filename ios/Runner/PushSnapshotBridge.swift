@@ -261,12 +261,15 @@ final class BuzzPushSnapshotBridge {
         let enriched = communities.map { community -> [String: Any] in
           var community = community
           guard let relayURL = community["relayUrl"] as? String,
-            let relayMetadataPubkey = Self.relayMetadataPubkey(
-              relayURL: relayURL,
-              grants: grants
-            )
+            let grant = Self.relayGrant(relayURL: relayURL, grants: grants)
           else { return community }
-          community["relayMetadataPubkey"] = relayMetadataPubkey
+          if let relayMetadataPubkey = grant.relayMetadataPubkey {
+            community["relayMetadataPubkey"] = relayMetadataPubkey
+          }
+          // The wake looks for group mentions only on a relay that offers them.
+          if grant.relayMentionableGroups == true {
+            community["relayMentionableGroups"] = true
+          }
           return community
         }
         let data = try JSONSerialization.data(withJSONObject: enriched, options: [.sortedKeys])
@@ -295,6 +298,15 @@ final class BuzzPushSnapshotBridge {
     relayURL: String,
     grants: [BuzzPushEndpointGrantRecord]
   ) -> String? {
+    relayGrant(relayURL: relayURL, grants: grants)?.relayMetadataPubkey
+  }
+
+  /// The newest grant for the relay at `relayURL`, which says what the relay
+  /// advertised when the phone last enrolled with it.
+  static func relayGrant(
+    relayURL: String,
+    grants: [BuzzPushEndpointGrantRecord]
+  ) -> BuzzPushEndpointGrantRecord? {
     guard let origin = BuzzPushPresentationCacheStore.canonicalRelayOrigin(relayURL) else {
       return nil
     }
@@ -302,7 +314,7 @@ final class BuzzPushSnapshotBridge {
       BuzzPushPresentationCacheStore.canonicalRelayOrigin($0.relayOrigin) == origin
     }.max {
       $0.generation < $1.generation
-    }?.relayMetadataPubkey
+    }
   }
 
   private static func complete(_ result: @escaping FlutterResult, value: Any?) {

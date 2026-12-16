@@ -414,6 +414,7 @@ void main() {
   test('a mention of a group the user is in notifies like a mention, from '
       'when they joined', () async {
     final relay = fixture.addCommunity();
+    relay.groupMentions = true;
     final room = relay.channel();
     // A DM lease too: a group mention in a channel is still a mention.
     final dm = relay.dmChannel();
@@ -520,6 +521,7 @@ void main() {
   test('a full page of group mentions the user can\'t be notified for '
       'pages on to one it can', () async {
     final relay = fixture.addCommunity();
+    relay.groupMentions = true;
     final room = relay.channel();
     final friend = relay.person('Friend');
     final joined = pushWakeClock.subtract(const Duration(minutes: 30));
@@ -558,8 +560,60 @@ void main() {
     expect(result.notifications.map((n) => n.eventId), [wanted.id]);
   });
 
-  test('without mentionable groups, a wake reads as before', () async {
+  test('on a relay without group mentions, a wake reads exactly as '
+      'before', () async {
+    // The relay doesn't advertise group mentions, though it holds a
+    // mentionable group the user is in and a mention of it.
     final relay = fixture.addCommunity();
+    final room = relay.channel();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    final eng = relay.group(
+      'eng',
+      joinedAt: pushWakeClock.subtract(const Duration(minutes: 10)),
+    );
+    relay.message(
+      room,
+      friend,
+      '@eng ship it',
+      extraTags: [
+        ['g', eng],
+      ],
+    );
+    final direct = relay.message(dm, friend, 'hi');
+
+    final result = await fixture.wake();
+
+    expect(result.notifications.map((n) => n.eventId), [direct.id]);
+    // Main's two requests: the message fetch, one filter per lease, and the
+    // names of what shows.
+    final since =
+        pushWakeClock.millisecondsSinceEpoch ~/ 1000 -
+        shownMessageReorderWindow.inSeconds;
+    expect(relay.queries, [
+      [
+        for (final subscription
+            in relay.community.pushSubscriptionState.authoritative)
+          {
+            ...subscription.filter.toJson(),
+            'since': since,
+            'limit': pushWakeMessagePageSize,
+            'consistency': 'strong',
+          },
+      ],
+      [
+        {
+          'kinds': [EventKind.profile],
+          'authors': [friend.pubkey],
+          'limit': 1,
+        },
+      ],
+    ]);
+  });
+
+  test('without mentionable groups, a wake reads no member list', () async {
+    final relay = fixture.addCommunity();
+    relay.groupMentions = true;
     final room = relay.channel();
     final friend = relay.person('Friend');
     final eng = relay.group(
@@ -608,14 +662,9 @@ void main() {
       for (final n in result.notifications) n.eventId: n.conversationTitle,
     };
     expect(titles, {fromReal.id: '#${real.name}', fromLookalike.id: isNull});
-    // The channel title lookup, not the mentionable-group read (`#t`).
     final lookup = relay.queries
         .expand((filters) => filters)
-        .singleWhere(
-          (filter) =>
-              (filter['kinds'] as List).contains(39000) &&
-              !filter.containsKey('#t'),
-        );
+        .singleWhere((filter) => (filter['kinds'] as List).contains(39000));
     expect(lookup['authors'], [relay.relayKey.public]);
   });
 
@@ -636,9 +685,7 @@ void main() {
       relay.queries.expand((filters) => filters),
       everyElement(
         predicate<Map<String, dynamic>>(
-          (filter) =>
-              !(filter['kinds'] as List).contains(39000) ||
-              filter.containsKey('#t'),
+          (filter) => !(filter['kinds'] as List).contains(39000),
         ),
       ),
     );
@@ -1264,11 +1311,9 @@ void main() {
       final halved = await fixture.wake(timeouts: _contentTimeouts);
       expect(halved.incomplete, isFalse);
       expect(halved.notifications.map((n) => n.eventId), [small.id]);
-      // The first retry drops the group reads, which never cost the
-      // messages, before halving.
       expect(
         [for (final query in messageQueries(heavy)) query.first['limit']],
-        [pushWakeMessagePageSize, pushWakeMessagePageSize, 25, 25, 25],
+        [pushWakeMessagePageSize, 25, 25, 25],
       );
     });
 

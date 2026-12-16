@@ -133,10 +133,13 @@ String buzzPushPublicationAttemptKey({
   token,
   descriptor.executorKeyId,
   descriptor.executorPubkey,
-  // On Android a rotated metadata key is recorded by enrolling again. iOS
-  // picks it up from the community refresh instead.
-  if (defaultTargetPlatform == TargetPlatform.android)
+  // On Android a rotated metadata key, or group mentions turned on or off,
+  // is recorded by enrolling again. iOS picks them up from the community
+  // refresh instead.
+  if (defaultTargetPlatform == TargetPlatform.android) ...[
     descriptor.relayMetadataPubkey ?? '',
+    if (descriptor.mentionableGroups) 'groups',
+  ],
   descriptor.hGrammar,
   buzzPushSubscriptionsFingerprint(subscriptions),
 ].join('|');
@@ -624,6 +627,7 @@ class _BuzzPushLifecycle extends HookConsumerWidget {
           ref.read(communityListProvider).value ?? [community],
       relayPubkey: descriptor.executorPubkey,
       relayMetadataPubkey: descriptor.relayMetadataPubkey,
+      relayMentionableGroups: descriptor.mentionableGroups,
       desiredRelays: () => _desiredPushRelays(ref),
       stillWanted: stillWanted,
       // Enrollment can finish after a community switch, when reports already

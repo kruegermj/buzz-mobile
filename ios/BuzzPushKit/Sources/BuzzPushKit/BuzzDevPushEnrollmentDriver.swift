@@ -20,6 +20,9 @@ public struct BuzzPushEndpointGrantRecord: Codable, Equatable, Sendable {
   public let relayPubkey: String
   /// Optional NIP-11 `self` key that verifies relay-authored NIP-29 metadata.
   public let relayMetadataPubkey: String?
+  /// True when the relay advertised group mentions (NIP-11
+  /// `buzz-mentionable-groups`); nil otherwise, as in records that predate it.
+  public let relayMentionableGroups: Bool?
   /// Gateway installation authority. This is distinct from [installationId],
   /// which is the unlinkable per-relay-origin NIP-PL lease address.
   public let gatewayInstallationHandle: String?
@@ -44,6 +47,7 @@ public struct BuzzPushEndpointGrantRecord: Codable, Equatable, Sendable {
     relayOrigin: String,
     relayPubkey: String,
     relayMetadataPubkey: String? = nil,
+    relayMentionableGroups: Bool? = nil,
     gatewayInstallationHandle: String? = nil,
     appAttestKeyId: String,
     installationId: String,
@@ -58,6 +62,7 @@ public struct BuzzPushEndpointGrantRecord: Codable, Equatable, Sendable {
     self.relayOrigin = relayOrigin
     self.relayPubkey = relayPubkey
     self.relayMetadataPubkey = relayMetadataPubkey
+    self.relayMentionableGroups = relayMentionableGroups
     self.gatewayInstallationHandle = gatewayInstallationHandle
     self.appAttestKeyId = appAttestKeyId
     self.installationId = installationId
@@ -456,7 +461,7 @@ public final class BuzzDevPushEnrollmentDriver {
         if case .rejected(let replacement) = try await resumeEnrollment(
           pending,
           storedRecords: storedRecords,
-          relayMetadataPubkey: nil
+          relayKeys: nil
         ) {
           return try await enroll(
             deviceToken: deviceToken,
@@ -484,6 +489,7 @@ public final class BuzzDevPushEnrollmentDriver {
         relayOrigin: relayOrigin.text,
         relayPubkey: relayPubkey,
         relayMetadataPubkey: relayKeys.metadataPubkey,
+        relayMentionableGroups: relayKeys.mentionableGroups ? true : nil,
         gatewayInstallationHandle: reusableGrant.gatewayInstallationHandle,
         appAttestKeyId: reusableGrant.appAttestKeyId,
         installationId: try storedForOrigin?.installationId ?? makeInstallationId(),
@@ -591,7 +597,7 @@ public final class BuzzDevPushEnrollmentDriver {
       switch try await resumeEnrollment(
         pending,
         storedRecords: storedRecords,
-        relayMetadataPubkey: relayKeys.metadataPubkey
+        relayKeys: relayKeys
       ) {
       case .completed(let record):
         return record
@@ -606,7 +612,7 @@ public final class BuzzDevPushEnrollmentDriver {
     return try await completeEnrollment(
       pending,
       storedRecords: storedRecords,
-      relayMetadataPubkey: relayKeys.metadataPubkey
+      relayKeys: relayKeys
     )
   }
 
@@ -626,14 +632,14 @@ public final class BuzzDevPushEnrollmentDriver {
   private func resumeEnrollment(
     _ pending: BuzzPushPendingEnrollmentRecord,
     storedRecords: [BuzzPushEndpointGrantRecord],
-    relayMetadataPubkey: String?
+    relayKeys: RelayKeys?
   ) async throws -> Resumption {
     do {
       return .completed(
         try await completeEnrollment(
           pending,
           storedRecords: storedRecords,
-          relayMetadataPubkey: relayMetadataPubkey
+          relayKeys: relayKeys
         )
       )
     } catch let error as BuzzDevPushEnrollmentError {
@@ -681,7 +687,7 @@ public final class BuzzDevPushEnrollmentDriver {
   private func completeEnrollment(
     _ journal: BuzzPushPendingEnrollmentRecord,
     storedRecords: [BuzzPushEndpointGrantRecord],
-    relayMetadataPubkey: String?
+    relayKeys: RelayKeys?
   ) async throws -> BuzzPushEndpointGrantRecord {
     var pending = journal
     let endpoint = pending.endpoint
@@ -833,7 +839,8 @@ public final class BuzzDevPushEnrollmentDriver {
       gatewayOrigin: gatewayOrigin,
       relayOrigin: pending.relayOrigin,
       relayPubkey: relayPubkey,
-      relayMetadataPubkey: relayMetadataPubkey,
+      relayMetadataPubkey: relayKeys?.metadataPubkey,
+      relayMentionableGroups: relayKeys?.mentionableGroups == true ? true : nil,
       gatewayInstallationHandle: installationHandle,
       appAttestKeyId: appAttestKeyId,
       installationId: pending.installationId,
@@ -954,25 +961,8 @@ public final class BuzzDevPushEnrollmentDriver {
     request.setValue("application/nostr+json", forHTTPHeaderField: "Accept")
     let (data, response) = try await session.data(for: request)
     try Self.expectStatus(response, data: data, route: "NIP-11", expected: 200)
-    let document: RelayInformation
-    do {
-      document = try JSONDecoder().decode(RelayInformation.self, from: data)
-    } catch {
-      throw BuzzDevPushEnrollmentError.invalidRelayDescriptor
-    }
-    let current = document.push.keys.filter(\.current)
-    guard current.count == 1,
-      Self.isLowercaseHexPubkey(current[0].pubkey)
-    else {
-      throw BuzzDevPushEnrollmentError.invalidRelayDescriptor
-    }
-    let metadataPubkey = document.relaySelf.flatMap {
-      Self.isLowercaseHexPubkey($0) ? $0 : nil
-    }
-    return RelayKeys(
-      pushPubkey: current[0].pubkey,
-      metadataPubkey: metadataPubkey
-    )
+    return try RelayKeys(
+      data: data, isPubkey: Self.isLowercaseHexPubkey)
   }
 
   private func post<Request: Encodable, Response: Decodable>(
@@ -1170,34 +1160,6 @@ private struct DelegationResponse: Decodable {
   let endpointGrant: String
   enum CodingKeys: String, CodingKey { case endpointGrant = "endpoint_grant" }
 }
-private struct RelayInformation: Decodable {
-  struct Push: Decodable {
-    struct Key: Decodable {
-      let pubkey: String
-      let current: Bool
-    }
-    let keys: [Key]
-  }
-  let relaySelf: String?
-  let push: Push
-
-  enum CodingKeys: String, CodingKey {
-    case relaySelf = "self"
-    case push
-  }
-
-  init(from decoder: Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    push = try container.decode(Push.self, forKey: .push)
-    relaySelf = try? container.decode(String.self, forKey: .relaySelf)
-  }
-}
-
-private struct RelayKeys {
-  let pushPubkey: String
-  let metadataPubkey: String?
-}
-
 extension BuzzPushPendingEnrollmentRecord {
   /// This journal with only its replacement bookkeeping changed.
   fileprivate func with(preparedAt: Int64?, rejectedReplacements: Int) -> Self {

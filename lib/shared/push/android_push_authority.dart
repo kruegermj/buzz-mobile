@@ -162,7 +162,9 @@ class AndroidPushAuthority {
   /// [relayMetadataPubkey] is the key the relay signs its channel metadata
   /// with (NIP-11 `self`), or null when it advertises none. It is recorded for
   /// [readAndroidPushRelayMetadataKeys] on every call, so a rotation reaches
-  /// the wake handler.
+  /// the wake handler. [mentionableGroups] (the relay reads and pushes group
+  /// mentions) is recorded beside it, for
+  /// [readAndroidPushMentionableGroupOrigins].
   ///
   /// [stillWanted] is read inside the call queue, before each gateway call
   /// that creates authority, so an opt-out that lands while this waited its
@@ -177,6 +179,7 @@ class AndroidPushAuthority {
     required String relayOrigin,
     required String relayPubkey,
     String? relayMetadataPubkey,
+    bool mentionableGroups = false,
     required String endpoint,
     required bool Function() stillWanted,
     required Set<String> Function() desiredRelays,
@@ -217,6 +220,7 @@ class AndroidPushAuthority {
           relayOrigin,
           relayPubkey,
           relayMetadataPubkey,
+          mentionableGroups: mentionableGroups,
         );
         // This origin counts as desired even before the caller's list shows
         // it, but only while it is still wanted: an opt-out that landed
@@ -526,14 +530,15 @@ class AndroidPushAuthority {
   }
 
   /// Points [relayOrigin] at [relayPubkey], whose delegation is current, and
-  /// returns the origin's grant. The origin also records [metadataPubkey], so
-  /// a relay that rotated its signing key is followed even when the grant is
-  /// reused.
+  /// returns the origin's grant. The origin also records [metadataPubkey] and
+  /// [mentionableGroups], so a relay that rotated its signing key or turned
+  /// group mentions on or off is followed even when the grant is reused.
   Future<AndroidPushGrant> _pointOrigin(
     String relayOrigin,
     String relayPubkey,
-    String? metadataPubkey,
-  ) async {
+    String? metadataPubkey, {
+    required bool mentionableGroups,
+  }) async {
     final state = await _load();
     final existing = state.origins[relayOrigin];
     final origin = _Origin(
@@ -541,9 +546,11 @@ class AndroidPushAuthority {
       installationId: existing?.installationId ?? _newInstallationId(),
       pubkey: relayPubkey,
       metadataPubkey: metadataPubkey,
+      mentionableGroups: mentionableGroups,
     );
     if (existing?.pubkey != relayPubkey ||
-        existing?.metadataPubkey != metadataPubkey) {
+        existing?.metadataPubkey != metadataPubkey ||
+        existing?.mentionableGroups != mentionableGroups) {
       await _save(
         state.copyWith(origins: {...state.origins, relayOrigin: origin}),
       );
@@ -812,6 +819,22 @@ Future<Map<String, String>> readAndroidPushRelayMetadataKeys(
   };
 }
 
+/// The relay origins that read and push group mentions (NIP-11
+/// `buzz-mentionable-groups`), as of each origin's last enrollment with the
+/// gateway at [gatewayUrl]. State saved before this was recorded lists none.
+///
+/// A plain read of [store], like [readAndroidPushRelayMetadataKeys].
+Future<Set<String>> readAndroidPushMentionableGroupOrigins(
+  AndroidPushStateStore store, {
+  required Uri gatewayUrl,
+}) async {
+  final state = await _readState(store, gatewayUrl.origin);
+  return {
+    for (final origin in state.origins.values)
+      if (origin.mentionableGroups) origin.origin,
+  };
+}
+
 bool _always() => true;
 
 /// Control flow for [AndroidPushAuthority.enroll]: the caller's `stillWanted`
@@ -1001,6 +1024,7 @@ class _Origin {
     required this.installationId,
     required this.pubkey,
     this.metadataPubkey,
+    this.mentionableGroups = false,
   });
 
   final String origin;
@@ -1014,11 +1038,16 @@ class _Origin {
   /// predates it.
   final String? metadataPubkey;
 
+  /// Whether the relay advertised group mentions at the last enrollment;
+  /// false in state that predates it.
+  final bool mentionableGroups;
+
   Map<String, Object?> toJson() => {
     'origin': origin,
     'installationId': installationId,
     'pubkey': pubkey,
     'metadataPubkey': ?metadataPubkey,
+    if (mentionableGroups) 'mentionableGroups': true,
   };
 
   factory _Origin.fromJson(Map<String, Object?> json) => _Origin(
@@ -1026,6 +1055,7 @@ class _Origin {
     installationId: json['installationId']! as String,
     pubkey: json['pubkey']! as String,
     metadataPubkey: json['metadataPubkey'] as String?,
+    mentionableGroups: json['mentionableGroups'] == true,
   );
 }
 

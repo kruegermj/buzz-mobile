@@ -119,6 +119,19 @@ void main() {
     expect(parse(self).executorPubkey, relay.public);
   });
 
+  test('reads whether the relay offers group mentions', () {
+    bool parse(List<String> extensions) =>
+        BuzzPushLeaseDescriptor.fromRelayInformation(
+          _descriptorJson(relay.public)
+            ..['supported_extensions'] = ['buzz-push-v1', ...extensions],
+        ).mentionableGroups;
+
+    expect(parse([buzzMentionableGroupsExtension]), isTrue);
+    // A relay that predates them, or groups without mentions, offers none.
+    expect(parse([]), isFalse);
+    expect(parse(['buzz-groups']), isFalse);
+  });
+
   test('legacy capability does not enable Buzz push', () {
     final information = _descriptorJson(relay.public);
     information['supported_extensions'] = ['nip-pl'];

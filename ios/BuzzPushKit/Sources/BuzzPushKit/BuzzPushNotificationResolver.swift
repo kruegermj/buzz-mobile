@@ -205,9 +205,12 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     }
     // A mention lease could have been woken by a group mention, which tags the
     // viewer's group (`g`) instead of the viewer: the first request also reads
-    // the viewer's group notices (see PushWakeGroups). Group state counts only
-    // when the relay signed it, so without the relay's key there are no groups.
-    let authority = community.relayMetadataPubkey.map { PushWakeGroupAuthority(key: $0) }
+    // the viewer's group notices (see PushWakeGroups). Only a relay that
+    // advertises group mentions is asked, and group state counts only when the
+    // relay signed it, so without both there are no groups.
+    let authority =
+      community.relayMentionableGroups == true
+      ? community.relayMetadataPubkey.map { PushWakeGroupAuthority(key: $0) } : nil
     let readsGroups =
       authority != nil
       && community.policies.contains { PushWakeGroups.isMentionLease($0, mine: mine) }

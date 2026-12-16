@@ -52,11 +52,13 @@ void main() {
     String relay = _relayA,
     String? pubkey,
     String? metadataPubkey,
+    bool mentionableGroups = false,
     String token = 'token-1',
   }) async => (await authority.enroll(
     relayOrigin: relay,
     relayPubkey: pubkey ?? (relay == _relayA ? _keyA : _keyB),
     relayMetadataPubkey: metadataPubkey,
+    mentionableGroups: mentionableGroups,
     endpoint: token,
     stillWanted: () => true,
     desiredRelays: () => {_relayA, _relayB},
@@ -153,6 +155,30 @@ void main() {
       // Such state still enrolls and reuses its grant.
       final grant = (await authority.grants()).single;
       expect((await enroll()).endpointGrant, grant.endpointGrant);
+    });
+
+    test('is recorded with whether the relay offers group mentions', () async {
+      Future<Set<String>> groups() =>
+          readAndroidPushMentionableGroupOrigins(store, gatewayUrl: gatewayUrl);
+      await enroll(metadataPubkey: _keyC, mentionableGroups: true);
+      await enroll(relay: _relayB);
+      expect(await groups(), {_relayA});
+
+      // Turned off on a reused grant, with no call to the gateway.
+      final calls = gateway.requests.length;
+      await enroll(metadataPubkey: _keyC);
+      expect(gateway.requests.length, calls);
+      expect(await groups(), isEmpty);
+      expect(await keys(), {_relayA: _keyC});
+
+      // State saved before it was recorded offers none.
+      await enroll(metadataPubkey: _keyC, mentionableGroups: true);
+      final saved = jsonDecode(store.value!) as Map<String, dynamic>;
+      for (final origin in saved['origins'] as List) {
+        (origin as Map<String, dynamic>).remove('mentionableGroups');
+      }
+      store.value = jsonEncode(saved);
+      expect(await groups(), isEmpty);
     });
 
     test('belongs to the gateway that was enrolled with', () async {
