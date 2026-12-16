@@ -257,12 +257,14 @@ typedef ReadProvider = T Function<T>(ProviderListenable<T> provider);
 /// Before a send relies on the picked [groupIds], reads the metadata of every
 /// one of them afresh, the viewer's own groups too: the picker's list is read
 /// once per connection and the channel list's groups lag a change, and the
-/// relay refuses a `g` tag for a group turned off since. Returns the ids the
-/// read did not find mentionable, which the send keeps as text. Nothing is
-/// read for a send that names no group, or offline (the send's own checks
-/// decide then). When the read fails, none is dropped: the groups stay as
-/// last known.
-Future<Set<String>> readNamedGroups(
+/// relay refuses a `g` tag for a group turned off since. Returns the read's
+/// verdict for each id it checked: true when the relay marks it mentionable,
+/// false when not (the send keeps it as text). An id with no verdict was not
+/// checked, because nothing is read for a send that names no group, or
+/// offline, or when the read fails or the relay routes no group mentions; the
+/// send then judges it from the groups known. A verdict is the last word,
+/// over whatever the picker's list or the channel list holds.
+Future<Map<String, bool>> readNamedGroups(
   ReadProvider read,
   Iterable<String> groupIds,
 ) async {
@@ -280,15 +282,13 @@ Future<Set<String>> readNamedGroups(
           if (!(mine[id]?.unknown ?? true)) id,
       },
     );
-    return found == null ? const {} : ids.difference(found);
+    if (found == null) return const {};
+    return {for (final id in ids) id: found.contains(id)};
   } catch (error) {
     debugPrint('[CommunityGroups] group refresh failed: $error');
     return const {};
   }
 }
-
-/// What the relay says when a `g` tag names a group that is not mentionable.
-const groupTagRefusal = 'invalid: g tag must name a mentionable group';
 
 final _communityGroupsProvider =
     AsyncNotifierProvider<

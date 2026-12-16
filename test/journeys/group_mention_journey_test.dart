@@ -1486,6 +1486,142 @@ void main() {
     await app.quit();
   });
 
+  // The read made for a send is the last word on the groups it names: an own
+  // group the channel list saw turn off, and that has been turned on since,
+  // keeps its `g` tag, drafted in the composer or restored from a saved draft.
+  for (final restored in [false, true]) {
+    testWidgets('a group of the phone’s that the channel list saw turn off, '
+        'and that is on again, is sent as a group'
+        '${restored ? ' from a restored draft' : ''}', (tester) async {
+      final relayKeys = nostr.Keys.generate();
+      final avery = nostr.Keys.generate();
+      var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      final app = await AppJourney.start(
+        tester,
+        channels: {_general: 'general'},
+        overrides: [
+          relayDocumentOverride(
+            () => Future.value(
+              RelayInformation(
+                self: relayKeys.public,
+                extensions: const {'buzz-mentionable-groups'},
+              ),
+            ),
+          ),
+        ],
+        beforeLaunch: (app) {
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: clock - 1000,
+              tags: [
+                ['d', _eng],
+                ['name', 'eng'],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', 'eng'],
+                ['mentionable'],
+              ],
+            ),
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'morning',
+              createdAt: clock - 100,
+              author: avery,
+              tags: [
+                ['h', _general],
+              ],
+            ),
+          ]);
+          _setRoster(app.relay, relayKeys, _eng, [
+            app.relay.pubkey,
+            avery.public,
+          ], at: clock);
+        },
+      );
+      void setEng({required bool mentionable}) => _replaceMetadata(
+        app.relay,
+        app.relay.sign(
+          kind: 39000,
+          author: relayKeys,
+          createdAt: ++clock,
+          tags: [
+            ['d', _eng],
+            ['name', 'eng'],
+            ['t', 'group'],
+            if (mentionable) ['t', 'mentionable'],
+            ['handle', 'eng'],
+            if (mentionable) ['mentionable'],
+          ],
+        ),
+      );
+      await app.settle(const Duration(seconds: 12));
+      await app.openTab('Messages');
+      await app.tapText('general');
+      await tester.tap(find.text('Message'));
+      await app.settle(const Duration(seconds: 1));
+      final composer = find.byType(TextField);
+      final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+      await tester.enterText(composer, '@en');
+      await app.settle(const Duration(seconds: 1));
+      await tester.tap(
+        find.descendant(of: popover, matching: find.text('eng')),
+      );
+      await app.settle(const Duration(seconds: 1));
+      await tester.enterText(
+        composer,
+        '${tester.widget<TextField>(composer).controller!.text}hello',
+      );
+      await app.settle(const Duration(seconds: 2));
+
+      if (restored) {
+        // The draft is saved, and eng is off when the phone starts again.
+        await app.quit();
+        setEng(mentionable: false);
+        await app.launch();
+        await app.openTab('Messages');
+        await app.settle(_listReads);
+      } else {
+        setEng(mentionable: false);
+        await resume(tester);
+        await app.settle(_listReads);
+      }
+      // The channel list saw eng turn off, and has not seen it on again.
+      final listed = ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      ).read(channelGroupsProvider)[_eng];
+      expect(listed?.unknown, isFalse);
+      expect(listed?.group, isNull);
+      setEng(mentionable: true);
+      if (restored) {
+        await app.tapText('general');
+        await app.settle(const Duration(seconds: 2));
+        await tester.tap(find.textContaining('hello', findRichText: true));
+        await app.settle(const Duration(seconds: 1));
+        // The picker's groups are read, and the merged view of them leaves
+        // eng out: the channel list's own entry for it is still off.
+        final warm = ProviderScope.containerOf(
+          tester.element(find.byType(App)),
+          listen: false,
+        )..listen(mentionableGroupsProvider, (_, _) {});
+        await app.settle(const Duration(seconds: 5));
+        expect(warm.read(mentionableGroupsProvider).value, isEmpty);
+      }
+      await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+      await app.settle();
+      app.expectSees(['1 member of @eng is not in this conversation']);
+      await app.tapText('Do nothing');
+      final sent = app.sent(EventKind.streamMessage).last;
+      expect(sent.content, '@eng hello');
+      expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+        ['g', _eng],
+      ]);
+      await app.quit();
+    });
+  }
+
   // A send reads the metadata of the groups it names, once, and nothing when
   // it names none.
   testWidgets('a send that names no group does no group read, and one that '

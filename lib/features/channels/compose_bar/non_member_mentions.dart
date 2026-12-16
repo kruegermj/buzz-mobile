@@ -164,10 +164,10 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   // read once more before the prompt, which shows who inviting adds, and one
   // the relay no longer offers goes as text. A refused send is then just a
   // failed one: sending again reads the groups again.
-  final off = await readNamedGroups(ref.read, [
+  final verdicts = await readNamedGroups(ref.read, [
     for (final candidate in selectedMentions) ?candidate.groupId,
   ]);
-  selectedMentions = _withCurrentGroups(ref.read, selectedMentions, off);
+  selectedMentions = _withCurrentGroups(ref.read, selectedMentions, verdicts);
   final groupPicks = [
     for (final candidate in selectedMentions)
       if (candidate.isGroup) candidate,
@@ -214,7 +214,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   };
   // Checked again after the reads: a group turned off meanwhile sends as
   // text.
-  final mentions = _withCurrentGroups(ref.read, requested, off);
+  final mentions = _withCurrentGroups(ref.read, requested, verdicts);
   if (draftMembers != null) {
     return _NonMemberMentionScan(
       mentions: mentions,
@@ -340,18 +340,17 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
 typedef _Read = T Function<T>(ProviderListenable<T> provider);
 
 /// The mentionable groups a restored draft's group picks still name, so
-/// the send revalidates them as it does people. While the relay's document
-/// or the group list is still being read (or never was, offline since
-/// launch), a saved pick stands as saved. Once both are read, a pick for a
-/// group the relay no longer offers, or for a relay without group mentions,
-/// is kept as plain `@handle` text and sends no `g` tag.
+/// the send revalidates them as it does people. A pick for a group the groups
+/// known list keeps that group's details; any other keeps its saved id. None
+/// is dropped here: the send reads every group it names before judging it
+/// ([_withCurrentGroups]), and falls back to the groups known only when that
+/// read was unavailable.
 List<MentionCandidate> _restoredGroupCandidates(
   _Read read,
   List<_ComposerMention> mentions,
 ) {
   if (!mentions.any((m) => m.candidate.requiresRevalidation)) return const [];
   final groups = read(mentionableGroupsProvider);
-  final settled = _groupMentionsSettled(read);
   return [
     for (final m in mentions)
       if (m.candidate.requiresRevalidation)
@@ -362,8 +361,9 @@ List<MentionCandidate> _restoredGroupCandidates(
             MentionCandidate(
               pubkey: m.candidate.pubkey,
               displayName: m.candidate.displayName,
-              // Unsettled: sent as saved. Settled: text only.
-              groupId: settled ? null : id,
+              // Kept whatever is known: the send reads the group before it
+              // is judged (see [_withCurrentGroups]).
+              groupId: id,
             ),
   ];
 }
@@ -389,20 +389,24 @@ Set<String> _vanishedGroups(_Read read, Iterable<String> ids) {
   };
 }
 
-/// [mentions] with each group pick the relay no longer offers (it is gone
-/// from the groups known, or among [off], which a read for this send found
-/// not mentionable) kept as
-/// plain `@handle` text, as a restored pick is (see
-/// [_restoredGroupCandidates]): a group turned off while its chip sat in
-/// the composer sends no `g` tag.
+/// [mentions] with each group pick the relay no longer offers kept as plain
+/// `@handle` text, as a restored pick is (see [_restoredGroupCandidates]): a
+/// group turned off while its chip sat in the composer sends no `g` tag. A
+/// group the read for this send checked is judged by its [verdicts]; only the
+/// rest are judged from the groups known (see [_vanishedGroups]).
 List<MentionCandidate> _withCurrentGroups(
   _Read read,
   List<MentionCandidate> mentions,
-  Set<String> off,
+  Map<String, bool> verdicts,
 ) {
+  final unchecked = [
+    for (final m in mentions)
+      if (m.groupId case final id? when !verdicts.containsKey(id)) id,
+  ];
   final gone = {
-    ..._vanishedGroups(read, [for (final m in mentions) ?m.groupId]),
-    ...off,
+    for (final MapEntry(:key, :value) in verdicts.entries)
+      if (!value) key,
+    ..._vanishedGroups(read, unchecked),
   };
   if (gone.isEmpty) return mentions;
   return [

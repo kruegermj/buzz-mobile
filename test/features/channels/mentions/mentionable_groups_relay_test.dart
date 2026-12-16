@@ -133,13 +133,15 @@ void main() {
           run.container.read(mentionableGroupsProvider).value,
           contains(opsId),
         );
-        Set<String>? off;
+        Map<String, bool>? verdicts;
         final before = metadataReads(run.relay);
         unawaited(
-          readNamedGroups(run.container.read, [opsId]).then((ids) => off = ids),
+          readNamedGroups(run.container.read, [
+            opsId,
+          ]).then((found) => verdicts = found),
         );
         async.elapse(const Duration(seconds: 2));
-        expect(off, {opsId});
+        expect(verdicts, {opsId: false});
         expect(metadataReads(run.relay) - before, 1);
         expect(
           run.container.read(mentionableGroupsProvider).value,
@@ -152,15 +154,15 @@ void main() {
       fakeAsync((async) {
         final run = start(async);
         final before = metadataReads(run.relay);
-        Set<String>? off;
+        Map<String, bool>? verdicts;
         unawaited(
           readNamedGroups(
             run.container.read,
             const [],
-          ).then((ids) => off = ids),
+          ).then((found) => verdicts = found),
         );
         async.elapse(const Duration(seconds: 2));
-        expect(off, isEmpty);
+        expect(verdicts, isEmpty);
         expect(metadataReads(run.relay), before);
       });
     });

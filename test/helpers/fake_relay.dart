@@ -25,6 +25,9 @@ import 'package:nostr/nostr.dart' as nostr;
 /// with the relay and socket tests. A request it cannot answer faithfully is
 /// recorded and fails the test at teardown, because app code often catches
 /// relay errors and falls back.
+/// What the relay says when a `g` tag names a group that is not mentionable.
+const groupTagRefusal = 'invalid: g tag must name a mentionable group';
+
 class FakeRelay {
   /// [now] is the session's wall clock, so a test can model OS suspension:
   /// time passes while no timer runs. [elapsed] is its monotonic clock for
