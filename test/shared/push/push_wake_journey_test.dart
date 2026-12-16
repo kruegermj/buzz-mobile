@@ -602,6 +602,18 @@ void main() {
     expect((await fixture.wake()).notifications.map((n) => n.eventId), [
       mention.id,
     ]);
+
+    // A later wake finds it shown already, so it reads no rosters for it.
+    relay.queries.clear();
+    final again = await fixture.wake();
+    expect(again.notifications, isEmpty);
+    expect(again.incomplete, isFalse);
+    expect(
+      relay.queries
+          .expand((q) => q)
+          .where((f) => (f['kinds'] as List).contains(39002)),
+      isEmpty,
+    );
   });
 
   test('a full page of group mentions the user can\'t be notified for '

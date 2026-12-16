@@ -339,6 +339,12 @@ public final class BuzzNotificationCache: @unchecked Sendable {
     }
   }
 
+  /// Whether `event` is already presented in `scope`. A read only: it records
+  /// nothing, and a store that can't be read answers false.
+  public func isPresented(_ event: VerifiedNostrEvent, scope: BuzzNotificationCacheScope) -> Bool {
+    (try? access(scope) { $0.presented ?? [] })?.contains { $0.id == event.id } ?? false
+  }
+
   /// Deletes abandoned sign-ins on the extension's next execution.
   public func removeRevokedScopes(keeping scopes: [BuzzNotificationCacheScope]) throws {
     try locked {

@@ -249,6 +249,11 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     XCTAssertEqual(second, "@eng ship it")
     XCTAssertTrue(groupReads().contains { $0.contains("#g") && $0.contains(groupID) })
     XCTAssertFalse(groupReads().contains { $0.contains("323e4567") && $0.contains("#g") })
+
+    // A later push finds it shown, and reads no rosters for it.
+    let rosterReads = groupReads().filter { $0.contains("39002") }.count
+    XCTAssertNil(push())
+    XCTAssertEqual(groupReads().filter { $0.contains("39002") }.count, rosterReads)
   }
 
   /// Whether a request body asks about groups rather than messages to the user.

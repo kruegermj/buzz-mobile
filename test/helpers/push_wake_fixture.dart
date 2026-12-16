@@ -510,6 +510,10 @@ class SlowShownMessageStore implements ShownMessageStore {
   }
 
   @override
+  Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
+      _inner.isShown(community, eventId, createdAt);
+
+  @override
   Future<void> recordShown(
     String community,
     String eventId,
@@ -561,6 +565,10 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
   }
 
   @override
+  Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
+      _inner.isShown(community, eventId, createdAt);
+
+  @override
   Future<void> recordShown(
     String community,
     String eventId,
@@ -597,6 +605,10 @@ class FailingShownMessageStore implements ShownMessageStore {
   }
 
   @override
+  Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
+      _inner.isShown(community, eventId, createdAt);
+
+  @override
   Future<void> recordShown(
     String community,
     String eventId,
@@ -631,6 +643,10 @@ class StalledShownMessageStore implements ShownMessageStore {
     }
     return _inner.claim(community, eventId, createdAt);
   }
+
+  @override
+  Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
+      _inner.isShown(community, eventId, createdAt);
 
   @override
   Future<void> recordShown(

@@ -86,6 +86,12 @@ abstract interface class ShownMessageStore {
   /// the claim may yet return false and cost only a needless fallback.
   Future<bool> claim(String community, String eventId, DateTime createdAt);
 
+  /// Whether [eventId], created at [createdAt], is already recorded as shown
+  /// (claimed or recorded). A read only: it records nothing. A wake asks it
+  /// before reading what a message needs to be decided, so a message already
+  /// shown costs no further reads.
+  Future<bool> isShown(String community, String eventId, DateTime createdAt);
+
   /// Records [eventId] as shown, so no later [claim] for it wins, and touches
   /// nothing else. The app calls it for each message it receives live, which
   /// says nothing about the messages before it, so unlike [claim] it never
@@ -483,6 +489,21 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     } on Object {
       return true;
     }
+  }
+
+  @override
+  Future<bool> isShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) async {
+    _checkEventId(eventId);
+    return _file(
+      _directory(community),
+      'c',
+      _seconds(createdAt),
+      eventId,
+    ).exists();
   }
 
   @override

@@ -380,6 +380,13 @@ void main() {
 }
 
 class _RecordingStore implements ShownMessageStore {
+  @override
+  Future<bool> isShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) async => false;
+
   _RecordingStore(this.claims, {this.fail = 0});
 
   final List<String> claims;
@@ -413,6 +420,13 @@ class _RecordingStore implements ShownMessageStore {
 }
 
 class _CommunityStore implements ShownMessageStore {
+  @override
+  Future<bool> isShown(
+    String community,
+    String eventId,
+    DateTime createdAt,
+  ) async => false;
+
   _CommunityStore(this.claims);
 
   /// Each record, as `community id`.

@@ -421,6 +421,7 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     }
     // Group state counts only when the relay signed it.
     let authority = PushWakeGroupAuthority(key: key)
+    let scope = BuzzNotificationCacheScope(community: community)
     func read(_ filters: [[String: Any]], then: @escaping ([VerifiedNostrEvent]?) -> Void) {
       let left = Double(deadline.uptimeNanoseconds) / 1e9
         - Double(DispatchTime.now().uptimeNanoseconds) / 1e9
@@ -453,7 +454,11 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
           events: more.filter { event in
             leases.contains { groups.matches(event: event, policy: $0) }
           }, community: community
-        ).filter { $0.hasValidIDAndSignature() }
+        ).filter { event in
+          // A message already shown needs no rosters read again.
+          event.hasValidIDAndSignature()
+            && !(scope.map { self.notificationCache?.isPresented(event, scope: $0) } == true)
+        }
         guard !candidates.isEmpty else {
           completion([])
           return

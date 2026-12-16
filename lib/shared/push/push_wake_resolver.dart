@@ -717,6 +717,18 @@ Future<void> _resolveCommunity(
             if (pushWakeGroupMatches(lease, event, groups)) lease,
         ];
         if (matching.isEmpty || !_hasValidIdAndSignature(event)) continue;
+        // A message already shown needs no rosters read again.
+        final shown = await store
+            .isShown(
+              community.id,
+              event.id,
+              DateTime.fromMillisecondsSinceEpoch(
+                event.createdAt * 1000,
+                isUtc: true,
+              ),
+            )
+            .catchError((Object _) => false);
+        if (shown) continue;
         candidates.add((event: event, leases: matching));
       }
       if (candidates.isEmpty) {
