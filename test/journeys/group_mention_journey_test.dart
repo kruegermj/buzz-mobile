@@ -5447,6 +5447,67 @@ void main() {
     });
   }
 
+  // The feed read on the periodic tick fails (the batch, then the `#p`
+  // history it falls back to): what it could not read stays as it was, and a
+  // later read that succeeds still removes what is gone.
+  testWidgets('a periodic read of Activity whose `#p` history fails keeps the '
+      'direct mention it showed, until a read that succeeds drops it', (
+    tester,
+  ) async {
+    final avery = nostr.Keys.generate();
+    late final NostrEvent ping;
+    final run = await startFollowingGroups(
+      tester,
+      beforeLaunch: (app) {
+        ping = app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: 'direct ping from launch',
+          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 - 60,
+          author: avery,
+          tags: [
+            ['h', _launch],
+            ['p', app.relay.pubkey],
+          ],
+        );
+        app.relay.seed([ping]);
+      },
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    bool shows() =>
+        run.container
+            .read(activityProvider)
+            .value
+            ?.mentions
+            .any((item) => item.id == ping.id) ??
+        false;
+    expect(shows(), isTrue);
+    bool readsPings(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(40002) == true &&
+        filter['#p'] != null &&
+        filter['limit'] == 50;
+    app.relay.failQuery(readsPings);
+    app.relay.refuseReq(readsPings, 'error: unavailable');
+    await app.settle(
+      groupMentionsRecoveryInterval + const Duration(seconds: 10),
+    );
+    final feed = run.container.read(activityProvider).value!;
+    expect(
+      feed.complete,
+      isFalse,
+      reason: 'the refresh is reported incomplete',
+    );
+    expect(shows(), isTrue);
+    // The next read succeeds, and the message is gone from the relay.
+    app.relay.stored.remove(ping);
+    await app.settle(
+      groupMentionsRecoveryInterval + const Duration(seconds: 10),
+    );
+    expect(run.container.read(activityProvider).value!.complete, isTrue);
+    expect(shows(), isFalse);
+    await app.quit();
+  });
+
   testWidgets('a refused subscription for the phone’s mentions leaves its '
       'groups’ alone', (tester) async {
     final run = await startFollowingGroups(

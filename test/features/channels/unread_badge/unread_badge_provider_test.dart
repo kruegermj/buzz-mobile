@@ -593,13 +593,15 @@ void main() {
       await fixture.load();
       expect(fixture.badge, UnreadBadge.unread);
 
-      // The notifier does not report an error: it publishes a feed without the
-      // sources it could not read, which must not clear the icon.
+      // The notifier does not report an error: it publishes the feed marked
+      // incomplete, keeping the rows of the sources it could not read, which
+      // must not clear the icon.
       session.fail = true;
       fixture.container.invalidate(activityProvider);
       final feed = await fixture.container.read(activityProvider.future);
-      expect(feed.isEmpty, isTrue);
-      expect(fixture.badge, UnreadBadge.pending);
+      expect(feed.complete, isFalse);
+      expect(feed.mentions.map((item) => item.id), ['mention']);
+      expect(fixture.badge, UnreadBadge.unread);
 
       session.fail = false;
       fixture.container.invalidate(activityProvider);

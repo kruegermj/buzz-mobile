@@ -38,6 +38,10 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
   /// while the rest of a refresh reads as usual.
   bool failGroupRead = false;
 
+  /// Fails the reads of pages past the first (those with an `until`), by
+  /// either transport.
+  bool failPages = false;
+
   /// How many `#g` filters were read on their own, which a refresh does not
   /// do: it asks for them with the rest, in one batch.
   int groupFetchCount = 0;
@@ -64,12 +68,16 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
 
   void setStatus(SessionState next) => state = next;
 
+  /// The relay no longer has [event].
+  void forget(NostrEvent event) => _history.remove(event);
+
   @override
   Future<List<NostrEvent>> fetchHistory(
     NostrFilter filter, {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     if (failHistory) throw StateError('relay unavailable');
+    if (failPages && filter.until != null) throw StateError('page failed');
     final h = filter.tags['#h'];
     if (filter.tags.containsKey('#g')) {
       groupFetchCount += 1;
@@ -106,6 +114,9 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
   }) async {
     queryFilterCounts.add(filters.length);
     if (failHistory) throw StateError('relay unavailable');
+    if (failPages && filters.any((f) => f.until != null)) {
+      throw StateError('page failed');
+    }
     if (failDmHistory && filters.any((f) => f.tags.containsKey('#h'))) {
       throw StateError('DM read failed');
     }
@@ -447,6 +458,50 @@ void main() {
     container.invalidate(activityProvider);
     final failed = await container.read(activityProvider.future);
 
+    // Nothing could be read, so what the feed showed stays, as incomplete.
+    expect(failed.complete, isFalse);
+    expect(failed.mentions.map((item) => item.id), ['mention']);
+  });
+
+  test('a feed rebuilt for another account does not keep what the last '
+      'account showed', () async {
+    // A message in a DM is activity for whoever the viewer is.
+    final session = _RecordingSessionNotifier()
+      ..seed(
+        NostrEvent(
+          id: 'dm-message',
+          pubkey: 'other_pk',
+          createdAt: 1_700_000_001,
+          kind: 9,
+          tags: const [
+            ['h', 'dm-1'],
+          ],
+          content: 'hello',
+          sig: '',
+        ),
+      );
+    final container = ProviderContainer(
+      retry: (_, _) => null,
+      overrides: [
+        relayConfigProvider.overrideWith(_FixedRelayConfigNotifier.new),
+        myPubkeyProvider.overrideWith((ref) => ref.watch(_pubkeyProvider)),
+        relaySessionProvider.overrideWith(() => session),
+        channelsProvider.overrideWith(
+          () => _FixedChannelsNotifier([_dmChannel('dm-1')]),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final sub = container.listen(activityProvider, (_, _) {});
+    addTearDown(sub.close);
+
+    await container.read(channelsProvider.future);
+    final loaded = await container.read(activityProvider.future);
+    expect(loaded.activity.map((item) => item.id), ['dm-message']);
+
+    session.failHistory = true;
+    container.read(_pubkeyProvider.notifier).set('third_pk');
+    final failed = await container.read(activityProvider.future);
     expect(failed.complete, isFalse);
     expect(failed.isEmpty, isTrue);
   });
@@ -812,8 +867,8 @@ void main() {
         expect(session.groupFetchCount, 0);
       });
 
-      test('a failed read drops them and reads as incomplete, as for the '
-          'phone’s own mentions', () async {
+      test('a failed read keeps what the filter showed and reads as '
+          'incomplete, and a read that succeeds can drop it', () async {
         final direct = NostrEvent(
           id: 'direct',
           pubkey: 'agent_pk',
@@ -826,25 +881,198 @@ void main() {
           content: 'hello',
           sig: '',
         );
+        final groupMention = mention('group-mention', 1_700_000_100);
         final (container, session, _) = await start([
-          mention('group-mention', 1_700_000_100),
+          groupMention,
           direct,
         ], 1_700_000_000);
         container.listen(activityProvider, (_, _) {});
         await container.read(activityProvider.future);
         expect(shown(container), ['direct', 'group-mention']);
 
-        // The groups' filter fails; the others read as usual. What it would
-        // have found is not shown, and the feed says it is not complete.
+        // The groups' filter fails; the others read as usual. What it showed
+        // stays, and the feed says it is not complete.
         session.failGroupRead = true;
         await container.read(activityProvider.notifier).refresh();
-        expect(shown(container), ['direct']);
+        expect(shown(container), ['direct', 'group-mention']);
         expect(container.read(activityProvider).value!.complete, isFalse);
 
+        // Read again, and the mention is gone from the relay: it goes.
         session.failGroupRead = false;
+        session.forget(groupMention);
         await container.read(activityProvider.notifier).refresh();
-        expect(shown(container), ['direct', 'group-mention']);
+        expect(shown(container), ['direct']);
         expect(container.read(activityProvider).value!.complete, isTrue);
+      });
+
+      test('a failed read keeps no mention from before a later join, and the '
+          'same classification applies as to a fresh read', () async {
+        final (container, session, scope) = await start([
+          mention('group-mention', 1_700_000_100),
+        ], 1_700_000_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), ['group-mention']);
+
+        // The viewer leaves and rejoins: the mention is from before its join.
+        // The read of the groups fails, and what it showed is judged again.
+        session.failGroupRead = true;
+        scope.join(groupA, 1_700_000_500);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        await container.read(activityProvider.notifier).refresh();
+        expect(shown(container), isEmpty);
+        expect(container.read(activityProvider).value!.complete, isFalse);
+      });
+
+      test('a connection that comes back on the same account keeps what a '
+          'failed read could not read again', () async {
+        final (container, session, _) = await start([
+          mention('group-mention', 1_700_000_100),
+        ], 1_700_000_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), ['group-mention']);
+
+        session.failGroupRead = true;
+        session.setStatus(
+          const SessionState(status: SessionStatus.disconnected),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        session.setStatus(const SessionState(status: SessionStatus.connected));
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        expect(shown(container), ['group-mention']);
+        expect(container.read(activityProvider).value!.complete, isFalse);
+      });
+
+      test('a failed read of the groups fills its window with the mentions '
+          'that count, not those from before a join', () async {
+        const groupB = '33333333-3333-4333-8333-333333333333';
+        NostrEvent post(String id, int at, String group) => NostrEvent(
+          id: id,
+          pubkey: 'agent_pk',
+          createdAt: at,
+          kind: 9,
+          tags: [
+            ['h', 'channel-1'],
+            ['g', group],
+          ],
+          content: 'hi',
+          sig: '',
+        );
+        // Fifty mentions of group B, all from before its join, are the newest;
+        // ten of group A, which counts, are older.
+        final (container, session, scope) = await start([
+          for (var i = 0; i < 10; i++) post('a$i', 1_700_000_100 + i, groupA),
+          for (var i = 0; i < 50; i++) post('b$i', 1_700_010_000 + i, groupB),
+        ], 1_700_000_000);
+        scope.join(groupB, 1_700_900_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), hasLength(10));
+
+        session.failGroupRead = true;
+        await container.read(activityProvider.notifier).refresh();
+        expect(shown(container), hasLength(10));
+        expect(container.read(activityProvider).value!.complete, isFalse);
+      });
+
+      test('a failed read of every source keeps fifty mentions that two '
+          'filters both matched, not twenty-five', () async {
+        NostrEvent both(int i) => NostrEvent(
+          id: 'both$i',
+          pubkey: 'agent_pk',
+          createdAt: 1_700_000_100 + i,
+          kind: 9,
+          tags: const [
+            ['h', 'channel-1'],
+            ['p', 'me_pk'],
+            ['g', groupA],
+          ],
+          content: 'hi',
+          sig: '',
+        );
+        final (container, session, _) = await start([
+          for (var i = 0; i < 50; i++) both(i),
+        ], 1_700_000_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), hasLength(50));
+
+        session.failHistory = true;
+        await container.read(activityProvider.notifier).refresh();
+        expect(shown(container), hasLength(50));
+        expect(container.read(activityProvider).value!.complete, isFalse);
+      });
+
+      test('a failed read of the groups keeps fifty mentions under the '
+          'newest twenty-five from before a join', () async {
+        const groupB = '33333333-3333-4333-8333-333333333333';
+        NostrEvent post(String id, int at, String group) => NostrEvent(
+          id: id,
+          pubkey: 'agent_pk',
+          createdAt: at,
+          kind: 9,
+          tags: [
+            ['h', 'channel-1'],
+            ['g', group],
+          ],
+          content: 'hi',
+          sig: '',
+        );
+        final (container, session, scope) = await start([
+          for (var i = 0; i < 50; i++) post('a$i', 1_700_000_100 + i, groupA),
+          for (var i = 0; i < 25; i++) post('b$i', 1_700_010_000 + i, groupB),
+        ], 1_700_000_000);
+        scope.join(groupB, 1_700_900_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), hasLength(50));
+
+        session.failGroupRead = true;
+        await container.read(activityProvider.notifier).refresh();
+        expect(shown(container), hasLength(50));
+      });
+
+      test('a source whose older page fails to read stays within its limit '
+          'refresh after refresh', () async {
+        const groupB = '33333333-3333-4333-8333-333333333333';
+        NostrEvent post(String id, int at, String group) => NostrEvent(
+          id: id,
+          pubkey: 'agent_pk',
+          createdAt: at,
+          kind: 9,
+          tags: [
+            ['h', 'channel-1'],
+            ['g', group],
+          ],
+          content: 'hi',
+          sig: '',
+        );
+        // Eighty mentions of group A, which the viewer joined first. Group B
+        // was joined much later: its twenty-five newest mentions are all from
+        // before the join, so they fill the first page and count for nothing.
+        final (container, session, scope) = await start([
+          for (var i = 0; i < 80; i++) post('a$i', 1_700_000_100 + i, groupA),
+          for (var i = 0; i < 25; i++) post('b$i', 1_700_010_000 + i, groupB),
+        ], 1_700_000_000);
+        scope.join(groupB, 1_700_900_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), hasLength(50));
+
+        session.failPages = true;
+        for (var round = 1; round <= 3; round++) {
+          for (var i = 0; i < 25; i++) {
+            session.seed(
+              post('n$round-$i', 1_700_005_000 + round * 100 + i, groupA),
+            );
+          }
+          await container.read(activityProvider.notifier).refresh();
+          // The newest twenty-five are the round's; the rest are the newest
+          // that the page that failed would have held, up to the limit.
+          expect(shown(container), hasLength(50), reason: 'round $round');
+          expect(container.read(activityProvider).value!.complete, isFalse);
+        }
       });
 
       test('only the ones from after the viewer joined count', () async {
@@ -1665,9 +1893,10 @@ void main() {
     expect(session.mentionFetchCount, reads);
     expect(session.dmQueries, hasLength(dmReads));
 
-    // A read that fails in part publishes what it returned, as main does,
-    // marked incomplete. An approval you acted on (the relay no longer
-    // returns it) does not come back, and nothing accumulates.
+    // A read that fails in part publishes what it returned, and keeps what
+    // the sources it could not read showed, marked incomplete. An approval
+    // you acted on (the relay no longer returns it, from a source that read)
+    // does not come back, and nothing accumulates.
     session.seed(
       NostrEvent(
         id: 'approval',
@@ -1691,7 +1920,9 @@ void main() {
     for (var i = 0; i < 3; i++) {
       await container.read(activityProvider.notifier).refresh();
       await Future<void>.delayed(const Duration(milliseconds: 50));
-      expect(inbox(), {'kept'});
+      // The DM source failed: what it showed stays. The approval, from a
+      // source that read, is gone.
+      expect(inbox(), {'kept', 'dm-plain'});
       final feed = container.read(activityProvider).requireValue;
       expect(feed.complete, isFalse);
       expect(feed.needsAction, isEmpty);
@@ -2128,3 +2359,12 @@ class _Scope extends Notifier<Map<String, int?>> {
 }
 
 final _scopeProvider = NotifierProvider<_Scope, Map<String, int?>>(_Scope.new);
+
+class _Pubkey extends Notifier<String?> {
+  @override
+  String? build() => 'me_pk';
+
+  void set(String? pubkey) => state = pubkey;
+}
+
+final _pubkeyProvider = NotifierProvider<_Pubkey, String?>(_Pubkey.new);

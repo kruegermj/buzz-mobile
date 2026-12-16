@@ -16,6 +16,7 @@ import 'dm_resurface.dart';
 import '../../shared/activity/feed_item.dart';
 import 'inbox_item.dart';
 
+part 'activity_history_reads.dart';
 part 'activity_inbox_providers.dart';
 
 /// The event kinds the feed reads as a mention when they address the viewer.
@@ -96,6 +97,10 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   // what a newer one found.
   int _feedReads = 0;
   int _feedPublished = 0;
+  // The account and relay the published feed was read for, and the events it
+  // was made of: what a source that cannot be read again is read from.
+  String? _feedOwner;
+  List<NostrEvent> _feedEvents = const [];
   // Per-hidden-channel resurface coalescing. Presence of a key means an attempt
   // is in flight; the entry records the owning subscription generation and
   // whether a follower event arrived while it was running, so a failed reopen
@@ -164,7 +169,8 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     });
 
     final read = ++_feedReads;
-    final response = await _fetch();
+    final fetched = await _fetch();
+    final response = fetched.feed;
     if (sessionState.status == SessionStatus.connected &&
         generation == _subscriptionGeneration) {
       unawaited(_subscribeLive(generation));
@@ -176,6 +182,8 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     }
     if (generation == _subscriptionGeneration) {
       _feedPublished = max(_feedPublished, read);
+      _feedOwner = currentScope;
+      _feedEvents = fetched.events;
     }
     return response;
   }
@@ -701,12 +709,15 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         _refreshPublishes = false;
         try {
           final read = ++_feedReads;
-          final next = await _fetch();
+          final fetched = await _fetch();
+          final next = fetched.feed;
           if (generation != _subscriptionGeneration) return;
           final shown = state.asData?.value;
           if (read > _feedPublished &&
               (publishes || shown == null || !_sameFeed(shown, next))) {
             _feedPublished = read;
+            _feedOwner = _dmResurfaceScope;
+            _feedEvents = fetched.events;
             state = AsyncData(next);
           }
         } catch (error) {
@@ -781,14 +792,23 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     return ids.join(',');
   }
 
-  Future<HomeFeedResponse> _fetch() async {
+  /// The feed, read from the relay, and the events it is made of. A source
+  /// that could not be read is read from the events the feed shown for the
+  /// same account and relay was made of, through the same windows, join
+  /// cutoff and classification as a fresh read, and the feed says it is
+  /// incomplete. A source that is read and has less than before has dropped
+  /// the rest.
+  Future<({HomeFeedResponse feed, List<NostrEvent> events})> _fetch() async {
     final myPk = ref.read(myPubkeyProvider);
     if (myPk == null) {
-      return HomeFeedResponse(
-        mentions: const [],
-        needsAction: const [],
-        activity: const [],
-        agentActivity: const [],
+      return (
+        feed: HomeFeedResponse(
+          mentions: const [],
+          needsAction: const [],
+          activity: const [],
+          agentActivity: const [],
+        ),
+        events: const <NostrEvent>[],
       );
     }
 
@@ -871,6 +891,9 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       filters,
       fetched.events,
       generation,
+      unread: fetched.failed,
+      // What the shown feed was made of, for a source that cannot be read.
+      previous: _carriedEvents(),
       // A mention of a group from before the viewer joined it does not count
       // for the group source alone: the same message is still DM activity or
       // a mention of the viewer on the sources that take it for that.
@@ -878,11 +901,17 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
           !isQuietAgentMessage(event.tags) &&
           !(filter.tags.containsKey('#g') && _beforeJoin(event, myPk, groups)),
     );
-    final events = [
-      for (final event in fetched.events)
-        if (!isQuietAgentMessage(event.tags)) event,
-      ...refill.events,
-    ];
+    // One entry per event, though several filters may have matched it: this
+    // is what a source that cannot be read later is read from.
+    final events = {
+      for (final event in [
+        for (final event in fetched.events)
+          if (!isQuietAgentMessage(event.tags)) event,
+        ...refill.events,
+      ])
+        event.id: event,
+    }.values.toList();
+    final unread = [...fetched.failed, ...refill.failed];
 
     bool isFromOther(NostrEvent e) =>
         e.pubkey.toLowerCase() != myPk.toLowerCase();
@@ -948,175 +977,34 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     final items = byId.values.toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
-    return HomeFeedResponse(
-      mentions: [
-        for (final i in items)
-          if (i.category == 'mention') i,
-      ],
-      needsAction: [
-        for (final i in items)
-          if (i.category == 'needs_action') i,
-      ],
-      activity: [
-        for (final i in items)
-          if (i.category == 'activity') i,
-      ],
-      agentActivity: [
-        for (final i in items)
-          if (i.category == 'agent_activity') i,
-      ],
-      complete: fetched.complete && refill.complete,
+    return (
+      events: events,
+      feed: HomeFeedResponse(
+        mentions: [
+          for (final i in items)
+            if (i.category == 'mention') i,
+        ],
+        needsAction: [
+          for (final i in items)
+            if (i.category == 'needs_action') i,
+        ],
+        activity: [
+          for (final i in items)
+            if (i.category == 'activity') i,
+        ],
+        agentActivity: [
+          for (final i in items)
+            if (i.category == 'agent_activity') i,
+        ],
+        complete: unread.isEmpty && fetched.complete && refill.complete,
+      ),
     );
   }
 
-  /// A group mention from before the viewer joined the group: it names a
-  /// group of the viewer's and does not address it (see [tagsAddress]).
-  static bool _beforeJoin(
-    NostrEvent event,
-    String myPk,
-    GroupMentionScope groups,
-  ) =>
-      readGroupMentionTags(event.tags).any(groups.containsKey) &&
-      !tagsAddress(
-        event.tags,
-        myPk,
-        groups: groups,
-        createdAt: event.createdAt,
-      );
-
-  /// Quiet agent messages still count against each filter's relay limit, so a
-  /// window full of them can hide older items. For each filter, rebuilds its
-  /// own window from the batched result (the bridge concatenates every
-  /// filter's newest `limit` matches), then pages past a window that lost
-  /// items to the quiet filter, a few pages at most, refilling only up to the
-  /// original limit. Returns the non-quiet events found on those pages, and
-  /// whether every page read succeeded. Only an event that [counts] for the
-  /// filter (by default, one that isn't quiet) fills its window and is returned.
-  Future<({List<NostrEvent> events, bool complete})> _refillPastQuiet(
-    RelaySessionNotifier session,
-    List<NostrFilter> filters,
-    List<NostrEvent> fetched,
-    int generation, {
-    bool Function(NostrFilter filter, NostrEvent event)? counts,
-  }) async {
-    bool counted(NostrFilter filter, NostrEvent event) =>
-        counts?.call(filter, event) ?? !isQuietAgentMessage(event.tags);
-    const maxPages = 3;
-    final found = <NostrEvent>[];
-    var complete = true;
-    for (final filter in filters) {
-      final seen = <String>{};
-      // Only the retained window is marked seen: matches past the cap came
-      // from overlapping sources and may still belong on a later page.
-      List<NostrEvent> window(Iterable<NostrEvent> events) {
-        final ids = <String>{};
-        final kept = _relayOrder([
-          for (final event in events)
-            if (_matchesFilter(filter, event) &&
-                !seen.contains(event.id) &&
-                ids.add(event.id))
-              event,
-        ]).take(filter.limit).toList();
-        seen.addAll(kept.map((event) => event.id));
-        return kept;
-      }
-
-      var page = window(fetched);
-      var visible = page.where((event) => counted(filter, event)).length;
-      for (var i = 0; i < maxPages; i++) {
-        if (page.length < filter.limit || visible >= filter.limit) break;
-        // The relay's composite cursor, so events sharing the boundary
-        // second are not skipped.
-        final last = page.last;
-        final next = await _queryWithWebSocketFallback(session, [
-          NostrFilter(
-            kinds: filter.kinds,
-            tags: filter.tags,
-            limit: filter.limit,
-            since: filter.since,
-            until: last.createdAt,
-            extensions: {'before_id': last.id},
-          ),
-        ], generation);
-        complete = complete && next.complete;
-        page = window(next.events);
-        final kept = page
-            .where((event) => counted(filter, event))
-            .take(filter.limit - visible)
-            .toList();
-        found.addAll(kept);
-        visible += kept.length;
-      }
-    }
-    return (events: found, complete: complete);
-  }
-
-  /// Newest first, ties by ascending id: the relay's history order.
-  static List<NostrEvent> _relayOrder(List<NostrEvent> events) =>
-      events..sort((a, b) {
-        final time = b.createdAt.compareTo(a.createdAt);
-        return time != 0 ? time : a.id.compareTo(b.id);
-      });
-
-  static bool _matchesFilter(NostrFilter filter, NostrEvent event) {
-    if (!filter.kinds.contains(event.kind)) return false;
-    for (final MapEntry(:key, :value) in filter.tags.entries) {
-      final name = key.startsWith('#') ? key.substring(1) : key;
-      if (!event.tags.any(
-        (tag) => tag.length > 1 && tag[0] == name && value.contains(tag[1]),
-      )) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /// The events for [filters], and whether every filter was read. A filter
-  /// whose HTTP and websocket reads both fail contributes no events.
-  Future<({List<NostrEvent> events, bool complete})>
-  _queryWithWebSocketFallback(
-    RelaySessionNotifier session,
-    List<NostrFilter> filters,
-    int generation,
-  ) async {
-    // The session notifier survives community changes. A refill or fallback
-    // must never submit the old member and DM filters to its new relay.
-    const retired = (events: <NostrEvent>[], complete: false);
-    if (generation != _subscriptionGeneration) return retired;
-    try {
-      return (events: await session.queryRelay(filters), complete: true);
-    } catch (error) {
-      if (generation != _subscriptionGeneration) return retired;
-      debugPrint(
-        '[ActivityNotifier] batched history query failed; '
-        'using bounded websocket fallback: $error',
-      );
-    }
-
-    const fallbackConcurrency = 4;
-    final events = <NostrEvent>[];
-    var complete = true;
-    for (var start = 0; start < filters.length; start += fallbackConcurrency) {
-      if (generation != _subscriptionGeneration) return retired;
-      final end = start + fallbackConcurrency < filters.length
-          ? start + fallbackConcurrency
-          : filters.length;
-      final results = await Future.wait(
-        filters.sublist(start, end).map((filter) async {
-          try {
-            return await session.fetchHistory(filter);
-          } catch (_) {
-            complete = false;
-            return const <NostrEvent>[];
-          }
-        }),
-      );
-      for (final result in results) {
-        events.addAll(result);
-      }
-    }
-    return (events: events, complete: complete);
-  }
+  /// The events the shown feed was made of, if it was read for this account
+  /// and relay; none after a switch of either.
+  List<NostrEvent> _carriedEvents() =>
+      _feedOwner == _dmResurfaceScope ? _feedEvents : const [];
 
   FeedItem _feedItem(NostrEvent event, {required String category}) {
     return FeedItem(
