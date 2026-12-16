@@ -655,6 +655,7 @@ void main() {
           ),
         ]);
         await interval();
+        await app.tapText('All Activity');
         expect(app.sees('missed in flight'), live);
         expect(published, live ? 1 : 0);
         await app.quit();

@@ -352,6 +352,7 @@ void main() {
     await app.settle();
     await tester.tap(find.bySemanticsLabel(RegExp('^Activity')).first);
     await app.settle();
+    await app.tapText('All Activity');
     app.expectSees(['the beta ships friday']);
     // It came live through a live-mentions REQ (NIP-LM): the opt-in marker,
     // and the group-mention kinds, forum posts included, not the
@@ -1286,12 +1287,12 @@ void main() {
     expect(app.badges['random'], 'Needs your attention');
     expect(communityReads(), 0);
 
-    // Home and Activity say a group the phone is in was mentioned, not the
-    // phone itself.
-    await app.openTab('Home');
+    // The Inbox's Summary and its All Activity list say a group the phone is
+    // in was mentioned, not the phone itself.
+    await app.openTab('Activity');
     app.expectSees(["mentioned a group you're in"]);
     expect(app.sees('mentioned you'), isFalse);
-    await app.openTab('Activity');
+    await app.tapText('All Activity');
     app.expectSees(["Mentioned a group you're in"]);
 
     // Activity's groups' REQs are opened anew when its groups change, and only
@@ -1518,7 +1519,10 @@ void main() {
       ),
     );
     await app.settle();
-    await app.openTab('Home');
+    // The Inbox's Summary says the phone itself was mentioned.
+    await app.openTab('Activity');
+    await app.settle(_listReads);
+    await app.tapText('Updates');
     app.expectSees(['mentioned you']);
 
     // A slow list read cannot undo a newer one. The phone resumes and its
@@ -5219,6 +5223,7 @@ void main() {
       ),
     );
     await app.settle();
+    await app.tapText('All Activity');
     expect(app.sees('retro at four'), isTrue);
     await app.quit();
   });
@@ -6136,6 +6141,119 @@ void main() {
       ['t', 'group'],
     ],
   );
+
+  // The read of the join times fails once, after the groups were installed
+  // with the new one: the retry completes the read, and the gain is still the
+  // new group's, not already judged with.
+  testWidgets('a join whose join-time read fails once is still a gain when '
+      'the retry succeeds', (tester) async {
+    final run = await firstLaunchInEng(tester, muted: {_random});
+    final app = run.app;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    joinOpsOffline(app, run.relayKeys, run.avery, now - 20);
+    app.relay.seed([opsReply(app.relay, run.avery, _random, now - 10)]);
+    app.relay.failQuery(
+      (f) =>
+          (f['kinds'] as List?)?.contains(EventKind.memberAddedNotification) ==
+              true &&
+          f['consistency'] == 'strong',
+    );
+    await relaunchHoldingGroups(app, () async {
+      expect(_unreadOf(tester, _random), isNull);
+    });
+    // The retry comes after a backoff.
+    await app.settle(const Duration(seconds: 40));
+    expect(_unreadOf(tester, _random), 'Needs your attention');
+    expect(
+      {for (final f in _gainReads(app.relay)) ...(f['#h'] as List)},
+      {_random},
+    );
+    await app.quit();
+  });
+
+  // The catch-up keeps the newest 50 rejected posts that name a group of a
+  // channel. A channel whose kept posts overflowed is not covered by what was
+  // kept: the oldest, naming the gained group, is read from the writer.
+  testWidgets('a channel whose kept posts overflowed is read from the writer '
+      'for a gained group', (tester) async {
+    final run = await firstLaunchInEng(tester, unfollowed: {_unfollowedRoot});
+    final app = run.app;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    joinOpsOffline(app, run.relayKeys, run.avery, now - 200);
+    NostrEvent reply(String group, int at) => app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: '@$group please',
+      createdAt: at,
+      author: run.avery,
+      tags: [
+        ['h', _random],
+        ['e', _unfollowedRoot, '', 'root'],
+        ['e', _unfollowedRoot, '', 'reply'],
+        ['g', group],
+      ],
+    );
+    app.relay.seed([
+      // The oldest names ops; fifty newer ones name a group the phone is not
+      // in. All are rejected (the thread is unfollowed), and fifty are kept.
+      reply(_ops, now - 150),
+      for (var i = 0; i < 50; i++) reply(_staff, now - 100 + i),
+      plainPost(app.relay, run.avery, _random, now - 5),
+    ]);
+    await relaunchHoldingGroups(app, () async {
+      expect(_unreadOf(tester, _random), 'Unread');
+    });
+    expect(_unreadOf(tester, _random), 'Needs your attention');
+    expect(
+      {for (final f in _gainReads(app.relay)) ...(f['#h'] as List)},
+      {_random},
+    );
+    await app.quit();
+  });
+
+  // A refresh whose catch-up timed out fetched nothing: the windows an older
+  // catch-up left do not stand for it, and an unmuted channel is read from the
+  // writer for a gain.
+  testWidgets('a gain after a refresh whose catch-up timed out reads the '
+      'channels from the writer', (tester) async {
+    final run = await firstLaunchInEng(tester);
+    final app = run.app;
+    await app.launch();
+    await app.openTab('Messages');
+    await app.settle(_listReads);
+    // The next catch-ups (and their retries) time out as a whole.
+    for (var i = 0; i < 6; i++) {
+      app.relay.failQuery(
+        (f) =>
+            f['#g'] == null &&
+            f['limit'] == 1000 &&
+            (f['#h'] as List?)?.isNotEmpty == true &&
+            f['consistency'] != 'strong',
+        body: '{"error":"query timed out"}',
+      );
+    }
+    await resume(tester);
+    await app.settle(const Duration(seconds: 10));
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    _setRoster(app.relay, run.relayKeys, _ops, [
+      app.relay.pubkey,
+      run.avery.public,
+    ], at: now);
+    app.relay.deliver(
+      groupNotice(
+        app.relay,
+        run.relayKeys,
+        _ops,
+        EventKind.memberAddedNotification,
+        now,
+      ),
+    );
+    await app.settle(const Duration(seconds: 10));
+    expect(
+      {for (final f in _gainReads(app.relay)) ...(f['#h'] as List)},
+      {_general, _random},
+    );
+    await app.quit();
+  });
 
   // The app in the background reads nothing: the gain read waits for the
   // foreground.

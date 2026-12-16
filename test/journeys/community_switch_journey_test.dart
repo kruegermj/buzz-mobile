@@ -451,7 +451,7 @@ void main() {
         ]);
       },
     );
-    await app.openTab('Home');
+    await app.openTab('Activity');
     // The first wave of four batches is held (a request waits eight seconds
     // for its answer); the fifth is yet to be sent.
     final held = [for (var i = 0; i < 4; i++) app.relay.delayQuery(readsGain)];

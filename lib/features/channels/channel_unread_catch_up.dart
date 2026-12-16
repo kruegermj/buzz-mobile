@@ -28,6 +28,10 @@ typedef _UnreadWindow = ({
   int sentAt,
   int baseline,
   bool muted,
+
+  /// The refresh whose catch-up wrote it: what a gain may rely on is a window
+  /// the catch-up that released it wrote, not one an older catch-up left.
+  Object owner,
 });
 
 /// Per channel, the oldest `created_at` from which every event the relay
@@ -485,6 +489,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
             sentAt: requestedAt,
             baseline: baseline,
             muted: muted,
+            owner: fence,
           );
         } else {
           _completeWindows.remove(id);

@@ -119,6 +119,16 @@ class _GroupReads {
   /// again, with no request.
   final kept = <String, Map<String, NostrEvent>>{};
 
+  /// The channels whose kept posts overflowed: a post was dropped, so the
+  /// kept ones no longer stand for what the catch-up fetched, and the channel
+  /// is read from the writer for any gained group.
+  final keptOverflowed = <String>{};
+
+  /// The groups judged with as of the last complete read of the groups, while
+  /// a partial one is installed after it: a gain is measured from there, so a
+  /// read that failed in part does not consume it.
+  Set<String>? gainBase;
+
   /// The mentionable groups the saved channel list says the viewer was in,
   /// judged with until the first complete read of them replaces them, and
   /// whether the groups are known at all (from that snapshot or a read), so
@@ -137,6 +147,8 @@ class _GroupReads {
     mentionRead = Future.value();
     mentionDue = false;
     kept.clear();
+    keptOverflowed.clear();
+    gainBase = null;
     cachedGroupIds = const {};
     _savedOf = _saved = _unionOf = _unionWith = _union = null;
     groupsKnown = false;
@@ -271,8 +283,12 @@ extension _ChannelGroupReads on ChannelsNotifier {
     _rejudgeKeptPosts(gained, channels);
     final muted = _mutedChannelIds();
     for (final channel in channels) {
-      if (muted.contains(channel.id) ||
-          !_completeWindows.containsKey(channel.id)) {
+      // Covered only by the catch-up that released this read: a window an older
+      // one left stands for a fetch this refresh did not make.
+      final covered =
+          identical(_completeWindows[channel.id]?.owner, _groups.listFence) &&
+          !_groups.keptOverflowed.contains(channel.id);
+      if (muted.contains(channel.id) || !covered) {
         _groups.mentionPending.putIfAbsent(channel.id, () => {}).addAll(gained);
       }
     }
@@ -289,6 +305,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
         (a, b) => a.createdAt <= b.createdAt ? a : b,
       );
       kept.remove(oldest.id);
+      _groups.keptOverflowed.add(channelId);
     }
   }
 
@@ -965,15 +982,20 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // What was judged with until now: the installed groups, and the saved
       // list's.
       final before = _mentionGroups().keys.toSet();
+      // A gain is measured from the last complete read: a partial install
+      // publishes groups, and the retry that completes it must still gain them.
+      final judgedWith = _groups.gainBase ?? before;
       final providerBefore = _lifecycleRef.read(myMentionableGroupsProvider);
       final unknown = !_groups.groupsKnown;
       _lifecycleRef
           .read(channelGroupsProvider.notifier)
           .install(fence.scope, read?.groups ?? const {});
       if (author != null && !read!.complete) {
+        _groups.gainBase ??= before;
         _groups.retry.schedule(_retryGroupRead);
         return;
       }
+      _groups.gainBase = null;
       // Only a complete read has seen the notices it began with: after one
       // that failed, the retry still reads from the writer.
       if (read != null) {
@@ -1000,7 +1022,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
         _rejudgeGroupMentions();
         state = state.whenData((channels) => List<Channel>.of(channels));
       }
-      _groupsGained(installed.difference(before));
+      _groupsGained(installed.difference(judgedWith));
       final channels = state.value;
       // Saved when the groups became known too, though they are none: the
       // next launch then knows that.
