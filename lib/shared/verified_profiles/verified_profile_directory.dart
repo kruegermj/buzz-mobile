@@ -208,10 +208,19 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       added = true;
     }
     if (!added) return;
-    if (_authority == null && !_discoveryInFlight && _connected) {
+    // A fresh answer stands, though it named no authority: the document is
+    // read at connect, and again on the refresh timer, not for each person.
+    if (_authority == null &&
+        !_discoveryInFlight &&
+        !_discoveryFresh &&
+        _connected) {
       unawaited(_refreshDiscovery(_generation));
     } else {
       _schedule(_generation);
+      // The read that made it fresh found nothing tracked to arm a refresh
+      // for, and a disabled community never reaches the batch sync that arms
+      // one: arm it with the first profile tracked.
+      if (_discoveryFresh && _refreshTimer == null) _armRefresh(_generation);
     }
   }
 

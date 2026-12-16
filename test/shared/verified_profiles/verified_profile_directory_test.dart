@@ -480,6 +480,41 @@ void main() {
     expect(h.profiles[subjectA]?.displayName, 'Ada Lovelace');
   });
 
+  journey('a document that advertises no verified profiles is read once per '
+      'connection, with linked profiles tracked, and again on the refresh', (
+    h,
+  ) {
+    h.discovery = {'self': relayKeys.public};
+    // The read at connect, as the mentionable groups ask for it, before any
+    // profile is tracked.
+    h.container.listen(verifiedProfilesProvider, (_, _) {});
+    h.settle();
+    h.container.read(verifiedProfilesProvider.notifier).requestRelayDocument();
+    h.settle();
+    expect(h.fetches, 1);
+    h.container.read(verifiedProfilesProvider.notifier).track([subjectA]);
+    h.settle();
+    h.container.read(verifiedProfilesProvider.notifier).track([subjectB]);
+    h.settle();
+    h.container.read(verifiedProfilesProvider.notifier).track([subjectA]);
+    h.settle(2000);
+    expect(h.fetches, 1);
+    expect(h.dFilters, isEmpty);
+    // The refresh is armed, though no batch ever opened.
+    h.async.elapse(const Duration(minutes: 5));
+    expect(h.fetches, 2);
+  });
+
+  journey('a failed read of the document is read again when a profile is '
+      'tracked', (h) {
+    h.discovery = const FormatException('garbled');
+    h.start([subjectA]);
+    expect(h.fetches, 1);
+    h.container.read(verifiedProfilesProvider.notifier).track([subjectB]);
+    h.settle();
+    expect(h.fetches, 2);
+  });
+
   journey('a changed self key discards the cache', (h) {
     h.relay.seed([signedProjection(profileTags(subjectA))]);
     h.start([subjectA]);
