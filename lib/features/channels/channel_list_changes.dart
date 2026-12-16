@@ -25,6 +25,9 @@ const _channelChangeSystemTypes = {
   'visibility_changed',
 };
 
+/// How far before its roster read's start the group notices are asked for.
+const _groupNoticeLookbackSeconds = 10;
+
 /// Tracks whether the channel list may have changed since it was last read.
 ///
 /// The list is read on every launch, resume, reconnect and pull to refresh.
@@ -61,8 +64,6 @@ extension _ChannelListChanges on ChannelsNotifier {
   }) async {
     if (sub.subscribed) return;
     sub.subscribed = true;
-    sub.ready = false;
-    sub.readTaken = false;
     sub.retry.cancelPending();
     final generation = ++sub.generation;
     // Group notices change only the groups, which have a read of their own:
@@ -116,11 +117,7 @@ extension _ChannelListChanges on ChannelsNotifier {
                   sub.reopened = true;
                   _scheduleListRead();
                 }
-              } else if (!sub.ready && sub.readTaken && groups) {
-                // Admitted after the roster read was taken: read it again.
-                _readGroupsSoon();
               }
-              if (status == RelaySubscriptionStatus.ready) sub.ready = true;
             },
           );
       if (generation != sub.generation || closed) {
@@ -159,7 +156,13 @@ extension _ChannelListChanges on ChannelsNotifier {
   );
 
   /// The viewer's notices for groups, which the relay sends only to a
-  /// subscription that asks for them with `#t: ["group"]`.
+  /// subscription that asks for them with `#t: ["group"]`. Asked for from when
+  /// the roster read that opens it starts, so a change between that read and
+  /// the subscription's admission is replayed by the subscription itself. Each
+  /// connection opens it afresh (see [ChannelsNotifier.build]), so what was
+  /// missed while disconnected is replayed too. The few seconds of lookback
+  /// cover a clock that runs a little behind the relay's; a notice already
+  /// read replays as one more read of the groups.
   Future<void> _subscribeGroupNotices(String myPk) => _subscribeNotices(
     _groupNotices,
     NostrFilter(
@@ -171,7 +174,7 @@ extension _ChannelListChanges on ChannelsNotifier {
         '#p': [myPk],
         '#t': const ['group'],
       },
-      limit: 0,
+      since: currentUnixSeconds() - _groupNoticeLookbackSeconds,
     ),
   );
 
@@ -233,10 +236,6 @@ class _NoticeSubscription {
   bool interrupted = false;
   // Reopened by a retry since the last list read was due.
   bool reopened = false;
-  // The relay has admitted it (its first EOSE came), and whether a read was
-  // taken before it did: a change between the two is in neither.
-  bool ready = false;
-  bool readTaken = false;
   int generation = 0;
   final retry = _Backoff();
 
@@ -255,8 +254,6 @@ class _NoticeSubscription {
     reopened = false;
     interrupted = false;
     refused = false;
-    ready = false;
-    readTaken = false;
     unsubscribe?.call();
     unsubscribe = null;
     subscribed = false;

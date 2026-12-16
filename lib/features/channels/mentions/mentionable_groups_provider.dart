@@ -203,21 +203,24 @@ class CommunityGroupsNotifier
     if (ids.isEmpty || author == null) return null;
     final List<NostrEvent> events;
     try {
-      events = await ref
-          .read(relaySessionProvider.notifier)
-          .fetchHistory(
-            NostrFilter(
-              kinds: const [39000],
-              authors: [author],
-              // With the relay's marker, an empty answer means exactly "no
-              // longer mentionable", whatever the token's scope.
-              tags: {
-                '#d': ids.toList()..sort(),
-                '#t': const ['mentionable'],
-              },
-              limit: ids.length,
-            ),
-          );
+      // A replica can still show a group as off after the writer turned it
+      // on, and the send would go out without its tag, silently: the read
+      // pins the writer pool with `consistency: strong`, which only the
+      // HTTP query path honors (a WebSocket REQ reads replicas).
+      events = await ref.read(relaySessionProvider.notifier).queryRelay([
+        NostrFilter(
+          kinds: const [39000],
+          authors: [author],
+          // With the relay's marker, an empty answer means exactly "no
+          // longer mentionable", whatever the token's scope.
+          tags: {
+            '#d': ids.toList()..sort(),
+            '#t': const ['mentionable'],
+          },
+          limit: ids.length,
+          extensions: const {'consistency': 'strong'},
+        ),
+      ]);
     } catch (error) {
       debugPrint('[CommunityGroups] group refresh failed: $error');
       return null;

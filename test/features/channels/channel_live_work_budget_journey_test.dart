@@ -178,11 +178,12 @@ void main() {
     // A roster read is a page and the empty page after it: two queries.
     const read = 2;
     // A cold start on a relay with the flag reads the channel list once, and
-    // the groups beside it. The group notices open after that read was
-    // taken, so the groups are read once more, from a replica.
+    // the groups beside it, once: the group notices open from the start of
+    // that read, so a change between the two is replayed by the subscription
+    // and no second read is needed.
     expect(listReads(), read);
-    expect(groupRosterReads(), 2 * read);
-    expect(metadataReads(), 2);
+    expect(groupRosterReads(), read);
+    expect(metadataReads(), 1);
     expect(strongReads(), 0);
     final atStart = (list: listReads(), rosters: groupRosterReads());
 
@@ -204,7 +205,7 @@ void main() {
     await app.settle(const Duration(seconds: 12));
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters);
-    expect(metadataReads(), 2);
+    expect(metadataReads(), 1);
 
     // Five groups joined and left one after another: each notice costs one
     // group read (a roster read from the writer, which a replica may not
@@ -227,7 +228,7 @@ void main() {
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters + notices * read);
     expect(strongReads(), notices * read);
-    expect(metadataReads(), 2 + notices);
+    expect(metadataReads(), 1 + notices);
     // A resume reads the list again with no notice: the groups are read with
     // it, from a replica.
     for (final state in [
@@ -248,12 +249,19 @@ void main() {
     await app.settle(const Duration(seconds: 12));
     expect(listReads(), atStart.list + read);
     expect(groupRosterReads(), atStart.rosters + (notices + 1) * read);
-    expect(metadataReads(), 2 + notices + 1);
+    expect(metadataReads(), 1 + notices + 1);
     expect(strongReads(), notices * read);
 
     // A reconnect, with the phone in a group, reads the list once and the
     // groups with it, all from a replica: a notice proves the writer has
     // something a replica may not, a reconnect proves nothing of the kind.
+    // The notices so far are old by now: the notices are asked for only from
+    // the start of the read that opens them.
+    app.relay.stored.removeWhere(
+      (event) =>
+          event.kind == EventKind.memberAddedNotification ||
+          event.kind == EventKind.memberRemovedNotification,
+    );
     final before = (
       lists: listReads(),
       rosters: groupRosterReads(),

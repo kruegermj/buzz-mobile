@@ -74,6 +74,7 @@ extension _ChannelThreadFollows on ChannelsNotifier {
     ref.listen(myMentionableGroupsProvider, (previous, next) {
       if (previous == null || identical(previous, next)) return;
       _rejudgeGroupMentions();
+      _recoverGroupMentions({...next}.difference(previous));
       // Admission reads the groups too (see [_admittedObserved]).
       state = state.whenData((channels) => List<Channel>.of(channels));
     });

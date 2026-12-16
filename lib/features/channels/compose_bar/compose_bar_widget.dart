@@ -127,6 +127,9 @@ class ComposeBar extends HookConsumerWidget {
       [iosAttachmentPopover],
     );
     final isSending = useState(false);
+    // Set from the start of a send's checks: a second tap meanwhile would
+    // read the groups again.
+    final checkingSend = useRef(false);
     final uploadError = useState<String?>(null);
     final uploadingCount = useState(0);
     final uploadProgress = useState(0.0);
@@ -619,17 +622,24 @@ class ComposeBar extends HookConsumerWidget {
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
       final channelActions = ref.read(channelActionsProvider);
-      final checked = await _scanAndChooseMentions(
-        context,
-        ref,
-        channelId: channelId,
-        selectedMentions: selectedMentions,
-        currentPubkey: currentPubkey,
-        draftMembers: draftMembers,
-        queuesOffline:
-            retry == null && onQueueText != null && attachments.value.isEmpty,
-        retrySend: () => unawaited(send(retry)),
-      );
+      if (checkingSend.value) return;
+      checkingSend.value = true;
+      final ({_NonMemberMentionScan scan, _OutgoingMentions outgoing})? checked;
+      try {
+        checked = await _scanAndChooseMentions(
+          context,
+          ref,
+          channelId: channelId,
+          selectedMentions: selectedMentions,
+          currentPubkey: currentPubkey,
+          draftMembers: draftMembers,
+          queuesOffline:
+              retry == null && onQueueText != null && attachments.value.isEmpty,
+          retrySend: () => unawaited(send(retry)),
+        );
+      } finally {
+        checkingSend.value = false;
+      }
       // Null: nothing is sent and the draft is untouched.
       if (checked == null) return;
       final (:scan, :outgoing) = checked;

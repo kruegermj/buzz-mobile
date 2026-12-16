@@ -111,19 +111,15 @@ void main() {
       return (container: container, relay: relay, keys: keys);
     }
 
-    // The reads of group metadata by id: a send's own.
-    int metadataReads(FakeRelay relay) => relay.reqs
-        .where(
-          (req) => req
-              .skip(2)
-              .any(
-                (filter) =>
-                    filter is Map &&
-                    (filter['kinds'] as List?)?.contains(39000) == true &&
-                    filter['#d'] != null,
-              ),
-        )
-        .length;
+    // The reads of group metadata by id: a send's own, from the writer.
+    int metadataReads(FakeRelay relay) => [
+      for (final query in relay.queries)
+        for (final filter in query)
+          if ((filter['kinds'] as List?)?.contains(39000) == true &&
+              filter['#d'] != null &&
+              filter['consistency'] == 'strong')
+            filter,
+    ].length;
 
     test('a group turned off since the picker read it is sent as text', () {
       fakeAsync((async) {

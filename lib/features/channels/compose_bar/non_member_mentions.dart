@@ -126,6 +126,12 @@ class _NonMemberMentionScan {
   ];
 }
 
+/// The relay's document has not been read, so whether it routes group
+/// mentions is not known. Reported as any failed check of members.
+class _GroupSupportUnknown implements Exception {
+  const _GroupSupportUnknown();
+}
+
 /// A mentioned group whose members can't be read offline.
 class _GroupReachUnknown implements Exception {
   final String handle;
@@ -159,6 +165,14 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   // The relay refuses more than 32 distinct groups in one event: said before
   // anything is read or anyone is asked about.
   checkMentionedGroups([for (final m in requested) ?m.groupId]);
+  // Whether the relay routes group mentions at all is not known until its
+  // document is read (or if it never could be): a `g` tag sent before that
+  // may be one the relay was turned off for. The send fails as any other,
+  // keeping the draft, and Retry sends it once the document is read.
+  if (requested.any((m) => m.groupId != null) &&
+      !_groupSupportKnown(ref.read)) {
+    throw const _GroupSupportUnknown();
+  }
   // The relay rejects an event whose `g` tag names a group turned off since
   // the picker (or the channel list) read it: every group the send names is
   // read once more before the prompt, which shows who inviting adds, and one
@@ -366,6 +380,13 @@ List<MentionCandidate> _restoredGroupCandidates(
               groupId: id,
             ),
   ];
+}
+
+/// Whether the relay's document has been read, so that it is known whether it
+/// routes group mentions.
+bool _groupSupportKnown(_Read read) {
+  final relay = read(mentionableGroupsRelayProvider);
+  return relay.hasValue && !relay.isLoading;
 }
 
 /// Whether the relay's document and, when it routes group mentions, the
