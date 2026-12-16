@@ -23,17 +23,6 @@ class _HistoryStatus extends Notifier<bool> {
   void setIncomplete(bool value) => state = value;
 }
 
-/// What a channel's last unread catch-up was: when it was sent, and the read
-/// time and mute state it used; the viewer's groups it judged with; and how
-/// many live posts a muted channel had skipped when it began.
-typedef _CaughtUp = ({
-  int sentAt,
-  int? readAt,
-  bool muted,
-  Set<String> groups,
-  int skips,
-});
-
 typedef _UnreadWindow = ({
   int generation,
   int sentAt,
@@ -230,8 +219,8 @@ extension _UnreadCatchUp on ChannelsNotifier {
       _mutedSkips.removeWhere((id, _) => !channelById.containsKey(id));
       // Who a message mentions depends on the viewer's groups as well as its
       // pubkey, but this read never waits for them: it judges with the groups
-      // known when its answer arrives, and the groups arriving later recover
-      // what it could not judge (see [_recoverGroupMentions]).
+      // known when its answer arrives, and the groups arriving later read the
+      // posts that name them (see [_readGroupMentions]).
       if (!_lifecycleRef.mounted ||
           _isCatchUpRetired(fence, subscriptionGeneration)) {
         return;
@@ -258,7 +247,6 @@ extension _UnreadCatchUp on ChannelsNotifier {
         for (final channel in activeChannels)
           channel.id: _unreadCaughtUpByChannel[channel.id],
       };
-      final skipsAtStart = Map.of(_mutedSkips);
       final sinceByChannel = {
         for (final channel in activeChannels)
           channel.id: _unreadCatchUpSince(
@@ -346,7 +334,6 @@ extension _UnreadCatchUp on ChannelsNotifier {
         failedChannelIds,
         cursorsAtStart: cursorsAtStart,
         mutedChannelIds: mutedChannelIds,
-        mutedSkipsAtStart: skipsAtStart,
       );
       incomplete = failedChannelIds.isNotEmpty;
 
@@ -1148,12 +1135,10 @@ extension _UnreadCatchUp on ChannelsNotifier {
     Map<String, int?> readAtByChannel,
     int sentAt,
     Set<String> failedChannelIds, {
-    required Map<String, _CaughtUp?> cursorsAtStart,
+    required Map<String, ({int sentAt, int? readAt, bool muted})?>
+    cursorsAtStart,
     required Set<String> mutedChannelIds,
-    required Map<String, int> mutedSkipsAtStart,
   }) {
-    // Judged with the groups known now: the answer is judged right after.
-    final groups = _mentionGroups();
     for (final MapEntry(key: channelId, value: readAt)
         in readAtByChannel.entries) {
       if (failedChannelIds.contains(channelId)) continue;
@@ -1165,41 +1150,8 @@ extension _UnreadCatchUp on ChannelsNotifier {
         sentAt: sentAt,
         readAt: readAt,
         muted: mutedChannelIds.contains(channelId),
-        groups: groups,
-        skips: mutedSkipsAtStart[channelId] ?? 0,
       );
     }
-  }
-
-  /// Reads again the channels that could hold a post only a group tells is
-  /// a mention, once the viewer's groups gain [gained]: a post is judged
-  /// with the groups known when it arrives, and one that no group had made
-  /// a mention was dropped where it does not count at all. These are the
-  /// channels where that can have happened since their last catch-up: one
-  /// that ran without the groups [gained] (and counts only mentions there:
-  /// muted, or with an unfollowed thread), and one that skipped a live post
-  /// in a muted channel. Their cursors go, so the next catch-up reads them
-  /// whole; every other channel reads only what is new. Nothing is read when
-  /// no channel could hold such a post.
-  void _recoverGroupMentions(Set<String> gained) {
-    final fence = _groups.fence;
-    if (gained.isEmpty || fence == null || !fence.isCurrent) return;
-    final anyUnfollowed = _lifecycleRef
-        .read(threadFollowsProvider)
-        .unfollowedRootIds
-        .isNotEmpty;
-    var recover = false;
-    for (final MapEntry(key: id, value: caughtUp)
-        in _unreadCaughtUpByChannel.entries.toList()) {
-      final skipped = (_mutedSkips[id] ?? 0) > caughtUp.skips;
-      final without =
-          !caughtUp.groups.containsAll(gained) &&
-          (caughtUp.muted || anyUnfollowed);
-      if (!skipped && !without) continue;
-      _unreadCaughtUpByChannel.remove(id);
-      recover = true;
-    }
-    if (recover) _catchUpAgain(fence);
   }
 }
 

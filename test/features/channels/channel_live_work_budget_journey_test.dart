@@ -173,6 +173,8 @@ void main() {
               has(f, 'authors', relayKeys.public),
         )
         .length;
+    // The read of the posts that name a group the phone has just gained.
+    int mentionReads() => queries().where((f) => f['#g'] != null).length;
     int strongReads() =>
         queries().where((f) => f['consistency'] == 'strong').length;
     // A roster read is a page and the empty page after it: two queries.
@@ -185,6 +187,9 @@ void main() {
     expect(groupRosterReads(), read);
     expect(metadataReads(), 1);
     expect(strongReads(), 0);
+    // Eng was installed before the list landed, so the catch-up judged with
+    // it: no gain after that, no read of mentions.
+    expect(mentionReads(), 0);
     final atStart = (list: listReads(), rosters: groupRosterReads());
 
     // A burst of live group mentions: no group work at all.
@@ -225,6 +230,8 @@ void main() {
       notices++;
       await app.settle(const Duration(seconds: 12));
     }
+    // One read of mentions for each of the five joins, none for a leave.
+    expect(mentionReads(), joined.length);
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters + notices * read);
     expect(strongReads(), notices * read);
@@ -274,6 +281,8 @@ void main() {
     expect(groupRosterReads() - before.rosters, read);
     expect(metadataReads() - before.metadata, 1);
     expect(strongReads() - before.strong, 0);
+    // Nothing was gained, so no mentions are read again.
+    expect(mentionReads(), joined.length);
     final afterReconnect = (
       rosters: groupRosterReads(),
       metadata: metadataReads(),

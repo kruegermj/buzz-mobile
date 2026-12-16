@@ -1734,6 +1734,13 @@ void main() {
     await app.quit();
   });
 
+  // The reads of group mentions: those that ask for posts by `g` tag.
+  int mentionReads(FakeRelay relay) => [
+    for (final query in relay.queries)
+      for (final filter in query)
+        if (filter['#g'] != null) filter,
+  ].length;
+
   // The channels a catch-up reads, by the history reads asking for them.
   int channelHistoryReads(FakeRelay relay) => [
     for (final query in relay.queries)
@@ -1919,6 +1926,8 @@ void main() {
     document.complete();
     await app.settle(const Duration(seconds: 12));
     expect(channelHistoryReads(app.relay), reads);
+    // No group gained: no read of mentions either.
+    expect(mentionReads(app.relay), 0);
     await app.quit();
   });
 
@@ -2346,6 +2355,82 @@ void main() {
     await app.quit();
   });
 
+  // The notices are asked for from when they were last live: a join early in
+  // a disconnect of minutes is replayed, though the reconnect is long after it
+  // and the roster read reaches a replica that has not heard of it.
+  testWidgets('a join early in a disconnect of several minutes is replayed '
+      'by the group notices when the phone reconnects', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var now = DateTime.now();
+    final startedAt = now.millisecondsSinceEpoch ~/ 1000;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        channelDirectoryClockProvider.overrideWithValue(() => now),
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: startedAt - 1000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [avery.public], at: startedAt);
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.openTab('Messages');
+    await app.settle(const Duration(seconds: 12));
+    expect(container.read(channelGroupsProvider), isEmpty);
+    // The connection drops; the replica stays as it is; the phone is added to
+    // eng a minute later, and is back five minutes after the drop.
+    app.relay.lagReplica();
+    app.relay.drop();
+    await tester.pump();
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: startedAt + 60);
+    app.relay.seed([
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: startedAt + 60,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _eng],
+          ['t', 'group'],
+        ],
+      ),
+    ]);
+    now = now.add(const Duration(minutes: 5));
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider)[_eng]?.group?.handle, 'eng');
+    await app.quit();
+  });
+
   // A failed read of the groups is read again by itself, but not while the app
   // is in the background: it would only fail again and back off further.
   testWidgets('a failed read of the phone’s groups waits for the foreground '
@@ -2642,6 +2727,191 @@ void main() {
     await app.settle(const Duration(seconds: 20));
     expect(app.badges['random'], 'Needs your attention');
     await app.quit();
+  });
+
+  // A launch whose read of the phone's groups is held, after posts [seed]
+  // left in the channels while the app was closed. The relay holds the
+  // read until the completer completes.
+  Future<({AppJourney app, Completer<void> release, String? Function() random})>
+  coldStartHeld(
+    WidgetTester tester, {
+    required bool muted,
+    required List<NostrEvent> Function(AppJourney app, nostr.Keys avery) seed,
+  }) async {
+    final first = await startWithSlowGroups(
+      tester,
+      overrides: [
+        if (muted) channelMutesProvider.overrideWith(() => _Muted({_random})),
+      ],
+    );
+    first.slowRoster.complete();
+    await first.app.settle(const Duration(seconds: 3));
+    final app = first.app;
+    await app.quit();
+    app.relay.seed(seed(app, first.avery));
+    final release = app.relay.delayQuery(readsGroupRoster);
+    final before = app.relay.queries.length;
+    await app.launch();
+    await app.openTab('Messages');
+    for (var i = 0; i < 150; i++) {
+      final held = [
+        for (final query in app.relay.queries.skip(before)) ...query,
+      ].any(readsGroupRoster);
+      if (held) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    await app.settle(const Duration(milliseconds: 500));
+    String? random() => app.badges.entries
+        .where((entry) => entry.key.startsWith('random'))
+        .map((entry) => entry.value)
+        .firstOrNull;
+    return (app: app, release: release, random: random);
+  }
+
+  // A reply that names the group, in a thread the phone never followed, counts
+  // as a mention in a channel that is not muted: the read of the group's
+  // mentions judges threads as the catch-up does.
+  testWidgets('a reply naming a group, in a thread the phone never followed, '
+      'counts once a slow read of the groups answers', (tester) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: false,
+      seed: (app, avery) {
+        final root = app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: 'release checklist',
+          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 10,
+          author: avery,
+          tags: [
+            ['h', _random],
+          ],
+        );
+        return [
+          root,
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng can someone sign off?',
+            createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 20,
+            author: avery,
+            tags: [
+              ['h', _random],
+              ['e', root.id, '', 'root'],
+              ['e', root.id, '', 'reply'],
+              ['g', _eng],
+            ],
+          ),
+        ];
+      },
+    );
+    // Judged without the group, the root is ordinary unread.
+    expect(run.random(), 'Unread');
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 3));
+    expect(run.random(), 'Needs your attention');
+    await run.app.quit();
+  });
+
+  // More newer posts than a catch-up window (1,000) cannot hide an older post
+  // that names the group: the read asks for posts by their `g` tag.
+  testWidgets('a muted channel’s older post naming a group is found behind '
+      '1,100 newer posts', (tester) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) {
+        final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        return [
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng standup moved',
+            createdAt: at + 5,
+            author: avery,
+            tags: [
+              ['h', _random],
+              ['g', _eng],
+            ],
+          ),
+          for (var i = 0; i < 1100; i++)
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'noise $i',
+              createdAt: at + 10 + i,
+              author: avery,
+              tags: [
+                ['h', _random],
+              ],
+            ),
+        ];
+      },
+    );
+    expect(run.random(), isNull);
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 3));
+    expect(run.random(), 'Needs your attention');
+    await run.app.quit();
+  });
+
+  // The read goes on, below the last post of each full page, until a short
+  // page comes back: 600 posts at 500 a page are two reads, not one or three.
+  testWidgets('600 posts naming a group are read in two pages, newest first', (
+    tester,
+  ) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) {
+        final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        return [
+          for (var i = 0; i < 600; i++)
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: '@eng item $i',
+              createdAt: at + 10 + i,
+              author: avery,
+              tags: [
+                ['h', _random],
+                ['g', _eng],
+              ],
+            ),
+        ];
+      },
+    );
+    final reads = mentionReads(run.app.relay);
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 3));
+    expect(run.random(), 'Needs your attention');
+    expect(mentionReads(run.app.relay) - reads, 2);
+    await run.app.quit();
+  });
+
+  // A read of mentions that fails is read again on a backoff of its own.
+  testWidgets('a failed read of the posts naming a group is read again by '
+      'itself', (tester) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) => [
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng standup moved',
+          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 5,
+          author: avery,
+          tags: [
+            ['h', _random],
+            ['g', _eng],
+          ],
+        ),
+      ],
+    );
+    run.app.relay.failQuery((filter) => filter['#g'] != null);
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 2));
+    expect(run.random(), isNull);
+    final reads = mentionReads(run.app.relay);
+    await run.app.settle(const Duration(seconds: 15));
+    expect(mentionReads(run.app.relay), greaterThan(reads));
+    expect(run.random(), 'Needs your attention');
+    await run.app.quit();
   });
 
   for (final (muted, live) in [(false, false), (true, false), (true, true)]) {

@@ -127,7 +127,8 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
 
   // Per channel, when an earlier unread catch-up in this session was sent, and
   // the read timestamp and mute state it used. See [_UnreadCatchUp].
-  final Map<String, _CaughtUp> _unreadCaughtUpByChannel = {};
+  final Map<String, ({int sentAt, int? readAt, bool muted})>
+  _unreadCaughtUpByChannel = {};
   final Map<String, Map<String, ObservedUnreadEvent>>
   _observedUnreadEventsByChannel = {};
   // Touched wherever the two maps above change; highlights memoize on it.
@@ -298,7 +299,6 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         _refusedLiveChunks.clear();
         _liveChunksRetry.cancel();
         _listNotices.onConnected();
-        // Opened again by this connection's refresh, from its read's start.
         _groupNotices.clear();
         // Live events sent while disconnected are not replayed, so the list
         // may have changed. Counting that lets a failed read be retried.

@@ -78,6 +78,7 @@ extension _ChannelListChanges on ChannelsNotifier {
             (event) {
               if (generation != sub.generation) return;
               if (groups) {
+                _groups.noticesLiveAt = _noticeClockSeconds();
                 // A notice proves a change a replica may not show yet, so
                 // the roster read goes to the writer.
                 _readGroupsSoon(strong: true);
@@ -106,6 +107,7 @@ extension _ChannelListChanges on ChannelsNotifier {
             // reason itself, and reports it only here.
             onStatusChanged: (status) {
               if (generation != sub.generation) return;
+              if (groups) _groups.noticesLiveAt = _noticeClockSeconds();
               if (status == RelaySubscriptionStatus.retrying) {
                 sub.interrupted = true;
               } else if (sub.interrupted) {
@@ -157,12 +159,13 @@ extension _ChannelListChanges on ChannelsNotifier {
 
   /// The viewer's notices for groups, which the relay sends only to a
   /// subscription that asks for them with `#t: ["group"]`. Asked for from when
-  /// the roster read that opens it starts, so a change between that read and
-  /// the subscription's admission is replayed by the subscription itself. Each
-  /// connection opens it afresh (see [ChannelsNotifier.build]), so what was
-  /// missed while disconnected is replayed too. The few seconds of lookback
-  /// cover a clock that runs a little behind the relay's; a notice already
-  /// read replays as one more read of the groups.
+  /// they were last live ([_GroupReads.noticesLiveAt]), or from when the roster
+  /// read that opens them starts on the first connection, so a change between
+  /// that read and the subscription's admission, or while the connection was
+  /// down, is replayed by the subscription itself. Each connection opens it
+  /// afresh (see [ChannelsNotifier.build]). The few seconds of lookback cover
+  /// a clock that runs a little behind the relay's; a notice already read
+  /// replays as one more read of the groups.
   Future<void> _subscribeGroupNotices(String myPk) => _subscribeNotices(
     _groupNotices,
     NostrFilter(
@@ -174,7 +177,9 @@ extension _ChannelListChanges on ChannelsNotifier {
         '#p': [myPk],
         '#t': const ['group'],
       },
-      since: currentUnixSeconds() - _groupNoticeLookbackSeconds,
+      since:
+          (_groups.noticesLiveAt ?? _noticeClockSeconds()) -
+          _groupNoticeLookbackSeconds,
     ),
   );
 
