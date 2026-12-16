@@ -3387,6 +3387,71 @@ void main() {
     await app.quit();
   });
 
+  // A restart judges with the groups saved: so do Home's catch-up card and
+  // Activity's Mentions filter, not only Messages, whether the roster is read
+  // yet or not.
+  testWidgets('a restart shows a top-level group-only post in Home and in '
+      'Activity’s Mentions while the roster is held, and after', (
+    tester,
+  ) async {
+    final first = await startWithSlowGroups(tester);
+    first.slowRoster.complete();
+    await first.app.settle(const Duration(seconds: 3));
+    final app = first.app;
+    await app.quit();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    app.relay.seed([
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng standup moved',
+        createdAt: at + 10,
+        author: first.avery,
+        tags: [
+          ['h', _random],
+          ['g', _eng],
+        ],
+      ),
+    ]);
+    final slowRoster = app.relay.delayQuery(readsGroupRoster);
+    await app.launch();
+    // Pumps until [condition] holds, up to twenty seconds.
+    Future<void> until(bool Function() condition) async {
+      for (var i = 0; i < 200 && !condition(); i++) {
+        await app.settle(const Duration(milliseconds: 100));
+      }
+    }
+
+    await until(
+      () => [
+        for (final query in app.relay.queries) ...query,
+      ].any(readsGroupRoster),
+    );
+    Future<void> expectShown(String where) async {
+      await app.openTab('Home');
+      expect(
+        app.sees('standup moved'),
+        isTrue,
+        reason: 'Home, $where: ${app.screen.join(' | ')}',
+      );
+      await app.openTab('Activity');
+      // The Activity type menu: Mentions.
+      await tester.tap(find.bySemanticsLabel(RegExp('^Activity type')));
+      await app.settle(const Duration(seconds: 1));
+      await app.tapText('Mentions');
+      expect(
+        app.sees('standup moved'),
+        isTrue,
+        reason: 'Mentions, $where: ${app.screen.join(' | ')}',
+      );
+    }
+
+    await expectShown('with the roster held');
+    slowRoster.complete();
+    await app.settle(const Duration(seconds: 5));
+    await expectShown('once the roster is read');
+    await app.quit();
+  });
+
   // From not knowing the phone's groups to knowing it is in none is a change
   // worth saving: the next launch is then not blind to them.
   testWidgets('a first read that finds the phone in no group saves that with '

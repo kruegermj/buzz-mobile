@@ -56,6 +56,6 @@ extension on _MessageList {
     bottom: bottom,
     flat: flat,
     onCatchUp: onCatchUp,
-    mentionGroups: ref.read(myMentionableGroupsProvider),
+    mentionGroups: ref.read(effectiveMentionGroupsProvider),
   );
 }

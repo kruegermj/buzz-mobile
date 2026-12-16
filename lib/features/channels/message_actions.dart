@@ -41,7 +41,6 @@ import 'thread_follows/thread_follows_provider.dart';
 import 'timeline_message.dart';
 import 'native_photo_zoom_preview.dart';
 import 'unread_badge/is_high_priority_event.dart';
-import 'mentions/mentionable_groups_provider.dart';
 
 part 'message_actions/quick_reaction_row.dart';
 
@@ -625,7 +624,7 @@ bool messageActionShowsUnread(
         highPriority: isHighPriorityEvent(
           message.tags,
           readerPubkey,
-          groups: ref.read(myMentionableGroupsProvider),
+          groups: ref.read(effectiveMentionGroupsProvider),
         ),
       );
   return isMessageUnread(
@@ -707,7 +706,7 @@ class _MarkReadUnreadTile extends ConsumerWidget {
                   highPriority: isHighPriorityEvent(
                     message.tags,
                     readerPubkey,
-                    groups: ref.read(myMentionableGroupsProvider),
+                    groups: ref.read(effectiveMentionGroupsProvider),
                   ),
                 ),
           );

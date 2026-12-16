@@ -10,7 +10,7 @@ final observedActivityItemsProvider = Provider<List<FeedItem>>((ref) {
   final channels =
       ref.watch(channelsProvider).asData?.value ?? const <Channel>[];
   final myPk = ref.watch(myPubkeyProvider);
-  final groups = ref.watch(myMentionableGroupsProvider);
+  final groups = ref.watch(effectiveMentionGroupsProvider);
   return [
     for (final event
         in ref.read(channelsProvider.notifier).observedActivityEvents(channels))

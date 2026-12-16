@@ -326,8 +326,26 @@ extension _ChannelThreadFollows on ChannelsNotifier {
   }
 }
 
+/// The groups a mention is judged by: the viewer's installed groups, and until
+/// the groups are read, the ones saved with the channel list. Messages judge by
+/// these; so do Activity's inbox and the read actions, which would otherwise
+/// leave out what Messages flags until the roster lands. The same set until
+/// either changes.
+final effectiveMentionGroupsProvider = Provider<GroupMentionScope>((ref) {
+  ref.watch(myMentionableGroupsProvider);
+  final notifier = ref.watch(channelsProvider.notifier);
+  // The saved groups go when the groups are read, and the list is published
+  // again then, even when the installed ones do not change. Only that change
+  // matters here, not every publish.
+  ref.watch(channelsProvider.select((_) => notifier._groups.cachedGroupIds));
+  return notifier.effectiveMentionGroups;
+});
+
 /// Unread admission for surfaces that read events outside the channel list.
 extension UnreadAdmission on ChannelsNotifier {
+  /// [effectiveMentionGroupsProvider]'s value as of now.
+  GroupMentionScope get effectiveMentionGroups => _mentionGroups();
+
   /// The judged evidence cached for [channelId], to show when it is reused.
   @visibleForTesting
   Object? admittedCacheEntry(String channelId) =>

@@ -80,7 +80,6 @@ import 'date_header_scroll_activity.dart';
 import 'reading_marks.dart';
 import 'saved_channel_page.dart';
 import 'timeline_message.dart';
-import 'mentions/mentionable_groups_provider.dart';
 
 part 'thread_detail_page/nested_thread_summary_row.dart';
 part 'thread_detail_page/message_list.dart';
@@ -785,7 +784,7 @@ class _ThreadDetailView extends HookConsumerWidget {
       // Displaying a row ends its device-local unread before it is read.
       final endCatchUp = clearCovered(visible);
       final marks = readingMarks(
-        mentionGroups: ref.read(myMentionableGroupsProvider),
+        mentionGroups: ref.read(effectiveMentionGroupsProvider),
         readState: ref.read(readStateProvider),
         channelId: channelId,
         isDm: isDm,
