@@ -44,6 +44,7 @@ part 'channel_snapshot.dart';
 part 'channel_member_snapshots.dart';
 part 'channels_provider_lifecycle.dart';
 part 'channel_list_changes.dart';
+part 'channel_groups.dart';
 part 'channels_provider_joins.dart';
 part 'channel_thread_follows.dart';
 part 'channel_latest_activity.dart';
@@ -106,17 +107,12 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
   // Its own backoff: the list read that retries a catch-up can succeed and
   // restart [_listReadRetry] while the catch-up keeps failing.
   final _unreadCatchUpRetry = _Backoff();
-  void Function()? _listNoticesUnsubscribe;
-  bool _listNoticesSubscribed = false;
-  // Refused for good, so left alone until the next connection.
-  bool _listNoticesRefused = false;
-  // Closed by the relay and being reopened by RelaySession itself.
-  bool _listNoticesInterrupted = false;
-  int _listNoticesGeneration = 0;
-  final _listNoticesRetry = _Backoff();
+  final _listNotices = _NoticeSubscription();
+  // The viewer's group notices, opened beside them when groups are enabled.
+  final _groupNotices = _NoticeSubscription();
+  // What the list tracks about the viewer's mentionable groups.
+  final _groups = _GroupReads();
   final _liveChunksRetry = _Backoff();
-  // Reopened by a retry since the last list read was due.
-  bool _listNoticesReopened = false;
   final Set<String> _reopenedLiveChunks = {};
   final Map<String, int> _latestObservedByChannel = {};
   final _activity = _ChannelActivity();
@@ -301,17 +297,16 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         _terminallyClosedLiveChunks.clear();
         _refusedLiveChunks.clear();
         _liveChunksRetry.cancel();
-        _listNoticesRetry.cancel();
-        if (_listNoticesRefused) {
-          _listNoticesRefused = false;
-          _listNoticesSubscribed = false;
-        }
+        _listNotices.onConnected();
+        _groupNotices.onConnected();
         // Live events sent while disconnected are not replayed, so the list
         // may have changed. Counting that lets a failed read be retried.
         _channelListChanges++;
         unawaited(_refreshInBackground(queueIfBusy: true));
       }
     });
+
+    _listenGroupsEnabled();
 
     // Re-fetch when the app returns to foreground so channels created on
     // another device while mobile was backgrounded appear immediately.
@@ -411,6 +406,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
 
     // Notices from here on arrive live, so this read covers everything before.
     unawaited(_subscribeChannelListNotices(myPk));
+    final (groupsAuthor, groupsRequest) = _beginGroupRead(fence, session, myPk);
     // Live changes from here on may not be in this read.
     final listChanges = _channelListChanges;
 
@@ -542,6 +538,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       ]);
       return (await displayNamesRequest, await latestEventsRequest);
     }());
+    final groups = await groupsRequest;
     // Name resolution may return without a fenced read; check before writing.
     fence.ensureCurrent();
     _memberSnapshotsByChannelId = Map.unmodifiable(rosters.members);
@@ -664,6 +661,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     // Guard the provider-state write in `retryDirectory` and `build`: the
     // caller assigns whatever this returns, so the last check belongs here.
     fence.ensureCurrent();
+    _installGroups(fence, groups, groupsAuthor, subscribeLive: subscribeLive);
     if (!fetchLastMessage) {
       // Background list reads retain live timestamps in the persisted
       // snapshot as well as the visible list.
@@ -681,7 +679,8 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         latestEvents == null ||
         (!fetchLastMessage && _needsSnapshotRevalidation);
     if (latestEvents == null) _listReadRetry.schedule(_readListIfChanged);
-    if (hiddenDmIds != null) {
+    if (hiddenDmIds != null &&
+        (groupsAuthor == null || groups?.complete == true)) {
       _channelListChangesRead = max(_channelListChangesRead, listChanges);
     } else {
       _channelListChanges++;

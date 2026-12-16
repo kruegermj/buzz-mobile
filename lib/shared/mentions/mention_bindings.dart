@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'mention_label_index.dart';
+import 'mention_tags.dart' show groupIdOfMentionKey;
 
 export 'mention_label_index.dart';
 
@@ -147,7 +148,13 @@ Map<String, Set<String>> renderedMentionBindings(
     // Text can deny historical aliases without a profile, never authorize keys.
     bindings[label] = keys.contains(key) ? {key} : <String>{};
     // Recipient tags/current names cannot establish the historical plain owner.
-    bindings[foldMentionLabel(match.group(1)!)] = <String>{};
+    // A tagged group's bare handle is not that: a group is never qualified,
+    // so `@ops` beside `@Ops (<key>)` still names the group.
+    final bare = foldMentionLabel(match.group(1)!);
+    bindings[bare] = {
+      for (final held in bindings[bare] ?? const <String>{})
+        if (groupIdOfMentionKey(held) != null) held,
+    };
   }
   return bindings;
 }

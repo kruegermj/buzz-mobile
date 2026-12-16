@@ -440,12 +440,12 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
   /// reopening is checked the same way, so a relay that admits a REQ and then
   /// closes it costs no reads.
   void _noteReopenedSubscriptions() {
-    if (_listNoticesReopened &&
-        _listNoticesUnsubscribe != null &&
-        !_listNoticesInterrupted) {
-      _channelListChanges++;
+    for (final sub in [_listNotices, _groupNotices]) {
+      if (sub.reopened && sub.unsubscribe != null && !sub.interrupted) {
+        _channelListChanges++;
+      }
+      sub.reopened = false;
     }
-    _listNoticesReopened = false;
     if (_reopenedLiveChunks.any(
       (key) => _liveSubscriptionsByChunk[key]?.interrupted == false,
     )) {
@@ -513,6 +513,7 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     _liveFence = null;
     _clearRetainedLiveChunks();
     _clearChannelListNotices();
+    _clearGroupEdits();
     _subscriptionRelayBaseUrl = null;
     _cancelListRead();
   }

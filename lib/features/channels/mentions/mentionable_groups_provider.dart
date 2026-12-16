@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:math' show min;
 
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -7,12 +6,18 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../shared/mentions/mention_tags.dart';
 
 export '../../../shared/mentions/mention_tags.dart'
-    show GroupMentionScope, readGroupMentionTags;
+    show GroupMentionScope, readGroupMentionTags, tagsAddress;
 import '../../../shared/relay/relay.dart';
 import '../../../shared/relay/relay_author_provider.dart';
+import '../../../shared/relay/relay_document.dart';
+import '../../../shared/verified_profiles/verified_profile_directory.dart';
 
 /// The NIP-11 extension a relay advertises when it routes `g` mentions.
 const mentionableGroupsExtension = 'buzz-mentionable-groups';
+
+/// User-visible channel content that can mention a group: the kinds the
+/// relay validates group mentions on.
+const groupMentionKinds = [9, 40002, 45001, 45003];
 
 /// The most groups one read lists. A community with more lists the newest.
 const maxMentionableGroups = 1000;
@@ -50,7 +55,6 @@ final _handle = RegExp(r'^[a-z0-9-]{1,64}$');
 
 /// [event] as a mentionable group, or null when it is not one: not a
 /// relay-signed group, archived, without the flag or with no valid handle.
-@visibleForTesting
 MentionableGroup? mentionableGroupFromEvent(NostrEvent event) {
   String? id;
   String? handle;
@@ -98,53 +102,23 @@ Map<String, MentionableGroup> mentionableGroupsById(
   };
 }
 
-/// The relay's NIP-11 document when it routes group mentions, else null.
-/// Read again on each connection, so a read that failed or timed out holds
-/// only until the next one; while disconnected, the last answer stands.
-final mentionableGroupsRelayProvider = FutureProvider<RelayInformation?>((
+/// The relay's NIP-11 document when it routes group mentions, else null. The
+/// document is the one profile discovery reads on each connection (see
+/// [relayDocumentProvider]), so this makes no request of its own. Loading,
+/// with no value, until this community's relay has answered: a community that
+/// was never asked, or a document that could not be read, offers no groups,
+/// and one community's answer never stands for another's.
+final mentionableGroupsRelayProvider = Provider<AsyncValue<RelayInformation?>>((
   ref,
-) async {
-  final memo = ref.watch(mentionableGroupsRelayMemoProvider);
-  final connected = ref.watch(
-    relaySessionProvider.select(
-      (state) => state.status == SessionStatus.connected,
-    ),
+) {
+  // Watched so discovery stays up to read the document on each connection.
+  ref.watch(verifiedProfilesProvider.notifier).requestRelayDocument();
+  final info = ref.watch(relayDocumentProvider);
+  if (info == null) return const AsyncLoading();
+  return AsyncData(
+    info.extensions.contains(mentionableGroupsExtension) ? info : null,
   );
-  // Never read while offline since launch: still loading, not "no groups",
-  // until the connection reads it.
-  if (!connected) {
-    return memo.read ? memo.value : Completer<RelayInformation?>().future;
-  }
-  final url = ref.watch(relayConfigProvider.select((config) => config.baseUrl));
-  RelayInformation? info;
-  try {
-    info = await fetchRelayInformation(
-      ref.watch(relayInformationClientProvider),
-      url,
-    );
-  } catch (error) {
-    debugPrint('[MentionableGroups] relay information failed: $error');
-    return memo.value;
-  }
-  final routes = info?.extensions.contains(mentionableGroupsExtension) == true;
-  memo.read = true;
-  return memo.value = routes ? info : null;
 });
-
-/// The relay document last read for group mentions in this community.
-class MentionableGroupsRelayMemo {
-  RelayInformation? value;
-
-  /// Whether the document has been read in this community since launch.
-  var read = false;
-}
-
-final mentionableGroupsRelayMemoProvider = Provider<MentionableGroupsRelayMemo>(
-  (ref) {
-    ref.watch(relayConfigProvider);
-    return MentionableGroupsRelayMemo();
-  },
-);
 
 /// The NIP-11 extension a relay advertises when a live subscription can
 /// follow mentions from channels the viewer isn't in (NIP-LM).
@@ -181,8 +155,8 @@ final mentionableGroupsEnabledProvider = Provider<bool>(
   (ref) => ref.watch(mentionableGroupsRelayProvider).value != null,
 );
 
-/// The groups read last in this community, kept while the session
-/// reconnects so chips and the picker don't flicker away.
+/// The mentionable groups read last in this community, kept while the
+/// session reconnects so chips and the picker don't flicker away.
 class _GroupsMemo {
   Map<String, MentionableGroup>? groups;
 }
@@ -192,15 +166,11 @@ final _groupsMemoProvider = Provider<_GroupsMemo>((ref) {
   return _GroupsMemo();
 });
 
-/// The community's mentionable groups by id: read on each connection and
-/// kept current from each listed group's live metadata, so a group turned
-/// off or given a new handle shows at once.
-class MentionableGroupsNotifier
+/// Every mentionable group in the community, for the picker: read once on
+/// each connection, with no live follows. The groups the viewer is in are
+/// kept current by the channel list (see [mentionableGroupsProvider]).
+class CommunityGroupsNotifier
     extends AsyncNotifier<Map<String, MentionableGroup>> {
-  /// The newest metadata per group id, the input [mentionableGroupsById]
-  /// needs to tell a shared handle.
-  final _newest = <String, NostrEvent>{};
-
   @override
   Future<Map<String, MentionableGroup>> build() async {
     if (!ref.watch(mentionableGroupsEnabledProvider)) return const {};
@@ -211,387 +181,128 @@ class MentionableGroupsNotifier
       ),
     );
     if (!connected) return memo.groups ?? const {};
-    final author = (await ref.watch(
-      mentionableGroupsRelayProvider.future,
-    ))?.self;
+    final author = ref.watch(mentionableGroupsRelayProvider).value?.self;
     if (author == null) return memo.groups ?? const {};
     var disposed = false;
-    final unsubscribers = <void Function()>[];
-    ref.onDispose(() {
-      disposed = true;
-      for (final stop in unsubscribers) {
-        stop();
-      }
-    });
-    final session = ref.read(relaySessionProvider.notifier);
-    final startedAt = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5;
+    ref.onDispose(() => disposed = true);
     // The relay labels a mentionable group's metadata `["t", "mentionable"]`,
     // so one read lists them all, named-only groups included.
-    final events = await session.fetchHistory(
-      NostrFilter(
-        kinds: const [39000],
-        authors: [author],
-        tags: const {
-          '#t': ['mentionable'],
-        },
-        limit: maxMentionableGroups,
-      ),
-    );
-    if (disposed) return memo.groups ?? const {};
-    _newest.clear();
-    for (final event in events) {
-      _note(event, author);
-    }
-    final groups = _groups();
-    final previous = memo.groups;
-    final result = previous != null && mapEquals(previous, groups)
-        ? previous
-        : groups;
-    memo.groups = result;
-
-    var publishing = false;
-    void changed() {
-      if (disposed || publishing) return;
-      // A replay or flush of several changes publishes once.
-      publishing = true;
-      scheduleMicrotask(() {
-        publishing = false;
-        if (!disposed) _publish(memo, _groups());
-      });
-    }
-
-    // Live: groups by id, which the relay routes like any named channel, so
-    // turning one on or off or renaming it shows at once. Replayed from
-    // [since], so a change made meanwhile is not missed; without it, the
-    // REQ replays the groups' stored metadata first. Returns how to stop
-    // it, or null when it was refused or the build is gone. [dropped] runs
-    // when the relay ends it later. A refusal costs only live updates.
-    Future<void Function()?> open(
-      List<String> batch,
-      int? since, {
-      required void Function() dropped,
-    }) async {
-      try {
-        final stop = await session.subscribe(
+    final events = await ref
+        .read(relaySessionProvider.notifier)
+        .fetchHistory(
           NostrFilter(
             kinds: const [39000],
             authors: [author],
-            tags: {'#d': batch},
-            since: since,
-            limit: batch.length,
-          ),
-          (event) {
-            if (!disposed && _note(event, author)) changed();
-          },
-          onClosed: (_) {
-            if (!disposed) dropped();
-          },
-        );
-        if (!disposed) return stop;
-        stop();
-      } catch (error) {
-        debugPrint('[MentionableGroups] live metadata refused: $error');
-      }
-      return null;
-    }
-
-    List<List<String>> batches(List<String> ids) => [
-      for (
-        var start = 0;
-        start < ids.length;
-        start += kMaxExplicitChannelValues
-      )
-        ids.sublist(start, min(start + kMaxExplicitChannelValues, ids.length)),
-    ];
-
-    // The listed groups, and the viewer's own whether listed or not: the
-    // relay routes a group's metadata live only to a REQ naming its id, so
-    // this is how one the viewer is in turning mentionable while connected
-    // enters scope at once, as a person's mention would. Opened after this
-    // build's value lands, so a replayed change is never overwritten by it,
-    // and without holding the list back. Another group turned on later
-    // shows after the next connection.
-    final followed = {..._newest.keys, ...ref.read(myGroupsProvider).keys};
-    // Groups the viewer joins later: each join's own subscription, which
-    // replays their stored metadata (so one made mentionable as it was
-    // created counts too) and closes once the viewer has left every group
-    // it names, so these track current membership. Nothing else is read
-    // again.
-    final joinedFollows = <({List<String> ids, void Function() stop})>[];
-    bool inAny(List<String> ids, GroupMentionScope mine) =>
-        ids.any(mine.containsKey);
-    void forget(({List<String> ids, void Function() stop}) follow) {
-      joinedFollows.remove(follow);
-      unsubscribers.remove(follow.stop);
-      followed.removeAll(follow.ids);
-    }
-
-    Future<void> followJoined(List<String> ids) async {
-      for (final batch in batches(ids)) {
-        ({List<String> ids, void Function() stop})? follow;
-        // Ended by the relay: a later change in the viewer's groups tries
-        // again.
-        final stop = await open(
-          batch,
-          null,
-          dropped: () {
-            final current = follow;
-            current == null ? followed.removeAll(batch) : forget(current);
-          },
-        );
-        if (disposed) return;
-        if (stop == null) {
-          // Refused: a later change in the viewer's groups tries again.
-          followed.removeAll(batch);
-        } else if (!inAny(batch, ref.read(myGroupsProvider))) {
-          // Left while it opened.
-          stop();
-          followed.removeAll(batch);
-        } else {
-          joinedFollows.add(follow = (ids: batch, stop: stop));
-          unsubscribers.add(stop);
-        }
-      }
-    }
-
-    ref.listen(myGroupsProvider, (_, mine) {
-      for (final follow in [...joinedFollows]) {
-        if (inAny(follow.ids, mine)) continue;
-        forget(follow);
-        follow.stop();
-      }
-      final joined = [
-        for (final id in mine.keys)
-          if (followed.add(id)) id,
-      ];
-      if (joined.isNotEmpty) unawaited(followJoined(joined));
-    });
-    unawaited(
-      Future(() async {
-        for (final batch in batches(followed.toList())) {
-          // Refused or ended by the relay: the viewer's groups among them
-          // are tried again on a later change in their groups.
-          void Function()? stop;
-          stop = await open(
-            batch,
-            startedAt,
-            dropped: () {
-              followed.removeAll(batch);
-              // Already ended: no CLOSE for it on dispose.
-              unsubscribers.remove(stop);
+            tags: const {
+              '#t': ['mentionable'],
             },
-          );
-          if (disposed) return;
-          if (stop == null) {
-            followed.removeAll(batch);
-          } else {
-            unsubscribers.add(stop);
-          }
-        }
-      }),
-    );
-    return result;
-  }
-
-  /// Keeps [event] when it is a relay-signed group's newest metadata.
-  /// Returns whether it was.
-  bool _note(NostrEvent event, String author) {
-    if (event.kind != 39000 || event.pubkey != author) return false;
-    final id = event.getTagValue('d');
-    if (id == null) return false;
-    final seen = _newest[id];
-    if (seen != null && event.createdAt <= seen.createdAt) return false;
-    _newest[id] = event;
-    return true;
-  }
-
-  Map<String, MentionableGroup> _groups() => mentionableGroupsById([
-    for (final event in _newest.values) ?mentionableGroupFromEvent(event),
-  ]);
-
-  void _publish(_GroupsMemo memo, Map<String, MentionableGroup> next) {
-    final current = state.value;
-    if (current != null && mapEquals(current, next)) return;
-    memo.groups = next;
-    state = AsyncData(next);
+            limit: maxMentionableGroups,
+          ),
+        );
+    if (disposed) return memo.groups ?? const {};
+    final groups = mentionableGroupsFromEvents(events, author);
+    final previous = memo.groups;
+    return memo.groups = previous != null && mapEquals(previous, groups)
+        ? previous
+        : groups;
   }
 }
 
-final mentionableGroupsProvider =
+final _communityGroupsProvider =
     AsyncNotifierProvider<
-      MentionableGroupsNotifier,
+      CommunityGroupsNotifier,
       Map<String, MentionableGroup>
-    >(MentionableGroupsNotifier.new);
+    >(CommunityGroupsNotifier.new);
 
-/// The groups the viewer is in, by id, each with the time it joined (from
-/// its kind:44100 notice), or null when no notice says. Kept live from the
-/// group membership notices (kind:44100/44101 with `#t: ["group"]`), and
-/// reread on each connection from the group rosters that list the viewer.
-class MyGroupsNotifier extends Notifier<GroupMentionScope> {
-  String? _owner;
+/// The mentionable groups in [events] by id, each group's newest relay-signed
+/// metadata ([author]) and no other.
+Map<String, MentionableGroup> mentionableGroupsFromEvents(
+  Iterable<NostrEvent> events,
+  String author,
+) {
+  final newest = <String, NostrEvent>{};
+  for (final event in events) {
+    final id = event.getTagValue('d');
+    if (event.kind != 39000 || event.pubkey != author || id == null) continue;
+    final seen = newest[id];
+    if (seen == null || event.createdAt > seen.createdAt) newest[id] = event;
+  }
+  return {
+    for (final group in [
+      for (final event in newest.values) ?mentionableGroupFromEvent(event),
+    ])
+      group.id: group,
+  };
+}
+
+/// One group the viewer is in: its metadata when it is mentionable (null
+/// when it is not, or the metadata is unknown) and the time in Unix seconds
+/// the viewer joined it (null when no kind:44100 notice says).
+@immutable
+class MyGroup {
+  final MentionableGroup? group;
+  final int? joinedAt;
+
+  const MyGroup({this.group, this.joinedAt});
 
   @override
-  GroupMentionScope build() {
-    if (!ref.watch(mentionableGroupsEnabledProvider)) return const {};
-    final myPk = ref.watch(myPubkeyProvider)?.toLowerCase();
-    final connected = ref.watch(
-      relaySessionProvider.select(
-        (state) => state.status == SessionStatus.connected,
-      ),
+  bool operator ==(Object other) =>
+      other is MyGroup && other.group == group && other.joinedAt == joinedAt;
+
+  @override
+  int get hashCode => Object.hash(group, joinedAt);
+}
+
+/// The groups the viewer is in, by id. Written only by the channel list's
+/// refresh, under the same fence as the channels it reads beside, so a stale
+/// read never replaces a fresh one. Group ids never enter the channel list.
+class ChannelGroupsNotifier extends Notifier<Map<String, MyGroup>> {
+  String? _scope;
+
+  @override
+  Map<String, MyGroup> build() {
+    // Groups read for another community or identity never stand in for
+    // this one's.
+    _scope = channelGroupsScope(
+      ref.watch(relayConfigProvider.select((config) => config.baseUrl)),
+      ref.watch(myPubkeyProvider),
     );
-    if (myPk == null) return const {};
-    // Groups read for another identity never stand in for this one's.
-    final previous = _owner == myPk
-        ? stateOrNull ?? const {}
-        : const <String, int?>{};
-    _owner = myPk;
-    if (!connected) return previous;
-    var disposed = false;
-    void Function()? unsubscribe;
-    ref.onDispose(() {
-      disposed = true;
-      unsubscribe?.call();
-    });
-    unawaited(_load(myPk, () => disposed, (stop) => unsubscribe = stop));
-    return previous;
+    return const {};
   }
 
-  Future<void> _load(
-    String myPk,
-    bool Function() disposed,
-    void Function(void Function()) onSubscribed,
-  ) async {
-    final session = ref.read(relaySessionProvider.notifier);
-    // Notices that arrive while the rosters are read are applied on top.
-    final live = <NostrEvent>[];
-    var loaded = false;
-    try {
-      final stop = await session.subscribe(
-        NostrFilter(
-          kinds: const [
-            EventKind.memberAddedNotification,
-            EventKind.memberRemovedNotification,
-          ],
-          tags: {
-            '#p': [myPk],
-            '#t': const ['group'],
-          },
-          limit: 0,
-        ),
-        (event) {
-          if (disposed()) return;
-          if (!loaded) {
-            live.add(event);
-            return;
-          }
-          // Notices in one relay flush publish once, after the last.
-          final flushing = live.isNotEmpty;
-          live.add(event);
-          if (flushing) return;
-          scheduleMicrotask(() {
-            if (disposed()) return;
-            final notices = List.of(live);
-            live.clear();
-            _publish(_apply(state, notices));
-          });
-        },
-      );
-      if (disposed()) {
-        stop();
-        return;
-      }
-      onSubscribed(stop);
-      final (rosters, notices) = await (
-        session.fetchHistory(
-          NostrFilter(
-            kinds: const [39002],
-            tags: {
-              '#p': [myPk],
-              '#t': const ['group'],
-            },
-            limit: maxMentionableGroups,
-          ),
-        ),
-        session.fetchHistory(
-          NostrFilter(
-            kinds: const [
-              EventKind.memberAddedNotification,
-              EventKind.memberRemovedNotification,
-            ],
-            tags: {
-              '#p': [myPk],
-              '#t': const ['group'],
-            },
-            limit: maxMentionableGroups,
-          ),
-        ),
-      ).wait;
-      if (disposed()) return;
-      // The earliest join since the last leave: the relay also sends a join
-      // notice when an admin re-adds someone already in the group, which
-      // must not move the time mentions count from.
-      final joinedAt = <String, int>{};
-      for (final notice in [...notices]..sort(_noticeOrder)) {
-        final id = notice.channelId;
-        if (id == null) continue;
-        if (notice.kind == EventKind.memberRemovedNotification) {
-          joinedAt.remove(id);
-        } else if (notice.kind == EventKind.memberAddedNotification) {
-          joinedAt.putIfAbsent(id, () => notice.createdAt);
-        }
-      }
-      final base = <String, int?>{};
-      for (final roster in rosters) {
-        final id = roster.getTagValue('d');
-        if (id == null || roster.kind != 39002) continue;
-        if (_listsMember(roster, myPk)) base[id] = joinedAt[id];
-      }
-      loaded = true;
-      final arrived = List.of(live);
-      live.clear();
-      _publish(_apply(base, arrived));
-    } catch (error) {
-      // Group mentions stay as they were; the next connection reads again.
-      debugPrint('[MyGroups] read failed: $error');
-    }
-  }
-
-  /// Oldest first; at the same second a leave before a join.
-  static int _noticeOrder(NostrEvent a, NostrEvent b) {
-    final time = a.createdAt.compareTo(b.createdAt);
-    return time != 0 ? time : b.kind.compareTo(a.kind);
-  }
-
-  static bool _listsMember(NostrEvent roster, String myPk) => roster.tags.any(
-    (tag) => tag.length >= 2 && tag[0] == 'p' && tag[1].toLowerCase() == myPk,
-  );
-
-  static GroupMentionScope _apply(
-    GroupMentionScope base,
-    List<NostrEvent> notices,
-  ) {
-    final next = Map<String, int?>.of(base);
-    for (final notice in [...notices]..sort(_noticeOrder)) {
-      final id = notice.channelId;
-      if (id == null) continue;
-      if (notice.kind == EventKind.memberAddedNotification) {
-        // A re-add while already in the group keeps the join time.
-        if (!next.containsKey(id)) next[id] = notice.createdAt;
-      } else if (notice.kind == EventKind.memberRemovedNotification) {
-        next.remove(id);
-      }
-    }
-    return next;
-  }
-
-  void _publish(GroupMentionScope next) {
-    if (!mapEquals(state, next)) state = next;
+  /// Installs [groups] read for [scope], unless the scope has changed since.
+  void install(String scope, Map<String, MyGroup> groups) {
+    if (scope != _scope || mapEquals(state, groups)) return;
+    state = groups;
   }
 }
 
-final myGroupsProvider = NotifierProvider<MyGroupsNotifier, GroupMentionScope>(
-  MyGroupsNotifier.new,
-);
+/// The scope [ChannelGroupsNotifier.install] takes: relay and identity.
+String channelGroupsScope(String relayBaseUrl, String? pubkey) =>
+    '$relayBaseUrl:${pubkey?.toLowerCase() ?? ''}';
+
+final channelGroupsProvider =
+    NotifierProvider<ChannelGroupsNotifier, Map<String, MyGroup>>(
+      ChannelGroupsNotifier.new,
+    );
+
+/// The mentionable groups for the picker, chips and sends: the community's
+/// ([CommunityGroupsNotifier]) with the viewer's own groups as the channel
+/// list last read them, so one of them turned on or off, or renamed, shows
+/// as soon as the list reads it.
+final mentionableGroupsProvider =
+    Provider<AsyncValue<Map<String, MentionableGroup>>>((ref) {
+      final mine = ref.watch(channelGroupsProvider);
+      return ref
+          .watch(_communityGroupsProvider)
+          .whenData(
+            (all) => mentionableGroupsById([
+              for (final group in all.values)
+                if (!mine.containsKey(group.id)) group,
+              for (final entry in mine.values) ?entry.group,
+            ]),
+          );
+    });
 
 class _ScopeMemo {
   GroupMentionScope value = const {};
@@ -601,11 +312,10 @@ class _ScopeMemo {
 /// address it, each with its join time. The same map until either changes.
 final myMentionableGroupsProvider = Provider<GroupMentionScope>((ref) {
   final memo = ref.watch(_scopeMemoProvider);
-  final groups = ref.watch(mentionableGroupsProvider).value ?? const {};
-  final mine = ref.watch(myGroupsProvider);
   final next = <String, int?>{
-    for (final entry in mine.entries)
-      if (groups.containsKey(entry.key)) entry.key: entry.value,
+    for (final MapEntry(:key, :value)
+        in ref.watch(channelGroupsProvider).entries)
+      if (value.group != null) key: value.joinedAt,
   };
   if (!mapEquals(memo.value, next)) memo.value = next;
   return memo.value;

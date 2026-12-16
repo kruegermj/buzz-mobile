@@ -5,6 +5,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../relay/gif_capability.dart';
 import '../relay/relay.dart';
+import '../relay/relay_document.dart';
 import 'verified_profile.dart';
 import 'verified_profile_discovery_fetch.dart';
 import 'verified_profile_proof.dart';
@@ -85,6 +86,10 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
   bool _discoveryFresh = false;
   bool _connected = false;
   bool _discoveryInFlight = false;
+
+  /// Something other than a tracked profile needs the NIP-11 document, so it
+  /// is read on each connection even when no one is tracked.
+  bool _documentWanted = false;
   Completer<void>? _discoveryDone;
   bool _scheduled = false;
   int _generation = 0;
@@ -118,7 +123,7 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       _refreshTimer?.cancel();
       _refreshTimer = null;
     });
-    if (_connected && _wanted.isNotEmpty) {
+    if (_connected && (_wanted.isNotEmpty || _documentWanted)) {
       Future.microtask(() => _onConnected(generation));
     }
     return _snapshot();
@@ -223,6 +228,19 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
     drop.forEach(_heads.remove);
   }
 
+  /// Asks for the community's NIP-11 document to be read into
+  /// [relayDocumentProvider], now if connected and it has not been read on
+  /// this connection, and on every connection after. Shares the read that
+  /// profile discovery makes, so it costs no request of its own.
+  void requestRelayDocument() {
+    _documentWanted = true;
+    if (!_connected || _discoveryInFlight || _discoveryFresh) return;
+    final generation = _generation;
+    scheduleMicrotask(() {
+      if (generation == _generation) unawaited(_refreshDiscovery(generation));
+    });
+  }
+
   Future<void> _onConnected(int generation) async {
     if (generation != _generation) return;
     await _refreshDiscovery(generation);
@@ -246,6 +264,9 @@ class VerifiedProfilesNotifier extends Notifier<Map<String, VerifiedProfile>> {
       final document = await ref.read(verifiedProfileDiscoveryFetchProvider)();
       if (generation != _generation) return;
       ref.read(gifCapabilityProvider(base)).update(document);
+      ref
+          .read(relayDocumentProvider.notifier)
+          .update(ref.read(relayConfigProvider).baseUrl, document);
       final result = parseVerifiedProfileDiscovery(document);
       _discoveryFresh = true;
       switch (result) {

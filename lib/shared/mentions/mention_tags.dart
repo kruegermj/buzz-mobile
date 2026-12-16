@@ -8,6 +8,9 @@ library;
 /// The most keys in one list.
 const maxMentionTagKeys = 32;
 
+/// The most distinct `g` tags one message may carry, as the relay allows.
+const maxMentionedGroups = 32;
+
 final _key = RegExp(r'^[0-9a-f]{64}$');
 
 /// Whether [key] is a lowercase 64-hex public key.
@@ -88,7 +91,7 @@ List<String> readGroupMentionTags(Iterable<List<String>> tags) {
 }
 
 /// Why a writer refused a message's mention tags.
-enum MentionTagError { notMember, invalid, tooMany }
+enum MentionTagError { notMember, invalid, tooMany, tooManyGroups }
 
 class MentionTagException implements Exception {
   final MentionTagError error;
@@ -100,6 +103,7 @@ class MentionTagException implements Exception {
       'A mentioned person is not in this conversation',
     MentionTagError.invalid => 'A mention has an invalid key',
     MentionTagError.tooMany => 'A message can mention at most 32 people',
+    MentionTagError.tooManyGroups => 'A message can mention at most 32 groups',
   };
 }
 
@@ -133,6 +137,7 @@ List<List<String>> writeMentionTags({
   if (p.any((key) => !members.contains(key))) {
     throw const MentionTagException(MentionTagError.notMember);
   }
+  checkMentionedGroups(groups);
   return [
     for (final key in p) ['p', key],
     for (final id in {...groups}) ['g', id],
@@ -140,17 +145,31 @@ List<List<String>> writeMentionTags({
   ];
 }
 
+/// Throws [MentionTagException] when [groups] name more than
+/// [maxMentionedGroups] distinct groups, which the relay refuses. Checked
+/// before any roster is read.
+void checkMentionedGroups(Iterable<String> groups) {
+  if ({...groups}.length > maxMentionedGroups) {
+    throw const MentionTagException(MentionTagError.tooManyGroups);
+  }
+}
+
 /// Throws [MentionTagException] when [recipients] and the members of the
 /// mentioned groups, [groupMembers], are more than [maxMentionTagKeys]
-/// people together. Each person counts once, the sender included, as the
-/// relay counts them for push.
+/// people together. Each person counts once. As the relay expands a group
+/// for push, the [sender] is left out of it: the sender counts only when
+/// [recipients] name them explicitly.
 void checkMentionReach(
   Iterable<String> recipients,
-  Iterable<Set<String>> groupMembers,
-) {
+  Iterable<Set<String>> groupMembers, {
+  required String? sender,
+}) {
+  final self = sender?.toLowerCase();
   final reached = {
     for (final key in recipients) key.toLowerCase(),
-    for (final group in groupMembers) ...group,
+    for (final group in groupMembers)
+      for (final member in group)
+        if (member.toLowerCase() != self) member.toLowerCase(),
   };
   if (reached.length > maxMentionTagKeys) {
     throw const MentionTagException(MentionTagError.tooMany);

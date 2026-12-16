@@ -28,10 +28,10 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/shared/relay/relay_author_provider.dart';
 
 import '../../helpers/fake_relay.dart';
+import '../../helpers/relay_document.dart';
 import '../../journeys/app_journey.dart';
 
 const _channelId = '11111111-2222-4333-8444-555555555555';
@@ -62,8 +62,8 @@ typedef _BurstCase = ({
 });
 
 void main() {
-  testWidgets('group mention metadata: live messages cost nothing, and joins '
-      'and leaves keep subscriptions to current membership', (tester) async {
+  testWidgets('group mentions: live messages cost nothing, and a join or leave '
+      'costs one channel list read', (tester) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
     const general = '11111111-1111-4111-8111-111111111111';
@@ -72,74 +72,140 @@ void main() {
       for (var i = 0; i < 5; i++) '3333333$i-3333-4333-8333-333333333333',
     ];
     var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    NostrEvent metadata(
-      FakeRelay relay,
-      String id, {
-      bool mentionable = true,
-    }) => relay.sign(
+    NostrEvent metadata(FakeRelay relay, String id) => relay.sign(
       kind: 39000,
       author: relayKeys,
       createdAt: clock - 100,
       tags: [
         ['d', id],
-        ['name', 'g$id'.substring(0, 6)],
+        ['name', 'g${id.substring(7, 8)}'],
         ['t', 'group'],
-        if (mentionable) ['t', 'mentionable'],
+        ['t', 'mentionable'],
         ['handle', 'g${id.substring(7, 8)}'],
-        if (mentionable) ['mentionable'],
+        ['mentionable'],
       ],
     );
-    NostrEvent notice(FakeRelay relay, String id, int kind) => relay.sign(
-      kind: kind,
-      createdAt: ++clock,
-      author: relayKeys,
-      tags: [
-        ['p', relay.pubkey],
-        ['h', id],
-        ['t', 'group'],
-      ],
-    );
+    NostrEvent notice(FakeRelay relay, String id, int kind, {int? at}) =>
+        relay.sign(
+          kind: kind,
+          createdAt: at ?? ++clock,
+          author: relayKeys,
+          tags: [
+            ['p', relay.pubkey],
+            ['h', id],
+            ['t', 'group'],
+          ],
+        );
+    // Replaces [id]'s roster, as the relay does when its members change.
+    void setRoster(FakeRelay relay, String id, List<String> members) {
+      relay.stored.removeWhere(
+        (event) => event.kind == 39002 && event.getTagValue('d') == id,
+      );
+      relay.seed([
+        relay.sign(
+          kind: 39002,
+          author: relayKeys,
+          createdAt: ++clock,
+          tags: [
+            ['d', id],
+            ['t', 'group'],
+            for (final member in members) ['p', member],
+          ],
+        ),
+      ]);
+    }
+
     final app = await AppJourney.start(
       tester,
       channels: {general: 'general'},
       overrides: [
-        mentionableGroupsRelayProvider.overrideWith(
-          (ref) async => RelayInformation(
-            self: relayKeys.public,
-            extensions: const {'buzz-mentionable-groups'},
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
           ),
         ),
       ],
       beforeLaunch: (app) {
         app.relay.seed([
           metadata(app.relay, eng),
-          // Groups nobody can mention: not in the list, so joining one opens
-          // its own subscription.
-          for (final id in joined) metadata(app.relay, id, mentionable: false),
-          app.relay.sign(
-            kind: 39002,
-            author: relayKeys,
-            tags: [
-              ['d', eng],
-              ['t', 'group'],
-              ['p', app.relay.pubkey],
-            ],
+          for (final id in joined) metadata(app.relay, id),
+          notice(
+            app.relay,
+            eng,
+            EventKind.memberAddedNotification,
+            at: clock - 500,
           ),
         ]);
+        setRoster(app.relay, eng, [app.relay.pubkey]);
+        for (final id in joined) {
+          setRoster(app.relay, id, [avery.public]);
+        }
       },
     );
     await app.openTab('Messages');
-    List<String> metadataReqs() => [
-      for (final req in app.relay.reqs)
-        for (final filter in req.skip(2).whereType<Map>())
-          if (((filter['kinds'] as List?)?.contains(39000) ?? false) &&
-              ((filter['authors'] as List?)?.contains(relayKeys.public) ??
-                  false))
-            req[1] as String,
-    ];
-    final atStart = metadataReqs().length;
+    await app.settle(const Duration(seconds: 12));
 
-    // A burst of live group mentions: no metadata work at all.
+    Iterable<Map<dynamic, dynamic>> queries() => [
+      for (final query in app.relay.queries) ...query,
+    ];
+    Iterable<Map<dynamic, dynamic>> filters() => [
+      for (final req in app.relay.reqs) ...req.skip(2).whereType<Map>(),
+    ];
+    bool has(Map<dynamic, dynamic> filter, String key, Object value) =>
+        (filter[key] as List?)?.contains(value) ?? false;
+    // The channel list's own roster read, and its parallel read of the
+    // groups, which opts in with the group type.
+    int listReads() => queries()
+        .where((f) => has(f, 'kinds', 39002) && f['#p'] != null)
+        .where((f) => f['#t'] == null)
+        .length;
+    int groupRosterReads() => queries()
+        .where((f) => has(f, 'kinds', 39002) && has(f, '#t', 'group'))
+        .length;
+    int metadataReads() => filters()
+        .where(
+          (f) =>
+              has(f, 'kinds', 39000) &&
+              f['#d'] != null &&
+              has(f, 'authors', relayKeys.public),
+        )
+        .length;
+    // History reads of the viewer's join and leave notices: the live
+    // notice subscription asks for none (`limit: 0`).
+    int joinTimeReads() => filters()
+        .where(
+          (f) =>
+              has(f, 'kinds', EventKind.memberAddedNotification) &&
+              has(f, '#t', 'group') &&
+              f['limit'] != 0,
+        )
+        .length;
+    bool editsOf(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.length == 1 &&
+        has(f, 'kinds', EventKind.nip29EditMetadata);
+    int editSubscriptions() => app.relay.reqs
+        .where((req) => req.skip(2).whereType<Map>().any(editsOf))
+        .length;
+    int openEditSubscriptions() =>
+        app.relay.liveFilters.where((filters) => filters.any(editsOf)).length;
+
+    // Every channel list read had its group read with it, and nothing but a
+    // list read made one.
+    expect(groupRosterReads(), listReads());
+    final atStart = (
+      list: listReads(),
+      metadata: metadataReads(),
+      times: joinTimeReads(),
+      edits: editSubscriptions(),
+    );
+    expect(atStart.times, 1);
+    expect(atStart.metadata, 1);
+    expect(openEditSubscriptions(), 1);
+
+    // A burst of live group mentions: no group work at all.
     for (var i = 0; i < 20; i++) {
       app.relay.deliver(
         app.relay.sign(
@@ -154,53 +220,78 @@ void main() {
         ),
       );
     }
-    await app.settle();
-    expect(metadataReqs().length, atStart);
+    await app.settle(const Duration(seconds: 12));
+    expect(listReads(), atStart.list);
+    expect(groupRosterReads(), atStart.list);
+    expect(metadataReads(), atStart.metadata);
+    expect(joinTimeReads(), atStart.times);
+    expect(editSubscriptions(), atStart.edits);
 
-    // Five groups joined and left one after another: one subscription each,
-    // each closed on leaving, so none outlives the membership.
+    // Five groups joined and left one after another: each notice costs one
+    // list read and so one group roster read, one metadata read and one read
+    // of join times, and no subscription outlives the membership: the edit
+    // follow is one subscription, replaced as the set of ids changes.
+    var notices = 0;
     for (final id in joined) {
+      setRoster(app.relay, id, [app.relay.pubkey, avery.public]);
       app.relay.deliver(
         notice(app.relay, id, EventKind.memberAddedNotification),
       );
-      await app.settle(const Duration(seconds: 1));
+      notices++;
+      await app.settle(const Duration(seconds: 12));
+      expect(openEditSubscriptions(), 1);
+      setRoster(app.relay, id, [avery.public]);
       app.relay.deliver(
         notice(app.relay, id, EventKind.memberRemovedNotification),
       );
-      await app.settle(const Duration(seconds: 1));
+      notices++;
+      await app.settle(const Duration(seconds: 12));
+      expect(openEditSubscriptions(), 1);
     }
-    final perJoin = metadataReqs().skip(atStart).toList();
-    expect(perJoin, hasLength(joined.length));
-    expect(app.relay.closes.toSet().containsAll(perJoin), isTrue);
-
-    // A join's subscription that the relay ends for good later is opened
-    // again on the next change in the phone's groups.
-    List<List<dynamic>> named() => [
+    // A roster read is a page and the empty page after it, so a refresh
+    // costs the same number of list reads as it does group roster reads.
+    expect(metadataReads(), atStart.metadata + notices);
+    expect(listReads(), atStart.list * (1 + notices));
+    expect(groupRosterReads(), listReads());
+    expect(joinTimeReads(), atStart.times + notices);
+    // Every edit subscription that is not the open one was closed.
+    final editReqIds = [
       for (final req in app.relay.reqs)
-        for (final filter in req.skip(2).whereType<Map>())
-          if (filter['#d'] != null &&
-              ((filter['authors'] as List?)?.contains(relayKeys.public) ??
-                  false))
-            filter['#d'] as List,
+        if (req.skip(2).whereType<Map>().any(editsOf)) req[1] as String,
     ];
-    app.relay.deliver(
-      notice(app.relay, joined[0], EventKind.memberAddedNotification),
+    expect(
+      editReqIds.where((id) => !app.relay.closes.contains(id)),
+      hasLength(1),
     );
-    await app.settle(const Duration(seconds: 1));
-    app.relay.closeLive(
-      (filter) => (filter['#d'] as List?)?.contains(joined[0]) ?? false,
-      'restricted: dropped',
-    );
-    await app.settle(const Duration(seconds: 1));
-    final beforeRetry = named().length;
-    app.relay.deliver(
-      notice(app.relay, joined[1], EventKind.memberAddedNotification),
-    );
-    await app.settle(const Duration(seconds: 1));
-    expect(named().skip(beforeRetry).expand((ids) => ids).toSet(), {
-      joined[0],
-      joined[1],
-    });
+
+    // A resume reads the list again with no notice: the groups are read with
+    // it, but the phone's join times are only read when its groups change.
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await app.settle();
+    for (final state in [
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await app.settle(const Duration(seconds: 12));
+    expect(metadataReads(), atStart.metadata + notices + 1);
+    expect(groupRosterReads(), atStart.list * (2 + notices));
+    expect(joinTimeReads(), atStart.times + notices);
+    expect(openEditSubscriptions(), 1);
+
+    // Nothing runs on a timer: a long quiet stretch adds no group read.
+    await app.settle(const Duration(minutes: 11));
+    expect(groupRosterReads(), atStart.list * (2 + notices));
+    expect(metadataReads(), atStart.metadata + notices + 1);
+    expect(joinTimeReads(), atStart.times + notices);
     await app.quit();
   });
 

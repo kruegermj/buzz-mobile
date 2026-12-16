@@ -100,6 +100,8 @@ void main() {
                 MentionTagError.notMember => 'not_member',
                 MentionTagError.invalid => 'invalid',
                 MentionTagError.tooMany => 'too_many',
+                // Not in the portable fixtures, which have no groups.
+                MentionTagError.tooManyGroups => 'too_many_groups',
               },
             };
           }
@@ -397,12 +399,19 @@ void main() {
           ['g', 'g-ops'],
         ],
       );
-      // 30 others, Bob, who is in the group too, and the sender: 32 people.
+      // The relay expands a group for push without its sender, so a group
+      // holding the sender and 32 others reaches 32 people...
+      checkMentionReach(const [], [
+        {...people(32, 'cc'), sender},
+      ], sender: sender);
+      // ...Bob, who is in the group too, counts once: 30 others, Bob and
+      // the sender are 31 people...
       checkMentionReach(
         [bob],
         [
           {...people(30, 'cc'), bob, sender},
         ],
+        sender: sender,
       );
       final tooMany = throwsA(
         isA<MentionTagException>().having(
@@ -411,20 +420,37 @@ void main() {
           MentionTagError.tooMany,
         ),
       );
-      // The sender counts like any member: 31 others and the sender are 33.
+      // ...and 33 others are one too many, with or without the sender.
       expect(
-        () => checkMentionReach(
-          [bob],
-          [
-            {...people(31, 'cc'), bob, sender},
-          ],
-        ),
+        () => checkMentionReach(const [], [
+          {...people(33, 'cc'), sender},
+        ], sender: sender),
+        tooMany,
+      );
+      // The sender counts when named directly: 32 others and the sender.
+      expect(
+        () => checkMentionReach([sender], [people(32, 'cc')], sender: sender),
         tooMany,
       );
       // Two groups whose union passes 32 people.
       expect(
-        () => checkMentionReach(const [], [people(20, 'cc'), people(13, 'dd')]),
+        () => checkMentionReach(const [], [
+          people(20, 'cc'),
+          people(13, 'dd'),
+        ], sender: sender),
         tooMany,
+      );
+      // The relay refuses a 33rd distinct group before anything is read.
+      checkMentionedGroups([for (var i = 0; i < 32; i++) 'g-$i', 'g-0']);
+      expect(
+        () => checkMentionedGroups([for (var i = 0; i < 33; i++) 'g-$i']),
+        throwsA(
+          isA<MentionTagException>().having(
+            (e) => e.error,
+            'error',
+            MentionTagError.tooManyGroups,
+          ),
+        ),
       );
       expect(
         readGroupMentionTags([

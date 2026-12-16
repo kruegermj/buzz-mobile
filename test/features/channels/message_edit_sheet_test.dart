@@ -5,6 +5,7 @@ import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/compose_bar.dart';
 import 'package:buzz/features/channels/mentions/mention_candidates_provider.dart';
+import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/features/channels/message_content.dart';
 import 'package:buzz/features/channels/message_mention_pill.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
@@ -19,6 +20,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:buzz/shared/utils/stylus_handwriting.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -138,17 +140,21 @@ class _RecordingActions implements ChannelActions {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-TimelineMessage _message(String content, {List<String> mentions = const []}) =>
-    TimelineMessage(
-      id: 'msg-1',
-      pubkey: 'self',
-      createdAt: 1000,
-      content: content,
-      tags: [
-        for (final key in mentions) ['p', key],
-      ],
-      mentionPubkeys: mentions,
-    );
+TimelineMessage _message(
+  String content, {
+  List<String> mentions = const [],
+  List<String> groups = const [],
+}) => TimelineMessage(
+  id: 'msg-1',
+  pubkey: 'self',
+  createdAt: 1000,
+  content: content,
+  tags: [
+    for (final key in mentions) ['p', key],
+    for (final id in groups) ['g', id],
+  ],
+  mentionPubkeys: mentions,
+);
 
 Future<_RecordingActions> _openEditSheet(
   WidgetTester tester, {
@@ -156,6 +162,7 @@ Future<_RecordingActions> _openEditSheet(
   Future<List<UserProfile>> Function(String query)? searchPeople,
   Future<List<ChannelMember>>? members,
   ConversationPaneController? pane,
+  List<Override> overrides = const [],
 }) async {
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();
@@ -177,6 +184,7 @@ Future<_RecordingActions> _openEditSheet(
         agentDirectoryProvider.overrideWith((ref) async => const []),
         agentOwnersProvider.overrideWith((ref) async => const {}),
         channelActionsProvider.overrideWithValue(actions),
+        ...overrides,
         if (searchPeople != null)
           mentionUserSearchProvider.overrideWith((ref, query) async {
             await Future<void>.delayed(mentionSearchDebounce);
@@ -633,6 +641,84 @@ void main() {
     for (final hidden in ['npub', '1111', '2222']) {
       expect(find.textContaining(hidden, findRichText: true), findsNothing);
     }
+  });
+
+  testWidgets('groups never take a place among the people an edit offers', (
+    tester,
+  ) async {
+    // Fifty groups match `@ops` and rank ahead of a person found by the
+    // directory search. The edit sheet offers no groups, so they are left
+    // out before the rows are capped, not after, and the person shows.
+    final opsy = UserProfile(pubkey: 'd' * 64, displayName: 'Opsy');
+    await _openEditSheet(
+      tester,
+      message: _message('please look'),
+      searchPeople: (query) async =>
+          'opsy'.startsWith(query.toLowerCase()) ? [opsy] : const [],
+      overrides: [
+        mentionableGroupsProvider.overrideWithValue(
+          AsyncData({
+            for (var i = 0; i < 50; i++)
+              '00000000-0000-4000-8000-${'$i'.padLeft(12, '0')}':
+                  MentionableGroup(
+                    id: '00000000-0000-4000-8000-${'$i'.padLeft(12, '0')}',
+                    handle: 'ops$i',
+                    name: 'Ops $i',
+                  ),
+          }),
+        ),
+      ],
+    );
+    await tester.enterText(field, 'please look @ops');
+    await pause(tester);
+    await tester.pumpAndSettle();
+    expect(row('Opsy'), findsOneWidget);
+    expect(
+      find.descendant(of: popover, matching: find.text('group')),
+      findsNothing,
+    );
+  });
+
+  testWidgets('a group and a person sharing a name edit and save apart', (
+    tester,
+  ) async {
+    // The group's handle is written bare and the person's `@Ops` with their
+    // key, as the composer sends them. The bare `@ops` is the group's, so it
+    // never binds the person, and saving keeps it as written.
+    const groupId = '88888888-8888-4888-8888-888888888888';
+    final ops = '5' * 64;
+    final actions = await _openEditSheet(
+      tester,
+      message: _message(
+        '@ops and @Ops ($ops) please look',
+        mentions: [ops],
+        groups: [groupId],
+      ),
+      members: Future.value([
+        ChannelMember(
+          pubkey: ops,
+          displayName: 'Ops',
+          role: 'member',
+          joinedAt: DateTime(2025),
+        ),
+      ]),
+      overrides: [
+        mentionableGroupsProvider.overrideWithValue(
+          const AsyncData({
+            groupId: MentionableGroup(id: groupId, handle: 'ops', name: 'Ops'),
+          }),
+        ),
+      ],
+    );
+    expect(controllerOf(tester).text, '@ops and @Ops ($ops) please look');
+    expect(personChip, findsOneWidget);
+    await tester.enterText(field, '${controllerOf(tester).text} soon');
+    await tester.pumpAndSettle();
+    expect(personChip, findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    final edit = actions.edits.single;
+    expect(edit.content, '@ops and ${_link('@Ops', ops)} please look soon');
   });
 
   testWidgets('a cleared edit stays empty when a mentioned profile arrives', (

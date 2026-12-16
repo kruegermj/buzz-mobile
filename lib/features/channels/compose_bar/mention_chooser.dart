@@ -23,13 +23,19 @@ _MentionRows _useMentionRows(
   required String channelId,
   required String? query,
   required int opening,
+  required bool offerGroups,
 }) {
   final args = query == null
       ? null
       : (channelId: channelId, query: query, opening: opening);
+  // Groups are left out before the rows are capped, so a surface that offers
+  // none never loses a person to one that takes a place.
   final ranked = args == null
       ? const <MentionCandidate>[]
-      : ref.watch(mentionCandidatesProvider(args));
+      : [
+          for (final candidate in ref.watch(mentionCandidatesProvider(args)))
+            if (offerGroups || !candidate.isGroup) candidate,
+        ];
   final searchFailed =
       args != null && ref.watch(mentionSearchFailedProvider(args));
   final pending = args != null && ref.watch(mentionSearchPendingProvider(args));
@@ -234,19 +240,9 @@ _MentionChooser _useMentionChooser(
     channelId: channelId,
     query: query.value,
     opening: opening.value,
+    offerGroups: offerGroups,
   );
-  final rows = offerGroups || !ranked.rows.any((row) => row.isGroup)
-      ? ranked
-      : (
-          rows: [
-            for (final row in ranked.rows)
-              if (!row.isGroup) row,
-          ],
-          unavailable: ranked.unavailable,
-          searchFailed: ranked.searchFailed,
-          reserveHeight: ranked.reserveHeight,
-          searching: ranked.searching,
-        );
+  final rows = ranked;
   shown.value = rows;
 
   // Resolve owner names for the visible "managed by …" subtitles.

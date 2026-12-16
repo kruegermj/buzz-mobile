@@ -7,12 +7,18 @@ import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/shared/community/community.dart';
 import 'package:buzz/shared/community/community_provider.dart';
 import 'package:buzz/shared/deeplink/pending_deep_link_provider.dart';
+import 'package:buzz/shared/profile/profile_event_parser.dart';
+import 'package:buzz/shared/profile/user_cache_provider.dart';
+import 'package:buzz/shared/relay/relay.dart';
+import 'package:buzz/shared/verified_profiles/verified_profile_discovery_fetch.dart';
+import 'package:nostr/nostr.dart' as nostr;
 import 'package:buzz/shared/shortcuts/keyboard_shortcuts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show Override;
 
 import '../helpers/fake_relay.dart';
 import 'app_journey.dart';
@@ -25,6 +31,7 @@ Future<(AppJourney, FakeRelay, Community, Community)> _start(
   WidgetTester tester, {
   bool extraChats = false,
   bool sameKey = false,
+  List<Override> overrides = const [],
 }) async {
   late Community first, second;
   late FakeRelay other;
@@ -38,6 +45,7 @@ Future<(AppJourney, FakeRelay, Community, Community)> _start(
     tester,
     channels: {_channel: 'general', if (extraChats) _otherChannel: 'projects'},
     useSavedCommunities: true,
+    overrides: overrides,
     beforeLaunch: (app) {
       other = FakeRelay(keys: sameKey ? app.relay.keys : null);
       app.relay.otherHosts['second.test'] = other;
@@ -348,6 +356,106 @@ void main() {
 
     expect(firstRelay.reqs.skip(requests), isEmpty);
     expect(firstRelay.queries.skip(queries), isEmpty);
+    await app.quit();
+  });
+
+  testWidgets('a community without group mentions gets no group reads, '
+      'before its own document says so or after', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    // The first community routes group mentions; the second's document is
+    // held back, then says it doesn't.
+    final secondDocument = Completer<void>();
+    const groupId = '55555555-5555-4555-8555-555555555555';
+    final (app, other, _, second) = await _start(
+      tester,
+      overrides: [
+        profileEventBatchParserProvider.overrideWithValue(
+          (events) async => events.map(parseProfileEvent).toList(),
+        ),
+        verifiedProfileDiscoveryFetchProvider.overrideWith((ref) {
+          final url = ref.watch(
+            relayConfigProvider.select((config) => config.baseUrl),
+          );
+          return () async {
+            if (url.contains('second')) {
+              await secondDocument.future;
+              return {
+                'supported_extensions': ['buzz-live-mentions'],
+              };
+            }
+            return {
+              'self': relayKeys.public,
+              'supported_extensions': ['buzz-mentionable-groups'],
+            };
+          };
+        }),
+      ],
+    );
+    bool groupRead(Map<dynamic, dynamic> filter) =>
+        ((filter['#t'] as List?)?.contains('group') ?? false) ||
+        ((filter['#g'] as List?) != null) ||
+        ((filter['kinds'] as List?)?.contains(39000) == true &&
+            filter['authors'] != null);
+    Iterable<Map<dynamic, dynamic>> groupReads(FakeRelay relay) => [
+      for (final query in relay.queries) ...query,
+      for (final req in relay.reqs) ...req.skip(2).whereType<Map>(),
+    ].where(groupRead);
+    // Where the phone is in a group, on the first relay.
+    final firstRelay = app.relay;
+    firstRelay.seed([
+      firstRelay.sign(
+        kind: 39000,
+        author: relayKeys,
+        tags: [
+          ['d', groupId],
+          ['name', 'eng'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'eng'],
+          ['mentionable'],
+        ],
+      ),
+      firstRelay.sign(
+        kind: 39002,
+        author: relayKeys,
+        tags: [
+          ['d', groupId],
+          ['t', 'group'],
+          ['p', firstRelay.pubkey],
+        ],
+      ),
+    ]);
+    app.teammatePosts(_channel, 'Only in the first community');
+    await app.settle(const Duration(seconds: 14));
+    await app.openTab('Messages');
+    await app.tapText('general');
+    // A group read costs the first community's relay, and no one else's.
+    await app.settle(const Duration(seconds: 14));
+    expect(groupReads(firstRelay), isNotEmpty);
+
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.openTab('Home');
+    tester
+        .widget<CatchUpPage>(find.byType(CatchUpPage))
+        .communityActions
+        .firstWhere((action) => action.label == 'Switch community')
+        .onPressed();
+    await app.settle();
+    await app.tapText('second');
+    expect(container.read(activeCommunityProvider).value?.id, second.id);
+
+    // Its own document has not arrived: nothing is asked about groups, on
+    // the strength of the first community's answer.
+    await app.settle(const Duration(seconds: 14));
+    expect(other.reqs, isNotEmpty);
+    expect(groupReads(other), isEmpty);
+    // And once it arrives without the extension, still nothing.
+    secondDocument.complete();
+    await app.settle(const Duration(seconds: 14));
+    expect(groupReads(other), isEmpty);
     await app.quit();
   });
 }

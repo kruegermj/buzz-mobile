@@ -76,15 +76,63 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       if (_rejudgeGroupMentions()) {
         state = state.whenData((channels) => List<Channel>.of(channels));
       }
-      // Catch-up skipped what the new groups now admit (a reply outside the
-      // viewer's threads, a muted channel's mention), as for a widened follow:
-      // read the channels again. This runs once the groups first load on a
-      // cold start, and when the viewer joins one.
-      if (next.keys.any((id) => !previous.containsKey(id))) {
-        _unreadCaughtUpByChannel.clear();
-        unawaited(_refreshInBackground(queueIfBusy: true));
-      }
+      // Catch-up skipped what a new group now admits (a reply outside the
+      // viewer's threads, a muted channel's mention), as for a widened
+      // follow, but only in the channels that hold such a mention.
+      final entered = {
+        for (final MapEntry(:key, :value) in next.entries)
+          if (!previous.containsKey(key)) key: value,
+      };
+      if (entered.isNotEmpty) unawaited(_catchUpEnteredGroups(entered));
     });
+  }
+
+  /// Reads the mentions of the groups the viewer just entered, from when it
+  /// joined them (the same read Activity makes), and has only the channels
+  /// holding one catch up again, as for a widened follow. Nothing else is
+  /// touched, and nothing runs when the groups did not change, as on a
+  /// reconnect. A failed read has every channel catch up again.
+  Future<void> _catchUpEnteredGroups(GroupMentionScope entered) async {
+    final myPk = ref.read(myPubkeyProvider);
+    if (myPk == null) return;
+    final since = entered.values.contains(null)
+        ? null
+        : entered.values.whereType<int>().reduce(min);
+    Set<String>? channelIds;
+    try {
+      final events = await ref
+          .read(relaySessionProvider.notifier)
+          .fetchHistory(
+            NostrFilter(
+              kinds: groupMentionKinds,
+              tags: {'#g': entered.keys.toList()..sort()},
+              since: since,
+              limit: 50,
+            ),
+          );
+      final groups = ref.read(myMentionableGroupsProvider);
+      channelIds = {
+        for (final event in events)
+          if (tagsAddress(
+            event.tags,
+            myPk,
+            groups: groups,
+            createdAt: event.createdAt,
+          ))
+            ?event.channelId,
+      };
+    } catch (error) {
+      debugPrint('[ChannelsNotifier] group mention catch-up failed: $error');
+    }
+    if (!ref.mounted) return;
+    if (channelIds == null) {
+      _unreadCaughtUpByChannel.clear();
+    } else if (channelIds.isEmpty) {
+      return;
+    } else {
+      channelIds.forEach(_unreadCaughtUpByChannel.remove);
+    }
+    unawaited(_refreshInBackground(queueIfBusy: true));
   }
 
   /// Records again every kept unread message that names a group, with the

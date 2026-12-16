@@ -14,6 +14,7 @@ import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
 import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
+import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/features/channels/thread_follows/thread_follows_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,6 +28,10 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
   final List<({NostrFilter filter, void Function(NostrEvent) onEvent})>
   _subscriptions = [];
   Completer<void>? mentionFetchGate;
+
+  /// Holds the group-mention (`#g`) history read until it completes.
+  Completer<void>? groupFetchGate;
+  int groupFetchCount = 0;
   bool failNextMentionFetch = false;
   bool failNextQueryRelay = false;
   // Both history transports fail while set, as when the relay is unreachable.
@@ -57,6 +62,10 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
   }) async {
     if (failHistory) throw StateError('relay unavailable');
     final h = filter.tags['#h'];
+    if (filter.tags.containsKey('#g')) {
+      groupFetchCount += 1;
+      await groupFetchGate?.future;
+    }
     if (h != null && failDmHistory) throw StateError('DM read failed');
     if (h != null) dmQueries.add(h);
     final isMentionFetch =
@@ -679,6 +688,126 @@ void main() {
       }
       final feed = await load(session);
       expect(feed.mentions.map((item) => item.id), ['real']);
+    });
+
+    test('a group window full of mentions from before a join is refilled, '
+        'and only the ones that count fill it', () async {
+      // The viewer joined group A first and group B later. Fifty newer
+      // mentions of B predate the viewer's join of B, so none addresses it;
+      // the one mention of A that does is older than all of them, a page
+      // further on. Counting them against the window would hide it.
+      const groupA = '22222222-2222-4222-8222-222222222222';
+      const groupB = '33333333-3333-4333-8333-333333333333';
+      const joinedA = 1_700_000_050;
+      const joinedB = 1_700_000_900;
+      NostrEvent mention(String id, int at, String group) => NostrEvent(
+        id: id,
+        pubkey: 'agent_pk',
+        createdAt: 1_700_000_000 + at,
+        kind: 9,
+        tags: [
+          ['h', 'channel-1'],
+          ['g', group],
+        ],
+        content: 'hi',
+        sig: '',
+      );
+      final session = _RecordingSessionNotifier()
+        ..seed(mention('older-for-a', 100, groupA));
+      for (var i = 0; i < 50; i++) {
+        session.seed(mention('early-b-$i', 200 + i, groupB));
+      }
+      final container = ProviderContainer(
+        overrides: [
+          relayConfigProvider.overrideWith(_FixedRelayConfigNotifier.new),
+          myPubkeyProvider.overrideWithValue('me_pk'),
+          relaySessionProvider.overrideWith(() => session),
+          channelsProvider.overrideWith(
+            () => _FixedChannelsNotifier(const <Channel>[]),
+          ),
+          myMentionableGroupsProvider.overrideWithValue({
+            groupA: joinedA,
+            groupB: joinedB,
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container.read(channelsProvider.future);
+      final feed = await container.read(activityProvider.future);
+      expect(feed.mentions.map((item) => item.id), ['older-for-a']);
+    });
+
+    group('a held group-mention read', () {
+      const groupA = '22222222-2222-4222-8222-222222222222';
+      Future<(ProviderContainer, _RecordingSessionNotifier)> start({
+        required bool mentioned,
+      }) async {
+        final session = _RecordingSessionNotifier()
+          ..groupFetchGate = Completer<void>();
+        if (mentioned) {
+          session.seed(
+            NostrEvent(
+              id: 'group-mention',
+              pubkey: 'agent_pk',
+              createdAt: 1_700_000_100,
+              kind: 9,
+              tags: const [
+                ['h', 'channel-1'],
+                ['g', groupA],
+              ],
+              content: 'hi',
+              sig: '',
+            ),
+          );
+        }
+        final container = ProviderContainer(
+          overrides: [
+            relayConfigProvider.overrideWith(_FixedRelayConfigNotifier.new),
+            myPubkeyProvider.overrideWithValue('me_pk'),
+            relaySessionProvider.overrideWith(() => session),
+            channelsProvider.overrideWith(
+              () => _FixedChannelsNotifier(const <Channel>[]),
+            ),
+            myMentionableGroupsProvider.overrideWithValue({
+              groupA: 1_700_000_000,
+            }),
+          ],
+        );
+        addTearDown(container.dispose);
+        await container.read(channelsProvider.future);
+        return (container, session);
+      }
+
+      test('holds nothing up and merges when it lands', () async {
+        final (container, session) = await start(mentioned: true);
+        // Published without the group read, and as complete as the rest.
+        final feed = await container.read(activityProvider.future);
+        expect(feed.mentions, isEmpty);
+        expect(feed.complete, isTrue);
+        expect(session.groupFetchCount, 1);
+        session.groupFetchGate!.complete();
+        await _waitFor(
+          () =>
+              container
+                  .read(activityProvider)
+                  .value
+                  ?.mentions
+                  .map((item) => item.id)
+                  .contains('group-mention') ??
+              false,
+        );
+        expect(container.read(activityProvider).value!.complete, isTrue);
+      });
+
+      test('landing with nothing leaves the feed complete', () async {
+        final (container, session) = await start(mentioned: false);
+        final feed = await container.read(activityProvider.future);
+        expect(feed.complete, isTrue);
+        session.groupFetchGate!.complete();
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        expect(container.read(activityProvider).value!.complete, isTrue);
+        expect(container.read(activityProvider).value!.mentions, isEmpty);
+      });
     });
 
     test('a DM-only event never moves the mention cursor', () async {

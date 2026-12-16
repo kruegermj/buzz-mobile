@@ -102,6 +102,7 @@ class _MessageEditSheet extends HookConsumerWidget {
       agentPubkeys: ref.watch(agentMentionPubkeysProvider(channelId)),
       members: memberCandidates(),
       code: controller._styledCodeRanges(message.content),
+      reserved: _taggedGroupHandles(ref, message),
     );
     // A chip is seeded only where the bubble draws a pill and every other
     // Markdown reader reads prose. A name inside code (a span or fence of
@@ -395,19 +396,32 @@ String _editedMentionContent(
   return content;
 }
 
+/// The folded handles of the groups [message] mentions, as far as they are
+/// known, which its text writes bare.
+Set<String> _taggedGroupHandles(WidgetRef ref, TimelineMessage message) {
+  final ids = readGroupMentionTags(message.tags);
+  if (ids.isEmpty) return const {};
+  final groups = ref.watch(mentionableGroupsProvider).value;
+  return {
+    for (final id in ids)
+      if (groups?[id]?.handle case final handle?) foldMentionLabel(handle),
+  };
+}
+
 /// The draft that edits [message]: its text, with each identity link the
 /// bubble draws as a pill (outside [code] and all other code and links)
 /// shown as its `@Name`, and its chips in text order. A chip is an
 /// identity link, bound to the key it names, or an `@Name` or
 /// `@Name (<key>)` the content writes for exactly one tagged person; a name
 /// two tagged people share stays text, since the text cannot say which one
-/// it meant.
+/// it meant. A [reserved] label (a tagged group's handle) never binds a chip.
 ({String text, List<_ComposerMention> mentions}) _editedMessageDraft(
   TimelineMessage message, {
   required Map<String, String> names,
   required Set<String> agentPubkeys,
   required List<MentionCandidate> members,
   required List<TextRange> code,
+  Set<String> reserved = const {},
 }) {
   _ComposerMention chip(int start, int end, String pubkey, String? name) =>
       _ComposerMention(
@@ -459,6 +473,9 @@ String _editedMentionContent(
     (keysByLabel[foldMentionLabel(name)] ??= {}).add(pubkey);
     keysByLabel[foldMentionLabel('$name ($pubkey)')] = {pubkey};
   }
+  // A tagged group's bare handle names the group, never a person who
+  // shares the name (who is written `@Name (<key>)`): it stays text.
+  keysByLabel.removeWhere((label, _) => reserved.contains(label));
   final linked = [...mentions];
   for (final range in mentionOccurrences(draft, keysByLabel.keys)) {
     if (linked.any((m) => m.start < range.end && range.start < m.end)) continue;

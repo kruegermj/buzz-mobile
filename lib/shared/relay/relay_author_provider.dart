@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:buzz/shared/http/app_http_client.dart';
@@ -32,6 +33,22 @@ class RelayInformation {
     this.liveMentionsMaxGroups,
     this.liveMentionsMaxSubscriptions,
   });
+
+  @override
+  bool operator ==(Object other) =>
+      other is RelayInformation &&
+      other.self == self &&
+      setEquals(other.extensions, extensions) &&
+      other.liveMentionsMaxGroups == liveMentionsMaxGroups &&
+      other.liveMentionsMaxSubscriptions == liveMentionsMaxSubscriptions;
+
+  @override
+  int get hashCode => Object.hash(
+    self,
+    Object.hashAllUnordered(extensions),
+    liveMentionsMaxGroups,
+    liveMentionsMaxSubscriptions,
+  );
 
   factory RelayInformation.fromJson(Object? info) {
     if (info is! Map) return const RelayInformation();

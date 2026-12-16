@@ -334,8 +334,12 @@ class ComposeBar extends HookConsumerWidget {
         );
         final pubkeys = [
           ...memberList.map((m) => m.pubkey),
+          // A group's key names no profile: the relay can't read it as an
+          // author, and the whole batch would time out.
           for (final m in controller.bindings)
-            if (m.candidate.requiresRevalidation) m.candidate.pubkey,
+            if (m.candidate.requiresRevalidation &&
+                groupIdOfMentionKey(m.candidate.pubkey) == null)
+              m.candidate.pubkey,
           ...?relayAgents?.map((a) => a.pubkey),
           ...?agentOwners?.values,
         ];
@@ -587,7 +591,7 @@ class ComposeBar extends HookConsumerWidget {
                 if (m.candidate.requiresRevalidation)
                   ?userCache[m.candidate.pubkey],
             ],
-          )..addAll(_restoredGroupCandidates(ref, mentions)),
+          )..addAll(_restoredGroupCandidates(ref.read, mentions)),
         );
       } on FormatException catch (error) {
         messenger?.showFeedbackSnackBar(
@@ -615,61 +619,20 @@ class ComposeBar extends HookConsumerWidget {
       // refuse to run after a switch, so an Invite answered after a switch
       // cannot add people in the new community.
       final channelActions = ref.read(channelActionsProvider);
-      final _NonMemberMentionScan scan;
-      try {
-        scan = await _scanNonMemberMentions(
-          ref,
-          channelId: channelId,
-          selectedMentions: selectedMentions,
-          currentPubkey: currentPubkey,
-          draftMembers: draftMembers,
-          queuesOffline:
-              retry == null && onQueueText != null && attachments.value.isEmpty,
-        );
-      } catch (error) {
-        // Nothing was sent and the draft is untouched, so Retry sends it again.
-        if (context.mounted) {
-          showBuzzToast(
-            context,
-            _scanFailureMessage(error),
-            kind: ToastKind.error,
-            onRetry: () => unawaited(send(retry)),
-          );
-        }
-        return;
-      }
-
-      final outgoing = _OutgoingMentions(scan.mentions);
-      // Mentioning anyone outside the channel, person or agent, prompts
-      // "Invite" / "Do nothing" (portable mention rules, section 7). Nobody
-      // can be added to a DM, so a DM sends them as references without asking.
-      if (scan.anyOutside && scan.isDm) {
-        outgoing.resolveOutsideChoice(
-          _NonMemberMentionChoice.sendWithoutInviting,
-          scan,
-        );
-      } else if (scan.anyOutside) {
-        if (!context.mounted) return;
-        final choice = await _promptNonMemberMention(
-          context,
-          names: scan.promptNames,
-          canInvite: scan.canAddMembers,
-        );
-        if (choice == null) return; // Dismissed — keep the draft, send nothing.
-        outgoing.resolveOutsideChoice(choice, scan);
-      }
-      try {
-        scan.checkReach(outgoing);
-      } on MentionTagException catch (error) {
-        if (context.mounted) {
-          showBuzzToast(
-            context,
-            _scanFailureMessage(error),
-            kind: ToastKind.error,
-          );
-        }
-        return;
-      }
+      final checked = await _scanAndChooseMentions(
+        context,
+        ref,
+        channelId: channelId,
+        selectedMentions: selectedMentions,
+        currentPubkey: currentPubkey,
+        draftMembers: draftMembers,
+        queuesOffline:
+            retry == null && onQueueText != null && attachments.value.isEmpty,
+        retrySend: () => unawaited(send(retry)),
+      );
+      // Null: nothing is sent and the draft is untouched.
+      if (checked == null) return;
+      final (:scan, :outgoing) = checked;
 
       if (!context.mounted || !attachments.current) return;
       if (outgoing.pubkeys.isEmpty && onMissingRecipient != null) {
@@ -696,11 +659,18 @@ class ComposeBar extends HookConsumerWidget {
         }
       }
 
-      Future<void> addMentionedNonMembers() => outgoing.addNonMembers(
-        channelActions,
-        scan: scan,
-        messenger: messenger,
-      );
+      // Read from the container, which outlives this widget while an upload
+      // runs: a group turned off meanwhile is dropped, with its invites,
+      // before anyone is added.
+      final read = ProviderScope.containerOf(context, listen: false).read;
+      Future<void> addMentionedNonMembers() {
+        outgoing.dropVanishedGroups(read);
+        return outgoing.addNonMembers(
+          channelActions,
+          scan: scan,
+          messenger: messenger,
+        );
+      }
 
       // Another submission may have finished the same asynchronous checks.
       if (!context.mounted || isSending.value) return;

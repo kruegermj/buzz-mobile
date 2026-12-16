@@ -69,6 +69,10 @@ class FakeRelay {
   Completer<void>? _reqHold;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
+  final _queryDelays =
+      <
+        ({bool Function(Map<String, dynamic>) match, Completer<void> release})
+      >[];
   final DateTime Function()? _now;
   final Duration Function()? _elapsed;
 
@@ -193,6 +197,15 @@ class FakeRelay {
   /// once admitted. Events committed meanwhile reach them only through replay.
   Completer<void> holdReq() => _reqHold = Completer<void>();
 
+  /// Answers the next HTTP query a filter [match] accepts from the relay's
+  /// state as of now, but delivers the answer only once the completer
+  /// completes: a slow response, which may describe what has changed since.
+  Completer<void> delayQuery(bool Function(Map<String, dynamic> filter) match) {
+    final release = Completer<void>();
+    _queryDelays.add((match: match, release: release));
+    return release;
+  }
+
   /// Holds HTTP queries until the completer completes, as a slow relay would.
   Completer<void> holdQuery() => _queryHold = Completer<void>();
 
@@ -288,8 +301,13 @@ class FakeRelay {
     }
   }
 
+  /// Called with every event a client publishes, before the relay answers:
+  /// a test uses it to apply the event's effect, as a real relay would.
+  void Function(NostrEvent event)? onPublish;
+
   void _publish(FakeRelaySocket socket, NostrEvent event) {
     published.add(event);
+    onPublish?.call(event);
     final index = _rejections.indexWhere((r) => r.match(event));
     if (index >= 0) {
       final message = _rejections.removeAt(index).message;
@@ -543,7 +561,13 @@ class FakeRelay {
                 filter,
           ]);
     if (events == null) return http.Response('unanswerable', 501);
-    return http.Response(jsonEncode([for (final e in events) e.toJson()]), 200);
+    final response = http.Response(
+      jsonEncode([for (final e in events) e.toJson()]),
+      200,
+    );
+    final delay = _queryDelays.indexWhere((d) => filters.any(d.match));
+    if (delay >= 0) await _queryDelays.removeAt(delay).release.future;
+    return response;
   }
 
   /// The NIP-CW top-level channel window: one page of top-level rows plus its
@@ -754,6 +778,9 @@ const _filterKeys = {
   'limit',
   'before_id',
   'page',
+  // `strong` reads the writer pool; this fake has one store, so every read
+  // already sees every write.
+  'consistency',
 };
 const _windowKeys = {
   'top_level',
