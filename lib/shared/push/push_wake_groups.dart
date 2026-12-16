@@ -324,29 +324,35 @@ PushWakeGroupReach pushWakeGroupReach(
   );
 }
 
-/// Whether [event] reaches no more people than [subscription] allows: its
-/// `p` tags and every member of each mentionable group it names, each once,
-/// as the relay counts them against `p_tags_max`; a group whose metadata says
-/// it isn't mentionable now reaches nobody. [reach] is null when it couldn't
-/// be read. The people known to be reached already past the limit put the
-/// message over it. Otherwise a group whose reach is unknown (no metadata or
-/// no roster) counts as within the limit when [unknown] is true (a message
-/// the lease also matched by its `p` tags, which showed before group
-/// mentions) and as over it otherwise.
-bool pushWakeWithinReach(
+/// What a group-only match comes to once its groups' reach is read.
+enum PushWakeGroupVerdict {
+  /// It shows.
+  notify,
+
+  /// It is known not to notify: past the lease's limit, say.
+  quiet,
+
+  /// What would decide it couldn't be read, so the wake can't say.
+  unknown,
+}
+
+/// What the mention lease [subscription]'s group-only match of [event] comes
+/// to, given [reach]: its `p` tags and every member of each mentionable group
+/// it names, each once, count against the lease's `p_tags_max`, as the relay
+/// counts them; a group whose metadata says it isn't mentionable now reaches
+/// nobody. People known to be reached already past the limit make it
+/// [PushWakeGroupVerdict.quiet]; otherwise a named group whose reach wasn't
+/// read (no metadata, or no roster for a mentionable one) makes it
+/// [PushWakeGroupVerdict.unknown].
+PushWakeGroupVerdict pushWakeGroupVerdict(
   BuzzPushSubscription subscription,
   NostrEvent event,
-  PushWakeGroupReach? reach, {
-  required bool unknown,
-}) {
-  final maximum = subscription.suppress?.pTagsMax;
-  if (maximum == null) return true;
+  PushWakeGroupReach reach,
+) {
   final groups = {
     for (final tag in event.tags)
       if (tag.length >= 2 && tag[0] == 'g') tag[1],
   };
-  if (groups.isEmpty) return true;
-  if (reach == null) return unknown;
   final reached = <String>{
     for (final tag in event.tags)
       if (tag.length >= 2 && tag[0] == 'p') tag[1].toLowerCase(),
@@ -364,6 +370,9 @@ bool pushWakeWithinReach(
       }
     }
   }
-  if (reached.length > maximum) return false;
-  return !unread || unknown;
+  final maximum = subscription.suppress?.pTagsMax;
+  if (maximum != null && reached.length > maximum) {
+    return PushWakeGroupVerdict.quiet;
+  }
+  return unread ? PushWakeGroupVerdict.unknown : PushWakeGroupVerdict.notify;
 }

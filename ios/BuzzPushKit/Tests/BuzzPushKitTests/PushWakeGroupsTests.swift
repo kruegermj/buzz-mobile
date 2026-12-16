@@ -87,30 +87,27 @@ final class PushWakeGroupsTests: XCTestCase {
     let crowd = (0..<20).map { String(format: "%064x", $0 + 100) }
     let reach = PushWakeGroups.Reach(
       mentionable: ["eng", "others"], members: ["eng": [mine], "others": Set(crowd)])
-    func within(_ ids: [String], unknown: Bool = false, reach: PushWakeGroups.Reach?) -> Bool {
-      PushWakeGroups.withinReach(mention(ids), policy: lease, reach: reach, unknown: unknown)
+    func verdict(_ ids: [String], _ reach: PushWakeGroups.Reach) -> PushWakeGroups.Verdict {
+      PushWakeGroups.verdict(mention(ids), policy: lease, reach: reach)
     }
-    XCTAssertTrue(within(["eng"], reach: reach))
+    XCTAssertEqual(verdict(["eng"], reach), .notify)
     // With the viewer, 21 people.
-    XCTAssertFalse(within(["eng", "others"], reach: reach))
+    XCTAssertEqual(verdict(["eng", "others"], reach), .quiet)
     // A group whose metadata says it isn't mentionable reaches nobody; one
     // whose metadata wasn't read is unknown.
     let described = PushWakeGroups.Reach(
       described: ["eng", "others", "retired"], mentionable: ["eng", "others"],
       members: ["eng": [mine], "others": Set(crowd)])
-    XCTAssertTrue(within(["eng", "retired"], reach: described))
-    XCTAssertFalse(within(["eng", "missing"], reach: described))
-    // Known people already past the limit put it over, even with a group unread.
+    XCTAssertEqual(verdict(["eng", "retired"], described), .notify)
+    XCTAssertEqual(verdict(["eng", "missing"], described), .unknown)
+    // Known people already past the limit make it quiet, even with a group
+    // unread.
     let partial = PushWakeGroups.Reach(
       described: ["others", "eng"], mentionable: ["others", "eng"],
       members: ["others": Set(crowd + [mine])])
-    XCTAssertFalse(within(["others", "eng"], unknown: true, reach: partial))
-    // Unknown reach: within only for a message the lease matched by `p`.
-    let unread = PushWakeGroups.Reach(mentionable: ["eng"], members: [:])
-    XCTAssertFalse(within(["eng"], reach: unread))
-    XCTAssertTrue(within(["eng"], unknown: true, reach: unread))
-    XCTAssertFalse(within(["eng"], reach: nil))
-    XCTAssertTrue(within(["eng"], unknown: true, reach: nil))
+    XCTAssertEqual(verdict(["others", "eng"], partial), .quiet)
+    // A roster that wasn't read is unknown.
+    XCTAssertEqual(verdict(["eng"], PushWakeGroups.Reach(mentionable: ["eng"], members: [:])), .unknown)
   }
 
   func testGroupQueryReplacesTheViewerWithItsGroups() {

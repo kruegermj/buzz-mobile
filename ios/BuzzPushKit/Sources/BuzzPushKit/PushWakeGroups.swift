@@ -245,23 +245,29 @@ public struct PushWakeGroups: Equatable, Sendable {
       })
   }
 
-  /// Whether `event` reaches no more people than `policy` allows: its `p` tags
-  /// and every member of each mentionable group it names, each once, as the
-  /// relay counts them against `p_tags_max`; a group that isn't mentionable now
-  /// reaches nobody. `reach` is nil when it couldn't be read. A group whose
-  /// reach is unknown counts as within the limit when `unknown` is true (a
-  /// message the lease also matched by its `p` tags) and as over it otherwise.
-  public static func withinReach(
-    _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, reach: Reach?, unknown: Bool
-  ) -> Bool {
-    guard let maximum = policy.suppress?.pTagsMax else { return true }
+  /// What a group-only match comes to once its groups' reach is read.
+  public enum Verdict: Equatable, Sendable {
+    /// It shows.
+    case notify
+    /// It is known not to notify: past the lease's limit, say.
+    case quiet
+    /// What would decide it couldn't be read.
+    case unknown
+  }
+
+  /// What the mention lease `policy`'s group-only match of `event` comes to,
+  /// given `reach`: its `p` tags and every member of each mentionable group it
+  /// names, each once, count against `p_tags_max`, as the relay counts them; a
+  /// group that isn't mentionable now reaches nobody. People known to be
+  /// reached already past the limit make it `quiet`; otherwise a named group
+  /// whose reach wasn't read makes it `unknown`. A port of
+  /// `pushWakeGroupVerdict`.
+  public static func verdict(
+    _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, reach: Reach
+  ) -> Verdict {
     let groups = Set(event.tags.filter { $0.count >= 2 && $0[0] == "g" }.map { $0[1] })
-    guard !groups.isEmpty else { return true }
-    guard let reach else { return unknown }
     var reached = Set(
       event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
-    // People known to be reached already past the limit put it over; otherwise
-    // a group whose reach is unknown (no metadata or no roster) is `unknown`.
     var unread = false
     for id in groups {
       if !reach.described.contains(id) {
@@ -270,7 +276,7 @@ public struct PushWakeGroups: Equatable, Sendable {
         if let members = reach.members[id] { reached.formUnion(members) } else { unread = true }
       }
     }
-    if reached.count > maximum { return false }
-    return !unread || unknown
+    if let maximum = policy.suppress?.pTagsMax, reached.count > maximum { return .quiet }
+    return unread ? .unknown : .notify
   }
 }

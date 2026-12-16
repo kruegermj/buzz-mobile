@@ -132,16 +132,22 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     try assertGroupOnlyMention(.readable)
   }
 
-  /// A group read that fails, including one past the size limit, keeps the
-  /// direct mention the first read found and withholds the group-only one.
+  /// A group read that fails, including one past the size limit, one the
+  /// relay refuses (it accepts only the ordinary query) and a busy roster read,
+  /// leaves the direct mention the ordinary read found exactly as it was and
+  /// withholds the group-only one.
   func testGroupOnlyMentionWithAFailedGroupReadIsWithheld() throws {
-    for failure in [GroupRead.unreadableRoster, .oversizedRoster, .oversizedGroupMessages] {
+    for failure in [
+      GroupRead.unreadableRoster, .oversizedRoster, .oversizedGroupMessages, .refused, .busyRoster,
+    ] {
       URLProtocolStub.reset()
       try assertGroupOnlyMention(failure)
     }
   }
 
-  private enum GroupRead { case readable, unreadableRoster, oversizedRoster, oversizedGroupMessages }
+  private enum GroupRead {
+    case readable, unreadableRoster, oversizedRoster, oversizedGroupMessages, refused, busyRoster
+  }
 
   private func assertGroupOnlyMention(_ groupRead: GroupRead) throws {
     let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
@@ -175,15 +181,24 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
       lock.unlock()
       let events: [VerifiedNostrEvent]
       var oversized = false
-      if body.contains("39002") {
-        // The reach read asks for the named groups' metadata and rosters.
-        events = groupRead == .unreadableRoster ? [metadata] : [metadata, roster]
-        oversized = groupRead == .oversizedRoster
-      } else if body.contains("#g") {
-        events = [metadata, mention]
-        oversized = groupRead == .oversizedGroupMessages
+      if Self.asksAboutGroups(body) {
+        if groupRead == .refused { return Self.response(request, status: 400, data: Data()) }
+        if body.contains("39002") {
+          if groupRead == .busyRoster { return Self.response(request, status: 503, data: Data()) }
+          // The reach read asks for the named groups' metadata and rosters.
+          events = groupRead == .unreadableRoster ? [metadata] : [metadata, roster]
+          oversized = groupRead == .oversizedRoster
+        } else if body.contains("#g") {
+          events = [metadata, mention]
+          oversized = groupRead == .oversizedGroupMessages
+        } else {
+          events = [joined, forged]
+        }
+      } else if body.contains("#p") {
+        // The ordinary read.
+        events = [direct]
       } else {
-        events = [joined, forged, direct]
+        events = []
       }
       // Valid JSON, but past the limit, so it would decode if read in full.
       var data =
@@ -202,18 +217,43 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
           suppress: PushLeaseSuppression(pTagsMax: 20))
       ],
       notificationSessionID: "test-session")
-    let result = resolve(makeResolver(communitiesData: try snapshotData([community])))
+    let snapshot = try snapshotData([community])
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    let scope = try XCTUnwrap(BuzzNotificationCacheScope(community: community))
+    let now = Date(timeIntervalSince1970: TimeInterval(Self.now))
+    // A fresh cache instance per push models a fresh extension process.
+    func push() -> String? {
+      resolve(makeResolver(communitiesData: snapshot,
+        cacheOverride: BuzzNotificationCache(directory: root, now: { now }, isCurrent: { $0 == scope }),
+        now: now))?.body
+    }
+    func groupReads() -> [String] {
+      lock.lock()
+      defer { lock.unlock() }
+      return bodies.filter(Self.asksAboutGroups)
+    }
 
+    // What the ordinary read found shows first, and no group state is read
+    // for it, whatever the group reads would do.
+    XCTAssertEqual(push(), "direct ping", "\(groupRead)")
+    XCTAssertEqual(groupReads(), [], "\(groupRead)")
+
+    // The next push finds nothing new there, so it looks for group mentions.
+    let second = push()
     guard groupRead == .readable else {
       // A group-only mention whose reach can't be counted doesn't show.
-      XCTAssertEqual(result?.body, "direct ping", "\(groupRead)")
+      XCTAssertNil(second, "\(groupRead)")
       return
     }
-    XCTAssertEqual(result?.body, "@eng ship it")
-    lock.lock()
-    defer { lock.unlock() }
-    XCTAssertTrue(bodies.contains { $0.contains("#g") && $0.contains(groupID) })
-    XCTAssertFalse(bodies.contains { $0.contains("323e4567") && $0.contains("#g") })
+    XCTAssertEqual(second, "@eng ship it")
+    XCTAssertTrue(groupReads().contains { $0.contains("#g") && $0.contains(groupID) })
+    XCTAssertFalse(groupReads().contains { $0.contains("323e4567") && $0.contains("#g") })
+  }
+
+  /// Whether a request body asks about groups rather than messages to the user.
+  static func asksAboutGroups(_ body: String) -> Bool {
+    body.contains("44100") || body.contains("#g") || body.contains("\"#t\"")
   }
 
   /// Without the relay's key, or on a relay that doesn't advertise group

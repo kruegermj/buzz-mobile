@@ -527,76 +527,42 @@ Future<void> _resolveCommunity(
   // A read that fails or hasn't finished means no key, so the channel title
   // falls back and the sender names don't depend on it.
   String? relayKey;
+  var relayKeyKnown = relayMetadataKey == null;
   final relayKeyRead = relayMetadataKey == null
       ? Future<void>.value()
       : Future.sync(() => relayMetadataKey(community)).then<void>(
-          (key) => relayKey = key?.toLowerCase(),
-          onError: (Object _) {},
+          (key) {
+            relayKey = key?.toLowerCase();
+            relayKeyKnown = true;
+          },
+          onError: (Object _) {
+            relayKeyKnown = true;
+          },
         );
-  // Group state routes a message only when the relay signed it, so groups
-  // are used only once the relay's key is known: the group steps wait for it
-  // briefly, and without it the wake reads as it did before group mentions.
-  var keyWaited = false;
-  Future<PushWakeGroupAuthority?> groupAuthority() async {
-    // Waits once per wake: a key that didn't arrive in time isn't waited for
-    // again.
-    if (relayKey == null && !keyWaited) {
-      keyWaited = true;
-      await relayKeyRead.timeout(const Duration(seconds: 2), onTimeout: () {});
-    }
-    final key = relayKey;
-    return key == null
-        ? null
-        : PushWakeGroupAuthority(key, _hasValidIdAndSignature);
-  }
 
-  // What the fetch reads: each subscription's own filter and, once the
-  // viewer's groups are known, each mention lease's filter over those groups
-  // (`#g`), which a group mention carries in place of the viewer's `p` tag.
-  // The groups are read in steps inside the first pages' requests (see
-  // [PushWakeGroups]), only when a mention lease exists; a read too big to
-  // take drops the group reads rather than failing the page.
-  var groups = PushWakeGroups.none;
-  // Only a relay that advertises group mentions is asked about groups.
-  final groupMentions =
-      subscriptions.any(
-        (subscription) => pushWakeIsMentionLease(subscription, mine),
-      ) &&
-      relayGroupMentions != null &&
-      await Future.sync(
-        () => relayGroupMentions(community),
-      ).catchError((Object _) => false);
-  var readGroupNotices = groupMentions;
-  var readGroupMetadata = false;
-  final sources =
-      <({Map<String, dynamic> query, bool Function(NostrEvent) matches})>[
-        for (final subscription in subscriptions)
-          (
-            query: subscription.filter.toJson(),
-            matches: (event) => pushFilterMatches(subscription.filter, event),
-          ),
-      ];
-
-  // Reads every subscription's messages since [since], newest first, a page
-  // at a time. A relay answers a filter's newest `limit` events, so when
-  // messages that can't notify (already shown, muted, or my own) fill a page,
-  // an eligible one may sit behind them: a subscription whose page came back
-  // full is read again below the oldest event it returned.
-  Future<({List<NostrEvent> events, bool complete})> fetchMessages() async {
+  // Reads [sources]' messages since [since], newest first, a page at a time.
+  // A relay answers a filter's newest `limit` events, so when messages that
+  // can't notify (already shown, muted, or my own) fill a page, an eligible
+  // one may sit behind them: a source whose page came back full is read again
+  // below the oldest event it returned. [firstPage] filters ride the first
+  // page only, and [timeout] bounds each request. A later page that fails
+  // leaves the read unfinished, and [busy] says the relay was busy (503).
+  Future<({List<NostrEvent> events, bool complete, bool busy})> fetchMessages(
+    List<_Source> sources, {
+    List<Map<String, dynamic>> firstPage = const [],
+    required Duration Function() timeout,
+  }) async {
     final found = <String, NostrEvent>{};
-    // The newest second each subscription still has to read, once a page of
-    // it has filled. Subscriptions that came back short are done.
+    // The newest second each source still has to read, once a page of it has
+    // filled. Sources that came back short are done.
     final until = <int, int?>{for (var i = 0; i < sources.length; i++) i: null};
     var limit = pushWakeMessagePageSize;
     var pages = 0;
     var complete = true;
-    while (until.isNotEmpty || readGroupMetadata) {
+    while (until.isNotEmpty) {
       if (pages == pushWakeMaxMessagePages) {
-        return (events: found.values.toList(), complete: false);
+        return (events: found.values.toList(), complete: false, busy: false);
       }
-      final asked = until.keys.toSet();
-      final notices = readGroupNotices && pages == 0;
-      final metadata = readGroupMetadata;
       final List<NostrEvent> page;
       try {
         page = await query([
@@ -610,18 +576,10 @@ Future<void> _resolveCommunity(
               // replica may not have yet.
               'consistency': 'strong',
             },
-          if (notices) pushWakeGroupNoticeFilter(mine),
-          if (metadata) pushWakeGroupMetadataFilter(groups),
-        ], timeout: timeouts.request);
+          if (pages == 0) ...firstPage,
+        ], timeout: timeout());
       } on Object catch (error) {
-        // Group reads never cost the messages: a page that fails with them,
-        // too big to take or otherwise, is asked for again without them.
-        // A timeout isn't asked again, so it costs no more time than before.
-        if ((notices || metadata) && error is! TimeoutException) {
-          readGroupNotices = false;
-          readGroupMetadata = false;
-          continue;
-        }
+        // A page too big to take is asked for again with half the events.
         if (error is RelayResponseTooLarge && limit > 1) {
           limit ~/= 2;
           continue;
@@ -630,52 +588,21 @@ Future<void> _resolveCommunity(
         // leaves it unfinished, and the newest messages it did read still
         // show.
         if (pages == 0) rethrow;
-        return (events: found.values.toList(), complete: false);
-      }
-      if (metadata) {
-        final authority = await groupAuthority();
-        groups = authority == null
-            ? PushWakeGroups.none
-            : groups.withMetadata(page, authority);
-        readGroupMetadata = false;
-      }
-      if (notices) {
-        // Waits for the relay's key only when there are notices to judge.
-        final any = page.any(
-          (event) =>
-              event.kind == EventKind.memberAddedNotification ||
-              event.kind == EventKind.memberRemovedNotification,
+        return (
+          events: found.values.toList(),
+          complete: false,
+          busy: error is RelayException && error.statusCode == 503,
         );
-        final authority = any ? await groupAuthority() : null;
-        groups = authority == null
-            ? PushWakeGroups.none
-            : pushWakeGroupsFromNotices(page, authority);
-        // The next page reads which of them are mentionable, and each mention
-        // lease's messages that name them.
-        readGroupMetadata = groups.hasCandidates;
-        if (groups.hasCandidates) {
-          for (final subscription in subscriptions) {
-            if (!pushWakeIsMentionLease(subscription, mine)) continue;
-            until[sources.length] = null;
-            sources.add((
-              query: pushWakeGroupQuery(subscription, groups),
-              matches: (event) =>
-                  pushWakeGroupQueryMatches(subscription, event, groups),
-            ));
-          }
-        }
       }
       pages++;
       for (final event in page) {
         found[event.id] = event;
       }
-      // Only the sources this page asked for: one added just now is read
-      // from the next page on.
-      for (final i in until.keys.where(asked.contains).toList()) {
-        // A subscription's page is what the relay answered for its filter:
-        // the events at or below its `until` that match it. Events another
-        // filter brought back can match it too (a DM that mentions me), but
-        // they say nothing about where its own page ended.
+      for (final i in until.keys.toList()) {
+        // A source's page is what the relay answered for its filter: the
+        // events at or below its `until` that match it. Events another filter
+        // brought back can match it too (a DM that mentions me), but they say
+        // nothing about where its own page ended.
         final latest = until[i];
         final matches = sources[i].matches;
         final times = {
@@ -691,7 +618,7 @@ Future<void> _resolveCommunity(
         // second this one reached, and events found twice are kept once.
         final next = times[limit - 1];
         // A whole page inside one second: the next would repeat it, so the
-        // subscription stops here, unfinished.
+        // source stops here, unfinished.
         if (next == latest) {
           until.remove(i);
           complete = false;
@@ -700,83 +627,136 @@ Future<void> _resolveCommunity(
         until[i] = next;
       }
     }
-    return (events: found.values.toList(), complete: complete);
+    return (events: found.values.toList(), complete: complete, busy: false);
   }
 
-  final fetch = await fetchMessages();
-  final candidates =
-      <({NostrEvent event, List<BuzzPushSubscription> matching})>[];
-  for (final event in fetch.events) {
-    if (event.pubkey.toLowerCase() == mine) continue;
-    final matching = [
+  final fetch = await fetchMessages([
+    for (final subscription in subscriptions)
+      (
+        query: subscription.filter.toJson(),
+        matches: (event) => pushFilterMatches(subscription.filter, event),
+      ),
+  ], timeout: () => timeouts.request);
+  final selected = _select(
+    fetch.events,
+    mine: mine,
+    matching: (event) => [
       for (final subscription in subscriptions)
-        if (pushSubscriptionMatches(subscription, event) ||
-            (pushWakeIsMentionLease(subscription, mine) &&
-                pushWakeGroupMatches(subscription, event, groups)))
-          subscription,
+        if (pushSubscriptionMatches(subscription, event)) subscription,
+    ],
+  );
+
+  // Group mentions (see [PushWakeGroups]) are looked for only once the
+  // ordinary filters found nothing to show, and only on a relay that offers
+  // them, so they never delay or cost what those filters find. They have
+  // their own deadline, which leaves the names lookup its time, and their own
+  // requests. A read that fails leaves the community unfinished, so the
+  // caller keeps its generic notification (a busy relay's silently).
+  Future<({List<NostrEvent> events, bool complete, bool busy})>
+  findGroupMentions() async {
+    const nothing = (events: <NostrEvent>[], complete: true, busy: false);
+    final leases = [
+      for (final subscription in subscriptions)
+        if (pushWakeIsMentionLease(subscription, mine)) subscription,
     ];
-    // Verify last, so events this wake discards cost no signature check.
-    if (matching.isEmpty ||
-        event.channelId == null ||
-        !_hasValidIdAndSignature(event)) {
-      continue;
+    if (leases.isEmpty || relayGroupMentions == null) return nothing;
+    Duration left() {
+      final time = run.remaining(timeouts) - timeouts.metadata;
+      return time.isNegative ? Duration.zero : time;
     }
-    candidates.add((event: event, matching: matching));
-  }
-  // A message that names groups reaches the members of those that are
-  // mentionable now, and a lease's `p_tags_max` counts them all, as the relay
-  // does: their metadata and rosters are read once, for just those groups.
-  PushWakeGroupReach? reach;
-  final named = pushWakeMentionedGroups([
-    for (final candidate in candidates)
-      if (candidate.matching.any((s) => s.suppress?.pTagsMax != null))
-        candidate.event,
-  ]);
-  if (groupMentions && named.isNotEmpty && !run.expired(timeouts)) {
+
+    Duration requestTime() =>
+        left() < timeouts.request ? left() : timeouts.request;
+    Future<List<NostrEvent>> groupQuery(List<Map<String, dynamic>> filters) {
+      final time = requestTime();
+      if (time == Duration.zero) {
+        throw TimeoutException('No time left for group mentions');
+      }
+      return query(filters, timeout: time);
+    }
+
     try {
-      final authority = await groupAuthority();
-      if (authority != null) {
-        reach = pushWakeGroupReach(
-          await query(
-            pushWakeGroupReachFilters(named),
-            timeout: timeouts.request,
-          ),
-          authority,
+      final offered = await Future.sync(
+        () => relayGroupMentions(community),
+      ).timeout(left());
+      if (!offered) return nothing;
+      // Group state routes a message only when the relay signed it.
+      if (!relayKeyKnown) await relayKeyRead.timeout(left());
+      final key = relayKey;
+      // A relay that publishes no key has no group state to trust.
+      if (key == null) return nothing;
+      final authority = PushWakeGroupAuthority(key, _hasValidIdAndSignature);
+      var groups = pushWakeGroupsFromNotices(
+        await groupQuery([pushWakeGroupNoticeFilter(mine)]),
+        authority,
+      );
+      if (!groups.hasCandidates) return nothing;
+      final joined = groups;
+      final fetched = await fetchMessages(
+        [
+          for (final lease in leases)
+            (
+              query: pushWakeGroupQuery(lease, joined),
+              matches: (event) =>
+                  pushWakeGroupQueryMatches(lease, event, joined),
+            ),
+        ],
+        // Which of the groups are mentionable now.
+        firstPage: [pushWakeGroupMetadataFilter(joined)],
+        timeout: requestTime,
+      );
+      groups = joined.withMetadata(fetched.events, authority);
+      final candidates =
+          <({NostrEvent event, List<BuzzPushSubscription> leases})>[];
+      for (final event in fetched.events) {
+        if (event.pubkey.toLowerCase() == mine || event.channelId == null) {
+          continue;
+        }
+        final matching = [
+          for (final lease in leases)
+            if (pushWakeGroupMatches(lease, event, groups)) lease,
+        ];
+        if (matching.isEmpty || !_hasValidIdAndSignature(event)) continue;
+        candidates.add((event: event, leases: matching));
+      }
+      if (candidates.isEmpty) {
+        return (
+          events: <NostrEvent>[],
+          complete: fetched.complete,
+          busy: fetched.busy,
         );
       }
-    } on Object {
-      // Unread: see [pushWakeWithinReach].
+      // Who each message reaches, from the named groups' newest metadata and
+      // rosters, read once.
+      final reach = pushWakeGroupReach(
+        await groupQuery(
+          pushWakeGroupReachFilters(
+            pushWakeMentionedGroups([for (final c in candidates) c.event]),
+          ),
+        ),
+        authority,
+      );
+      final found = <NostrEvent>[];
+      var complete = fetched.complete;
+      for (final (:event, :leases) in candidates) {
+        final verdicts = {
+          for (final lease in leases) pushWakeGroupVerdict(lease, event, reach),
+        };
+        if (verdicts.contains(PushWakeGroupVerdict.notify)) {
+          found.add(event);
+        } else if (verdicts.contains(PushWakeGroupVerdict.unknown)) {
+          complete = false;
+        }
+      }
+      return (events: found, complete: complete, busy: fetched.busy);
+    } on Object catch (error) {
+      return (
+        events: <NostrEvent>[],
+        complete: false,
+        busy: error is RelayException && error.statusCode == 503,
+      );
     }
   }
-  final selected = <({NostrEvent event, PushWakeCategory category})>[];
-  for (final (:event, :matching) in candidates) {
-    final within = [
-      for (final subscription in matching)
-        if (pushWakeWithinReach(
-          subscription,
-          event,
-          reach,
-          unknown: pushSubscriptionMatches(subscription, event),
-        ))
-          subscription,
-    ];
-    if (within.isEmpty) continue;
-    selected.add((
-      event: event,
-      category: within.any((s) => s.filter.hTags != null)
-          ? PushWakeCategory.directMessage
-          : PushWakeCategory.mention,
-    ));
-  }
-  // Claim oldest first. Each claim can advance the store's watermark, and a
-  // claim below the watermark's reorder window is rejected, so claiming a
-  // newer message first would reject older unshown ones fetched in the same
-  // wake.
-  selected.sort(
-    (a, b) => a.event.createdAt != b.event.createdAt
-        ? a.event.createdAt.compareTo(b.event.createdAt)
-        : a.event.id.compareTo(b.event.id),
-  );
 
   if (run.closed) return;
   final work = () async {
@@ -785,62 +765,80 @@ Future<void> _resolveCommunity(
     // wakes see messages they have already shown.
     final claimed = run.claimed[community.id] = <PushWakeNotification>[];
     final senders = <String, String>{};
-    var complete = fetch.complete;
-    for (final (:event, :category) in selected) {
-      // Stop at the deadline. Messages not yet claimed stay unclaimed, so the
-      // next wake gets them, and the ones already claimed are still returned.
-      if (run.expired(timeouts)) {
-        complete = false;
-        break;
-      }
-      final createdAt = DateTime.fromMillisecondsSinceEpoch(
-        event.createdAt * 1000,
-        isUtc: true,
-      );
-      // A claim that fails (storage full, say) ends this community's run.
-      // The messages claimed before it are returned, since they are already
-      // recorded as shown, and the community is reported as incomplete.
-      final bool won;
-      run.claiming[community.id] = event;
-      try {
-        won = await store.claim(community.id, event.id, createdAt);
-      } on Object {
-        complete = false;
-        break;
-      } finally {
-        // Nothing awaits between here and adding the message to `claimed`,
-        // so a claim the wake has stopped waiting for is still counted.
-        run.claiming.remove(community.id);
-      }
-      if (!won) continue;
-      final body = notificationBody(event.content);
-      // A message with no text (only markup) has nothing to show, but it is
-      // recorded so it is not looked at again.
-      if (body.isEmpty) continue;
-      final channelId = event.channelId!;
-      final sender = senders[event.id] = event.pubkey.toLowerCase();
-      claimed.add(
-        PushWakeNotification(
-          eventId: event.id,
-          // Set now, so a wake cut short before naming still keys the sender.
-          sender: sender,
-          createdAt: createdAt,
-          title: shortPubkey(event.pubkey),
-          body: body,
-          conversationId: '${community.id}:$channelId',
-          category: category,
-          target: PushWakeTarget(
-            communityId: community.id,
-            channelId: channelId,
+    // Claims [messages] oldest first, and says whether it got through them.
+    Future<bool> claimAll(
+      List<({NostrEvent event, PushWakeCategory category})> messages,
+    ) async {
+      for (final (:event, :category) in messages) {
+        // Stop at the deadline. Messages not yet claimed stay unclaimed, so
+        // the next wake gets them, and the ones already claimed are still
+        // returned.
+        if (run.expired(timeouts)) return false;
+        final createdAt = DateTime.fromMillisecondsSinceEpoch(
+          event.createdAt * 1000,
+          isUtc: true,
+        );
+        // A claim that fails (storage full, say) ends this community's run.
+        // The messages claimed before it are returned, since they are already
+        // recorded as shown, and the community is reported as incomplete.
+        final bool won;
+        run.claiming[community.id] = event;
+        try {
+          won = await store.claim(community.id, event.id, createdAt);
+        } on Object {
+          return false;
+        } finally {
+          // Nothing awaits between here and adding the message to `claimed`,
+          // so a claim the wake has stopped waiting for is still counted.
+          run.claiming.remove(community.id);
+        }
+        if (!won) continue;
+        final body = notificationBody(event.content);
+        // A message with no text (only markup) has nothing to show, but it is
+        // recorded so it is not looked at again.
+        if (body.isEmpty) continue;
+        final channelId = event.channelId!;
+        final sender = senders[event.id] = event.pubkey.toLowerCase();
+        claimed.add(
+          PushWakeNotification(
             eventId: event.id,
-            // A reply opens its direct parent's thread, as the in-app inbox
-            // does, and a broadcast reply is a top-level message.
-            threadRootId: isBroadcastReply(event.tags)
-                ? null
-                : event.threadReference.parentId,
+            // Set now, so a wake cut short before naming still keys the
+            // sender.
+            sender: sender,
+            createdAt: createdAt,
+            title: shortPubkey(event.pubkey),
+            body: body,
+            conversationId: '${community.id}:$channelId',
+            category: category,
+            target: PushWakeTarget(
+              communityId: community.id,
+              channelId: channelId,
+              eventId: event.id,
+              // A reply opens its direct parent's thread, as the in-app inbox
+              // does, and a broadcast reply is a top-level message.
+              threadRootId: isBroadcastReply(event.tags)
+                  ? null
+                  : event.threadReference.parentId,
+            ),
           ),
-        ),
-      );
+        );
+      }
+      return true;
+    }
+
+    var complete = await claimAll(selected) && fetch.complete;
+    if (claimed.isEmpty && !run.expired(timeouts)) {
+      final groups = await findGroupMentions();
+      if (groups.busy) run.relayBusy = true;
+      complete =
+          await claimAll(
+            _oldestFirst([
+              for (final event in groups.events)
+                (event: event, category: PushWakeCategory.mention),
+            ]),
+          ) &&
+          complete &&
+          groups.complete;
     }
     // Names are presentation, and only the messages that will show need
     // them. A failed or slow lookup leaves a short key as the title instead of
@@ -951,6 +949,52 @@ Future<void> _resolveCommunity(
   run.claims.add(work.then((_) {}, onError: (Object _) {}));
   await work;
 }
+
+typedef _Source = ({
+  Map<String, dynamic> query,
+  bool Function(NostrEvent event) matches,
+});
+
+typedef _Selected = List<({NostrEvent event, PushWakeCategory category})>;
+
+/// The messages in [events] from others that [matching] subscriptions select,
+/// with valid signatures, each in a direct-message category when a DM lease
+/// selects it, oldest first.
+_Selected _select(
+  Iterable<NostrEvent> events, {
+  required String mine,
+  required List<BuzzPushSubscription> Function(NostrEvent event) matching,
+}) {
+  final selected = <({NostrEvent event, PushWakeCategory category})>[];
+  for (final event in events) {
+    if (event.pubkey.toLowerCase() == mine) continue;
+    final selecting = matching(event);
+    // Verify last, so events this wake discards cost no signature check.
+    if (selecting.isEmpty ||
+        event.channelId == null ||
+        !_hasValidIdAndSignature(event)) {
+      continue;
+    }
+    selected.add((
+      event: event,
+      category: selecting.any((s) => s.filter.hTags != null)
+          ? PushWakeCategory.directMessage
+          : PushWakeCategory.mention,
+    ));
+  }
+  return _oldestFirst(selected);
+}
+
+/// [messages] oldest first, the order they are claimed in. Each claim can
+/// advance the store's watermark, and a claim below the watermark's reorder
+/// window is rejected, so claiming a newer message first would reject older
+/// unshown ones fetched in the same wake.
+_Selected _oldestFirst(_Selected messages) => messages
+  ..sort(
+    (a, b) => a.event.createdAt != b.event.createdAt
+        ? a.event.createdAt.compareTo(b.event.createdAt)
+        : a.event.id.compareTo(b.event.id),
+  );
 
 bool _hasValidIdAndSignature(NostrEvent event) {
   try {

@@ -124,28 +124,54 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     let group = DispatchGroup()
     let lock = NSLock()
     var candidates: [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)] = []
+    var read: [(PushLeaseCommunity, BuzzRelayAssertion?)] = []
     for community in communities {
       group.enter()
-      query(community) { messages, assertion in
+      query(community) { messages, assertion, answered in
         lock.lock()
         candidates += messages.map { ($0, community, assertion) }
+        if answered { read.append((community, assertion)) }
         lock.unlock()
         group.leave()
       }
     }
     group.notify(queue: .global(qos: .userInitiated)) {
-      let newestFirst = candidates.sorted {
-        $0.0.createdAt == $1.0.createdAt ? $0.0.id < $1.0.id : $0.0.createdAt > $1.0.createdAt
-      }
-      guard let newest = self.firstUnpresented(newestFirst, communities: communities) else {
-        completion(nil)
+      // What the ordinary filters found comes first, so group mentions never
+      // delay or cost it.
+      if let newest = self.firstUnpresented(Self.newestFirst(candidates), communities: communities)
+      {
+        self.present(newest, completion: completion)
         return
       }
-      self.assertionLock.lock()
-      self.resolvedAssertion = newest.2
-      self.assertionLock.unlock()
-      self.resolvePresentation(event: newest.0, community: newest.1, completion: completion)
+      // Nothing of theirs shows, so look for group mentions on the relays that
+      // answered and offer them.
+      self.groupMentions(read) { found in
+        guard let newest = self.firstUnpresented(Self.newestFirst(found), communities: communities)
+        else {
+          completion(nil)
+          return
+        }
+        self.present(newest, completion: completion)
+      }
     }
+  }
+
+  private static func newestFirst(
+    _ candidates: [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)]
+  ) -> [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)] {
+    candidates.sorted {
+      $0.0.createdAt == $1.0.createdAt ? $0.0.id < $1.0.id : $0.0.createdAt > $1.0.createdAt
+    }
+  }
+
+  private func present(
+    _ newest: (VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?),
+    completion: @escaping (BuzzPushResolution?) -> Void
+  ) {
+    assertionLock.lock()
+    resolvedAssertion = newest.2
+    assertionLock.unlock()
+    resolvePresentation(event: newest.0, community: newest.1, completion: completion)
   }
 
   /// The push doesn't say which event it is for, so take the newest message not yet
@@ -193,37 +219,23 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     return key
   }
 
+  /// Reads `community`'s ordinary filters (each lease's, ten events each) and
+  /// answers with the messages they select, the assertion used, and whether
+  /// the relay answered.
   private func query(
     _ community: PushLeaseCommunity,
-    completion: @escaping ([VerifiedNostrEvent], BuzzRelayAssertion?) -> Void
+    completion: @escaping ([VerifiedNostrEvent], BuzzRelayAssertion?, Bool) -> Void
   ) {
     guard let privateKey = accountPrivateKey(for: community),
-      let mine = community.pubkey?.lowercased(), !mine.isEmpty
-    else {
-      completion([], nil)
-      return
-    }
-    // A mention lease could have been woken by a group mention, which tags the
-    // viewer's group (`g`) instead of the viewer: the first request also reads
-    // the viewer's group notices (see PushWakeGroups). Only a relay that
-    // advertises group mentions is asked, and group state counts only when the
-    // relay signed it, so without both there are no groups.
-    let authority =
-      community.relayMentionableGroups == true
-      ? community.relayMetadataPubkey.map { PushWakeGroupAuthority(key: $0) } : nil
-    let readsGroups =
-      authority != nil
-      && community.policies.contains { PushWakeGroups.isMentionLease($0, mine: mine) }
-    guard
+      community.pubkey?.isEmpty == false,
       !community.policies.isEmpty,
       let relayURL = community.relayURL,
       let url = URL(string: "/query", relativeTo: relayURL),
       let body = try? JSONSerialization.data(
         withJSONObject: community.policies.map { $0.filter.queryFilter(since: nil, limit: 10) }
-          + (readsGroups ? [PushWakeGroups.noticeFilter(mine: mine)] : [])
       )
     else {
-      completion([], nil)
+      completion([], nil, false)
       return
     }
     withFederatedIdentity(relayURL: relayURL, privateKey: privateKey) {
@@ -244,81 +256,122 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
     } completion: { result, assertion in
       guard let events = self.decode(result, community: community, assertion: assertion)
       else {
-        completion([], assertion)
+        completion([], assertion, false)
         return
       }
-      // Each later read is short and not retried, so the messages already
-      // found still show inside the extension's time.
-      func read(_ filters: [[String: Any]], then: @escaping ([VerifiedNostrEvent]?) -> Void) {
-        guard let groupBody = try? JSONSerialization.data(withJSONObject: filters) else {
-          then(nil)
-          return
-        }
-        self.send(
-          url: url, body: groupBody, privateKey: privateKey,
-          federatedIdentity: assertion?.header, session: self.session, timeout: 4, canRetry: nil
-        ) { result in
-          then(self.decode(result, community: community, assertion: assertion))
-        }
+      completion(
+        Self.messages(
+          events: events.filter { event in
+            event.hasValidIDAndSignature()
+              && community.policies.contains { PushLeaseMatcher.matches(event: event, policy: $0) }
+          },
+          community: community
+        ), assertion, true)
+    }
+  }
+
+  /// Longest the group mention reads may take, from the first. Each read is
+  /// also short and not retried.
+  static let groupReadSeconds: TimeInterval = 8
+  static let groupRequestSeconds: TimeInterval = 4
+
+  /// The group mentions (see PushWakeGroups) of each community in `read`
+  /// whose relay offers them and publishes its key, read in their own
+  /// requests, all at once, under one deadline. A community whose reads fail
+  /// or run out of time has none.
+  private func groupMentions(
+    _ read: [(PushLeaseCommunity, BuzzRelayAssertion?)],
+    completion: @escaping ([(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)]) -> Void
+  ) {
+    let deadline = DispatchTime.now() + Self.groupReadSeconds
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var found: [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)] = []
+    for (community, assertion) in read {
+      group.enter()
+      groupMentions(community, assertion: assertion, deadline: deadline) { events in
+        lock.lock()
+        found += events.map { ($0, community, assertion) }
+        lock.unlock()
+        group.leave()
       }
-      func finish(_ found: [VerifiedNostrEvent], _ groups: PushWakeGroups) {
-        let candidates = found.filter { event in
-          event.hasValidIDAndSignature()
-            && community.policies.contains { policy in
-              PushLeaseMatcher.matches(event: event, policy: policy)
-                || (PushWakeGroups.isMentionLease(policy, mine: mine)
-                  && groups.matches(event: event, policy: policy))
-            }
-        }
-        func select(_ reach: PushWakeGroups.Reach?) {
-          completion(
-            Self.messages(
-              events: candidates.filter { event in
-                community.policies.contains { policy in
-                  let byP = PushLeaseMatcher.matches(event: event, policy: policy)
-                  return
-                    (byP
-                    || (PushWakeGroups.isMentionLease(policy, mine: mine)
-                      && groups.matches(event: event, policy: policy)))
-                    && PushWakeGroups.withinReach(
-                      event, policy: policy, reach: reach, unknown: byP)
-                }
-              },
-              community: community
-            ), assertion)
-        }
-        // A message that names groups reaches the members of those that are
-        // mentionable now, and a lease's `p_tags_max` counts them all, as the
-        // relay does: their metadata and rosters are read once, for just those
-        // groups.
-        let named = PushWakeGroups.mentionedGroups(candidates)
-        guard !named.isEmpty, let authority,
-          community.policies.contains(where: { $0.suppress != nil })
-        else {
-          select(nil)
-          return
-        }
-        read(PushWakeGroups.reachFilters(named)) { events in
-          select(events.map { PushWakeGroups.reach($0, authority: authority) })
-        }
+    }
+    group.notify(queue: .global(qos: .userInitiated)) { completion(found) }
+  }
+
+  private func groupMentions(
+    _ community: PushLeaseCommunity, assertion: BuzzRelayAssertion?, deadline: DispatchTime,
+    completion: @escaping ([VerifiedNostrEvent]) -> Void
+  ) {
+    guard community.relayMentionableGroups == true,
+      let key = community.relayMetadataPubkey,
+      let mine = community.pubkey?.lowercased(), !mine.isEmpty,
+      let privateKey = matchingPrivateKey(for: community),
+      let relayURL = community.relayURL,
+      let url = URL(string: "/query", relativeTo: relayURL)
+    else {
+      completion([])
+      return
+    }
+    let leases = community.policies.filter { PushWakeGroups.isMentionLease($0, mine: mine) }
+    guard !leases.isEmpty else {
+      completion([])
+      return
+    }
+    // Group state counts only when the relay signed it.
+    let authority = PushWakeGroupAuthority(key: key)
+    func read(_ filters: [[String: Any]], then: @escaping ([VerifiedNostrEvent]?) -> Void) {
+      let left = Double(deadline.uptimeNanoseconds) / 1e9
+        - Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+      guard left > 0.1, let body = try? JSONSerialization.data(withJSONObject: filters) else {
+        then(nil)
+        return
       }
-      let joined = authority.map { PushWakeGroups(notices: events, authority: $0) } ?? .none
+      send(
+        url: url, body: body, privateKey: privateKey, federatedIdentity: assertion?.header,
+        session: session, timeout: min(Self.groupRequestSeconds, left), canRetry: nil
+      ) { result in
+        then(self.decode(result, community: community, assertion: assertion))
+      }
+    }
+    // The viewer's groups, from its join and leave notices.
+    read([PushWakeGroups.noticeFilter(mine: mine)]) { notices in
+      let joined = notices.map { PushWakeGroups(notices: $0, authority: authority) } ?? .none
       guard joined.hasCandidates else {
-        finish(events, .none)
+        completion([])
         return
       }
-      // Which of the viewer's groups are mentionable, and each mention lease's
-      // messages that name them. A read that fails still shows what the first
-      // one found.
-      let groupQueries = community.policies
-        .filter { PushWakeGroups.isMentionLease($0, mine: mine) }
-        .map { joined.query(for: $0, limit: 50) }
-      read([joined.metadataFilter] + groupQueries) { more in
+      // Which are mentionable, and each mention lease's messages naming them.
+      read([joined.metadataFilter] + leases.map { joined.query(for: $0, limit: 50) }) { more in
         guard let more else {
-          finish(events, .none)
+          completion([])
           return
         }
-        finish(events + more, authority.map { joined.withMetadata(more, authority: $0) } ?? .none)
+        let groups = joined.withMetadata(more, authority: authority)
+        let candidates = Self.messages(
+          events: more.filter { event in
+            leases.contains { groups.matches(event: event, policy: $0) }
+          }, community: community
+        ).filter { $0.hasValidIDAndSignature() }
+        guard !candidates.isEmpty else {
+          completion([])
+          return
+        }
+        // Who each reaches, from the named groups' newest metadata and rosters.
+        read(PushWakeGroups.reachFilters(PushWakeGroups.mentionedGroups(candidates))) { records in
+          guard let records else {
+            completion([])
+            return
+          }
+          let reach = PushWakeGroups.reach(records, authority: authority)
+          completion(
+            candidates.filter { event in
+              leases.contains { lease in
+                groups.matches(event: event, policy: lease)
+                  && PushWakeGroups.verdict(event, policy: lease, reach: reach) == .notify
+              }
+            })
+        }
       }
     }
   }

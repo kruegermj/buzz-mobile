@@ -148,6 +148,37 @@ class FakePushRelay {
   /// any budget.
   bool slowProfiles = false;
 
+  /// Answers a request that asks about groups (`#g`, `#t` or group notices)
+  /// with this status, as a relay that accepts only ordinary queries, or a
+  /// busy one, would.
+  int? groupStatus;
+
+  /// Answers a request for group rosters (kind 39002) with this status.
+  int? rosterStatus;
+
+  /// Answers a later page of group mentions (`#g` with `until`) with this
+  /// status.
+  int? laterGroupPageStatus;
+
+  /// Never answers a request that asks about groups.
+  bool groupsStall = false;
+
+  /// Leaves group rosters (kind 39002) out of every answer, as a relay
+  /// missing one would.
+  bool withoutRosters = false;
+
+  /// Whether [filters] ask about groups rather than messages to the user.
+  static bool asksAboutGroups(List<Map<String, dynamic>> filters) =>
+      filters.any(
+        (f) =>
+            f.containsKey('#g') ||
+            f.containsKey('#t') ||
+            ((f['kinds'] as List?)?.contains(
+                  EventKind.memberAddedNotification,
+                ) ??
+                false),
+      );
+
   /// Answers every filter as if it had no `authors`, as a relay that doesn't
   /// honour them would.
   bool ignoresAuthors = false;
@@ -376,6 +407,20 @@ class FakePushRelay {
     queries.add(filters);
     if (silent) await Completer<void>().future;
     await hold?.future;
+    if (asksAboutGroups(filters)) {
+      if (groupsStall) await Completer<void>().future;
+      final rosters = filters.any(
+        (f) => (f['kinds'] as List?)?.contains(39002) ?? false,
+      );
+      final laterPage = filters.any(
+        (f) => f.containsKey('#g') && f.containsKey('until'),
+      );
+      final status =
+          (rosters ? rosterStatus : null) ??
+          (laterPage ? laterGroupPageStatus : null) ??
+          groupStatus;
+      if (status != null) return http.Response('refused', status);
+    }
     final hostile = hostileResponse;
     if (hostile != null) return hostile();
     if (slowProfiles &&
@@ -384,12 +429,16 @@ class FakePushRelay {
     }
     final result = <String, NostrEvent>{};
     for (final filter in filters) {
-      final matches = events.where((e) => _matches(filter, e)).toList()
-        ..sort(
-          (a, b) => a.createdAt != b.createdAt
-              ? b.createdAt.compareTo(a.createdAt)
-              : a.id.compareTo(b.id),
-        );
+      final matches =
+          events
+              .where((e) => !(withoutRosters && e.kind == 39002))
+              .where((e) => _matches(filter, e))
+              .toList()
+            ..sort(
+              (a, b) => a.createdAt != b.createdAt
+                  ? b.createdAt.compareTo(a.createdAt)
+                  : a.id.compareTo(b.id),
+            );
       for (final event in matches.take(filter['limit'] as int)) {
         result[event.id] = event;
       }

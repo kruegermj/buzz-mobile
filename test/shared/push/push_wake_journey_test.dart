@@ -498,24 +498,110 @@ void main() {
       extraTags: g(design),
     );
 
-    final result = await fixture.wake();
+    // The ordinary filters' messages come first: their wake reads no group
+    // state at all.
+    final first = await fixture.wake();
 
-    expect(result.incomplete, isFalse);
+    expect(first.incomplete, isFalse);
     expect(
-      {for (final n in result.notifications) n.eventId: n.category},
+      {for (final n in first.notifications) n.eventId: n.category},
       {
-        mention.id: PushWakeCategory.mention,
         direct.id: PushWakeCategory.directMessage,
         named.id: PushWakeCategory.mention,
       },
     );
     expect(
-      result.notifications
-          .firstWhere((n) => n.eventId == mention.id)
-          .target
-          .channelId,
-      room.id,
+      relay.queries.where(FakePushRelay.asksAboutGroups),
+      isEmpty,
+      reason: 'group reads wait until nothing else shows',
     );
+
+    // The group mention's own wake finds nothing else new, so it looks for
+    // group mentions. A group past the limit is known to be quiet, so the
+    // wake is complete.
+    final second = await fixture.wake();
+
+    expect(second.incomplete, isFalse);
+    expect(
+      {for (final n in second.notifications) n.eventId: n.category},
+      {mention.id: PushWakeCategory.mention},
+    );
+    expect(second.notifications.single.target.channelId, room.id);
+    expect(second.notifications.single.title, 'Friend');
+  });
+
+  test('group reads never cost what the ordinary filters find', () async {
+    final relay = fixture.addCommunity();
+    relay.groupMentions = true;
+    final room = relay.channel();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    final eng = relay.group(
+      'eng',
+      joinedAt: pushWakeClock.subtract(const Duration(minutes: 10)),
+    );
+    final mention = relay.message(
+      room,
+      friend,
+      '@eng ship it',
+      extraTags: [
+        ['g', eng],
+      ],
+    );
+    const short = PushWakeTimeouts(
+      request: Duration(milliseconds: 300),
+      metadata: Duration(milliseconds: 100),
+      total: Duration(milliseconds: 800),
+    );
+
+    // A DM on the first page shows, named, though every group read would
+    // stall: none is sent.
+    relay.groupsStall = true;
+    final direct = relay.message(dm, friend, 'hi');
+    final withDm = await fixture.wake(timeouts: short);
+    expect(withDm.incomplete, isFalse);
+    expect(withDm.notifications.map((n) => (n.eventId, n.title)), [
+      (direct.id, 'Friend'),
+    ]);
+    expect(relay.queries.where(FakePushRelay.asksAboutGroups), isEmpty);
+
+    // With nothing else new, a stalled group read ends inside the budget,
+    // and the community is unfinished, so the generic notification stays.
+    final stalled = await fixture.wake(timeouts: short);
+    expect(stalled.notifications, isEmpty);
+    expect(stalled.failedCommunityIds, [relay.communityId]);
+    expect(stalled.relayBusy, isFalse);
+
+    // A relay that accepts only the ordinary query: unfinished, not busy.
+    relay.groupsStall = false;
+    relay.groupStatus = 400;
+    final refused = await fixture.wake();
+    expect(refused.notifications, isEmpty);
+    expect(refused.failedCommunityIds, [relay.communityId]);
+    expect(refused.relayBusy, isFalse);
+
+    // A busy relay turning away the roster read leaves the group-only
+    // mention unresolved: unfinished and busy, so the generic stays silently.
+    relay.groupStatus = null;
+    relay.rosterStatus = 503;
+    final busy = await fixture.wake();
+    expect(busy.notifications, isEmpty);
+    expect(busy.failedCommunityIds, [relay.communityId]);
+    expect(busy.relayBusy, isTrue);
+
+    // A roster the relay doesn't have leaves it unresolved too, not busy.
+    relay.rosterStatus = null;
+    relay.withoutRosters = true;
+    final unread = await fixture.wake();
+    expect(unread.notifications, isEmpty);
+    expect(unread.failedCommunityIds, [relay.communityId]);
+    expect(unread.relayBusy, isFalse);
+
+    // Once the relay answers, the mention shows.
+    relay.withoutRosters = false;
+    expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+      mention.id,
+    ]);
   });
 
   test('a full page of group mentions the user can\'t be notified for '
@@ -558,6 +644,42 @@ void main() {
     final result = await fixture.wake();
 
     expect(result.notifications.map((n) => n.eventId), [wanted.id]);
+  });
+
+  test('a busy relay on a later page of group mentions keeps the generic '
+      'notification', () async {
+    final relay = fixture.addCommunity();
+    relay.groupMentions = true;
+    final room = relay.channel();
+    final friend = relay.person('Friend');
+    final eng = relay.group(
+      'eng',
+      joinedAt: pushWakeClock.subtract(const Duration(minutes: 30)),
+    );
+    final crowd = relay.group(
+      'crowd',
+      others: List.generate(20, (_) => nostr.Keys.generate().public),
+    );
+    // A full page of group mentions past the limit, so the wake reads on.
+    for (var i = 0; i < pushWakeMessagePageSize; i++) {
+      relay.message(
+        room,
+        friend,
+        '@eng @crowd noise $i',
+        extraTags: [
+          ['g', eng],
+          ['g', crowd],
+        ],
+        at: pushWakeClock.subtract(Duration(minutes: 10, seconds: i)),
+      );
+    }
+    relay.laterGroupPageStatus = 503;
+
+    final result = await fixture.wake();
+
+    expect(result.notifications, isEmpty);
+    expect(result.failedCommunityIds, [relay.communityId]);
+    expect(result.relayBusy, isTrue);
   });
 
   test('on a relay without group mentions, a wake reads exactly as '
