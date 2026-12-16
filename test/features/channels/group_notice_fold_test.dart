@@ -20,6 +20,15 @@ void main() {
     expect(folded.leftAt, isEmpty);
   });
 
+  test('the earliest join counts, whatever order the notices arrive in', () {
+    final folded = foldGroupNotices([
+      (300, _added, 'a'),
+      (100, _added, 'a'),
+      (200, _added, 'a'),
+    ]);
+    expect(folded.joinedAt, {'a': 100});
+  });
+
   test('a group left last has its leave time and no join time', () {
     final folded = foldGroupNotices([(100, _added, 'a'), (200, _removed, 'a')]);
     expect(folded.joinedAt, isEmpty);
