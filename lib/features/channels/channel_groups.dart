@@ -931,25 +931,15 @@ extension _ChannelGroupReads on ChannelsNotifier {
         ]))
           ...page,
       ];
-      final joinedAt = <String, int>{};
-      final leftAt = <String, int>{};
-      // Oldest first; at the same second a leave before a join.
-      notices.sort((a, b) {
-        final time = a.createdAt.compareTo(b.createdAt);
-        return time != 0 ? time : b.kind.compareTo(a.kind);
-      });
-      for (final notice in notices) {
-        final id = notice.channelId;
-        if (id == null) continue;
-        if (notice.kind == EventKind.memberRemovedNotification) {
-          joinedAt.remove(id);
-          leftAt[id] = notice.createdAt;
-        } else if (notice.kind == EventKind.memberAddedNotification) {
-          joinedAt.putIfAbsent(id, () => notice.createdAt);
-          leftAt.remove(id);
-        }
-      }
-      return (joinedAt: joinedAt, leftAt: leftAt);
+      // Only what the fold needs goes to the worker: not whole events.
+      final folded = await debugRunGroupNoticeFold([
+        for (final notice in notices)
+          if (notice.channelId != null)
+            (notice.createdAt, notice.kind, notice.channelId!),
+      ]);
+      // A read retired while the worker ran installs nothing.
+      fence.ensureCurrent();
+      return folded;
     } catch (error) {
       if (error is StaleChannelRefresh) rethrow;
       debugPrint('[ChannelsNotifier] group join times failed: $error');

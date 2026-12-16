@@ -24,6 +24,7 @@ import 'huddle_lifecycle_provider.dart' show huddleLifecycleProvider;
 import 'channel_management_provider.dart'
     show ChannelMember, channelDetailsProvider;
 import 'channel_mutes/channel_mutes_provider.dart';
+import 'group_notice_fold.dart';
 import 'huddle_channel_filter.dart';
 import 'mentions/mentionable_groups_provider.dart';
 import 'saved_channel_page.dart';
