@@ -5771,6 +5771,104 @@ void main() {
     await app.quit();
   });
 
+  // A denial that stays (the relay blocks the viewer, or wants it to
+  // authenticate) is not retried on a timer: the same REQ would be refused
+  // again. It waits for its group ids to change.
+  for (final reason in [
+    'blocked: not allowed to read here',
+    'auth-required: authenticate to follow mentions',
+  ]) {
+    testWidgets(
+      'a group REQ the relay denies with "${reason.split(':').first}" '
+      'is not opened again on a timer',
+      (tester) async {
+        late final void Function() lift;
+        final run = await startFollowingGroups(
+          tester,
+          beforeLaunch: (app) {
+            lift = app.relay.refuseReqs(
+              (f) => markedReq(f) && f['#g'] != null,
+              reason,
+            );
+          },
+        );
+        final app = run.app;
+        await app.openTab('Activity');
+        await app.settle(const Duration(seconds: 2));
+        expect(openGroupReqs(app.relay), isEmpty);
+        final attempts = markedAttempts(app.relay);
+        expect(attempts, greaterThan(0));
+        await app.settle(const Duration(minutes: 5));
+        expect(markedAttempts(app.relay), attempts);
+        // A new direct message changes the DM list, and the feed is read
+        // again: the same socket and groups, so the chunk stays parked.
+        final members = [
+          ['p', app.relay.pubkey],
+          ['p', run.avery.public],
+        ];
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            tags: [
+              ['d', _dmChat],
+              ['t', 'dm'],
+              ['name', 'Private chat'],
+              ['private'],
+              ...members,
+            ],
+          ),
+          app.relay.sign(
+            kind: 39002,
+            tags: [
+              ['d', _dmChat],
+              ...members,
+            ],
+          ),
+        ]);
+        await run.container.read(channelsProvider.notifier).refresh();
+        await app.settle(const Duration(seconds: 3));
+        expect(
+          run.container
+              .read(channelsProvider)
+              .value
+              ?.any((channel) => channel.id == _dmChat),
+          isTrue,
+          reason: 'the DM list changed',
+        );
+        expect(markedAttempts(app.relay), attempts);
+        // A new connection may be let in: it asks once more.
+        app.relay.drop();
+        await app.settle(const Duration(seconds: 10));
+        final reconnected = markedAttempts(app.relay);
+        expect(reconnected, greaterThan(attempts));
+        await app.settle(const Duration(minutes: 5));
+        expect(markedAttempts(app.relay), reconnected);
+        // The denial is lifted and its group ids change: it opens again.
+        lift();
+        _setRoster(app.relay, run.relayKeys, _design, [
+          run.avery.public,
+        ], at: run.clock);
+        app.relay.deliver(
+          app.relay.sign(
+            kind: EventKind.memberRemovedNotification,
+            createdAt: run.clock,
+            author: run.relayKeys,
+            tags: [
+              ['p', app.relay.pubkey],
+              ['h', _design],
+              ['t', 'group'],
+            ],
+          ),
+        );
+        await app.settle(const Duration(seconds: 3));
+        expect(openGroupReqs(app.relay), [
+          [_eng],
+        ]);
+        await app.quit();
+      },
+    );
+  }
+
   // Each of the relay's close reasons maps to what the client does about it.
   // The fake relay closes a marked REQ for these reasons as the relay does, so
   // the tests below meet them as they come.

@@ -82,6 +82,12 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   // The chunks the relay refused for good (see [_GroupClose.permanent]), kept
   // until their group ids or the relay's descriptor change.
   final Set<String> _refusedGroupChunks = {};
+  // What the parked chunks were refused for, and why the feed is rebuilding:
+  // a change of the DM list alone leaves them parked, anything else (a new
+  // connection, another account or relay) may let the viewer in.
+  String? _refusedScope;
+  bool _dmRebuild = false;
+  bool _connectionRebuild = false;
   final List<void Function()> _unsubscribeDms = [];
   final List<void Function()> _unsubscribeHiddenDms = [];
   Timer? _liveRefreshTimer;
@@ -126,14 +132,19 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         (session) => session.status == SessionStatus.connected,
       ),
       (_, connected) {
-        if (connected) refreshFeed();
+        if (!connected) return;
+        _connectionRebuild = true;
+        refreshFeed();
       },
     );
     final sessionState = ref.read(relaySessionProvider);
     // React to the DM channel set (loading → data, membership changes) so a
     // cold start where channels resolve after the first fetch still surfaces
     // DMs without a manual refresh.
-    ref.listen(channelsProvider.select(_dmChannelKey), (_, _) => refreshFeed());
+    ref.listen(channelsProvider.select(_dmChannelKey), (_, _) {
+      _dmRebuild = true;
+      refreshFeed();
+    });
 
     final generation = ++_subscriptionGeneration;
     // The viewer's mentionable groups are followed beside its own address
@@ -162,6 +173,12 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       _dmResurfaceScope = currentScope;
       _pendingDmResurfaceRetry.clear();
     }
+    if (!_dmRebuild || _connectionRebuild || _refusedScope != currentScope) {
+      _refusedGroupChunks.clear();
+    }
+    _refusedScope = currentScope;
+    _dmRebuild = false;
+    _connectionRebuild = false;
     _clearLiveSubscriptions();
     ref.onDispose(() {
       _subscriptionGeneration += 1;
@@ -1048,8 +1065,9 @@ const groupMentionsRecoveryInterval = Duration(minutes: 5);
 
 /// How the relay closed a marked `#g` REQ, from the reasons it gives
 /// (NIP-LM, `addressed.rs`): the viewer is not in a group the REQ names; the
-/// connection holds its most such REQs; or the REQ breaks a rule or the relay
-/// does not serve it, which a retry would meet again.
+/// connection holds its most such REQs; or the REQ breaks a rule, the relay
+/// does not serve it or it denies the viewer (`blocked:`, `auth-required:`),
+/// which a retry would meet again.
 enum _GroupClose { membership, capacity, permanent, other }
 
 _GroupClose _classifyGroupClose(String message) {
@@ -1057,12 +1075,18 @@ _GroupClose _classifyGroupClose(String message) {
   if (reason.contains('names a group you are not in')) {
     return _GroupClose.membership;
   }
-  if (reason.contains('too many live mention subscriptions')) {
+  if (reason.contains('too many live mention subscriptions') ||
+      reason.contains('too many subscriptions')) {
     return _GroupClose.capacity;
   }
+  // A refusal of the request as it is (a bad one, or a denial of the
+  // viewer's access) is the same on every retry. A rate limit, a deadline and
+  // the like are not, and wait for the backoff.
   if (reason.startsWith('unsupported:') ||
       reason.startsWith('invalid:') ||
-      reason.contains('allows at most')) {
+      reason.contains('allows at most') ||
+      (classifyRelayClosed(reason) == RelayClosedClass.terminal &&
+          !isRelayDeadlineError(reason))) {
     return _GroupClose.permanent;
   }
   return _GroupClose.other;
