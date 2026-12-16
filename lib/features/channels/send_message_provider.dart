@@ -16,6 +16,7 @@ import 'channel.dart';
 import 'composer_send_origin.dart';
 import 'me/me_messages_provider.dart';
 import 'channel_messages_provider.dart';
+import 'mentions/mentionable_groups_provider.dart';
 import 'message_mention_pubkeys.dart';
 import 'local_message_send_animation_provider.dart';
 
@@ -32,6 +33,8 @@ class SendMessage {
   final void Function(String channelId, String eventId) _completeLocalMessage;
   final void Function(String channelId, String eventId) _removeLocalMessage;
   final bool Function()? _isDeliveryValid;
+  final void Function(Object error, Iterable<String> groupIds)?
+  _onGroupTagRefused;
 
   SendMessage({
     required SignedEventRelay signedEventRelay,
@@ -46,6 +49,7 @@ class SendMessage {
     completeLocalMessage,
     required void Function(String channelId, String eventId) removeLocalMessage,
     bool Function()? isDeliveryValid,
+    void Function(Object error, Iterable<String> groupIds)? onGroupTagRefused,
   }) : _signedEventRelay = signedEventRelay,
        _fetchMembers = fetchMembers,
        _readUserCache = readUserCache,
@@ -55,7 +59,8 @@ class SendMessage {
            markLocalMessageForAnimation ?? ((_, _) {}),
        _completeLocalMessage = completeLocalMessage,
        _removeLocalMessage = removeLocalMessage,
-       _isDeliveryValid = isDeliveryValid;
+       _isDeliveryValid = isDeliveryValid,
+       _onGroupTagRefused = onGroupTagRefused;
 
   /// Send a text message to a channel.
   ///
@@ -150,6 +155,65 @@ class SendMessage {
     }
 
     _ensureDeliveryValid();
+    // A group the sender confirmed inviting people for may have been turned
+    // off meanwhile, and the relay then rejects the whole event for its `g`
+    // tag. The message is signed and sent once more, with the same content
+    // and other tags and without its group tags, so it goes out as text; the
+    // groups are forgotten, so they are not offered again until the list
+    // reads them as mentionable. A failure of that second send is reported as
+    // any other. A saved event is already signed, and is not changed.
+    try {
+      await _deliver(
+        channelId: channelId,
+        content: content,
+        tags: tags,
+        saved: saved,
+        journal: journal,
+        beforePublish: beforePublish,
+        validateDelivery: validateDelivery,
+        mayPublish: mayPublish,
+      );
+    } catch (error) {
+      final groups = [
+        for (final tag in tags)
+          if (_isGroupTag(tag)) tag[1],
+      ];
+      if (saved != null ||
+          groups.isEmpty ||
+          !error.toString().contains(groupTagRefusal)) {
+        rethrow;
+      }
+      _onGroupTagRefused?.call(error, groups);
+      _ensureDeliveryValid();
+      await _deliver(
+        channelId: channelId,
+        content: content,
+        tags: [
+          for (final tag in tags)
+            if (!_isGroupTag(tag)) tag,
+        ],
+        saved: saved,
+        journal: journal,
+        beforePublish: beforePublish,
+        validateDelivery: validateDelivery,
+        mayPublish: mayPublish,
+      );
+    }
+  }
+
+  static bool _isGroupTag(List<String> tag) =>
+      tag.length == 2 && tag[0] == 'g' && tag[1].isNotEmpty;
+
+  Future<void> _deliver({
+    required String channelId,
+    required String content,
+    required List<List<String>> tags,
+    required NostrEvent? saved,
+    required QueuedEventJournal? journal,
+    required FutureOr<void> Function(NostrEvent)? beforePublish,
+    required void Function()? validateDelivery,
+    required Future<bool> Function()? mayPublish,
+  }) async {
     NostrEvent? localMessage;
     try {
       Future<void> insert(NostrEvent event) async {
@@ -470,6 +534,8 @@ SendMessage _sender(Ref ref, {bool personal = false, bool timeline = true}) {
         ref.read(messages(channelId).notifier).removeLocalMessage(eventId);
       }
     },
+    onGroupTagRefused: (error, groupIds) =>
+        forgetRefusedGroups(ref.read, error, groupIds),
     isDeliveryValid: () {
       final currentConfig = ref.read(relayConfigProvider);
       return currentConfig.baseUrl == config.baseUrl &&

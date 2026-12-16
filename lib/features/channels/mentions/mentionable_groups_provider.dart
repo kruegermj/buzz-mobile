@@ -292,8 +292,9 @@ Future<void> refreshOutsideGroups(
 /// What the relay says when a `g` tag names a group that is not mentionable.
 const groupTagRefusal = 'invalid: g tag must name a mentionable group';
 
-/// After the relay refused a send's `g` tag, forgets its groups the viewer
-/// is not in, so a retry sends them as text.
+/// After the relay refused a send's `g` tag, forgets its groups, the viewer's
+/// own included, so they are not offered again until the channel list reads
+/// them as mentionable.
 void forgetRefusedGroups(
   ReadProvider read,
   Object error,
@@ -301,11 +302,9 @@ void forgetRefusedGroups(
 ) {
   if (!error.toString().contains(groupTagRefusal)) return;
   try {
-    final mine = read(channelGroupsProvider);
-    read(_communityGroupsProvider.notifier).forget([
-      for (final id in groupIds)
-        if (!mine.containsKey(id)) id,
-    ]);
+    final ids = groupIds.toSet();
+    read(channelGroupsProvider.notifier).forget(ids);
+    read(_communityGroupsProvider.notifier).forget(ids);
   } catch (error) {
     debugPrint('[CommunityGroups] forget failed: $error');
   }
@@ -371,6 +370,19 @@ class ChannelGroupsNotifier extends Notifier<Map<String, MyGroup>> {
       ref.watch(myPubkeyProvider),
     );
     return const {};
+  }
+
+  /// Marks [ids] not mentionable, keeping when the viewer joined them: the
+  /// relay refused a message naming one, so it is not offered until the next
+  /// list read says otherwise.
+  void forget(Set<String> ids) {
+    if (!state.keys.any(ids.contains)) return;
+    state = {
+      for (final entry in state.entries)
+        entry.key: ids.contains(entry.key)
+            ? MyGroup(joinedAt: entry.value.joinedAt)
+            : entry.value,
+    };
   }
 
   /// Installs [groups] read for [scope], unless the scope has changed since.

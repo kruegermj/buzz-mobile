@@ -159,8 +159,10 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   // The relay refuses more than 32 distinct groups in one event: said before
   // anything is read or anyone is asked about.
   checkMentionedGroups([for (final m in requested) ?m.groupId]);
-  // The relay refuses a group it turned off since the picker read it: the
-  // ones the viewer is not in are read once more before anything is decided.
+  // The relay rejects an event whose `g` tag names a group turned off since
+  // the picker read it: the ones the viewer is not in are read once more
+  // before the prompt, which shows who inviting adds. (After the prompt a
+  // rejection is handled by sending again without the group tags.)
   await refreshOutsideGroups(ref.read, [
     for (final candidate in selectedMentions) ?candidate.groupId,
   ]);
@@ -455,8 +457,10 @@ class _OutgoingMentions {
   /// or send with them as references. Agents and people are treated the same.
   /// A group's members outside are invited too, or left out: its `g` tag goes
   /// either way and adds no reference per member. Whoever was confirmed is
-  /// invited as shown, even if a group was turned off since: the relay then
-  /// refuses or ignores that `g` tag and the message goes as text.
+  /// invited as shown, even if a group was turned off since. The relay then
+  /// rejects the event for that `g` tag, and the send runs once more without
+  /// the group tags (`SendMessage`): the message goes out as text, with
+  /// nobody more added and no metadata read.
   void resolveOutsideChoice(
     _NonMemberMentionChoice choice,
     _NonMemberMentionScan scan,

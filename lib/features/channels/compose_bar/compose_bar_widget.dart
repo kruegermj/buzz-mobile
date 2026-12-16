@@ -660,7 +660,8 @@ class ComposeBar extends HookConsumerWidget {
       }
 
       // Read from the container, which outlives this widget while an upload
-      // runs: a send the relay refused for a group's `g` tag forgets it.
+      // runs. A send the relay still rejects for its `g` tags, after the one
+      // retry without them, forgets those groups.
       final read = ProviderScope.containerOf(context, listen: false).read;
       Future<void> addMentionedNonMembers() => outgoing.addNonMembers(
         channelActions,
