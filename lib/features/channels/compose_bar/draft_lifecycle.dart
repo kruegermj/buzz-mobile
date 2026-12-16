@@ -137,7 +137,7 @@ Future<void> _sendTextOnlyDraft({
     restoreClearedDraft();
     _reportSendCancelledByCommunitySwitch(messenger);
   } catch (error) {
-    forgetRefusedGroups(read, error, outgoing.groupIds);
+    refreshRefusedGroups(read, error, outgoing.groupIds);
     // The caller runs unawaited, so surface publish failures and restore the
     // sent draft unless the user has already started a new one.
     restoreClearedDraft();

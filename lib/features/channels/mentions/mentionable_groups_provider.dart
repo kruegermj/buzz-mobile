@@ -12,6 +12,7 @@ import '../../../shared/relay/relay.dart';
 import '../../../shared/relay/relay_author_provider.dart';
 import '../../../shared/relay/relay_document.dart';
 import '../../../shared/verified_profiles/verified_profile_directory.dart';
+import '../channels_provider.dart' show channelsProvider, ChannelGroupsRefresh;
 
 /// The NIP-11 extension a relay advertises when it routes `g` mentions.
 const mentionableGroupsExtension = 'buzz-mentionable-groups';
@@ -292,10 +293,14 @@ Future<void> refreshOutsideGroups(
 /// What the relay says when a `g` tag names a group that is not mentionable.
 const groupTagRefusal = 'invalid: g tag must name a mentionable group';
 
-/// After the relay refused a send's `g` tag, forgets its groups, the viewer's
-/// own included, so they are not offered again until the channel list reads
-/// them as mentionable.
-void forgetRefusedGroups(
+/// After the relay refused a message for its `g` tags, reads the groups it
+/// names again. The refusal does not say which group is off, so none is
+/// dropped on its word: the groups the viewer is not in are read from the
+/// relay (one metadata read, which installs those still mentionable and drops
+/// the rest), and the viewer's own are read by the channel list, which stays
+/// their authority. The sender's next send then keeps the groups still on and
+/// sends the others as text.
+void refreshRefusedGroups(
   ReadProvider read,
   Object error,
   Iterable<String> groupIds,
@@ -303,10 +308,13 @@ void forgetRefusedGroups(
   if (!error.toString().contains(groupTagRefusal)) return;
   try {
     final ids = groupIds.toSet();
-    read(channelGroupsProvider.notifier).forget(ids);
-    read(_communityGroupsProvider.notifier).forget(ids);
+    final mine = read(channelGroupsProvider);
+    if (ids.any(mine.containsKey)) {
+      read(channelsProvider.notifier).readGroupsAgain();
+    }
+    unawaited(refreshOutsideGroups(read, ids));
   } catch (error) {
-    debugPrint('[CommunityGroups] forget failed: $error');
+    debugPrint('[CommunityGroups] refresh after a refusal failed: $error');
   }
 }
 
@@ -370,19 +378,6 @@ class ChannelGroupsNotifier extends Notifier<Map<String, MyGroup>> {
       ref.watch(myPubkeyProvider),
     );
     return const {};
-  }
-
-  /// Marks [ids] not mentionable, keeping when the viewer joined them: the
-  /// relay refused a message naming one, so it is not offered until the next
-  /// list read says otherwise.
-  void forget(Set<String> ids) {
-    if (!state.keys.any(ids.contains)) return;
-    state = {
-      for (final entry in state.entries)
-        entry.key: ids.contains(entry.key)
-            ? MyGroup(joinedAt: entry.value.joinedAt)
-            : entry.value,
-    };
   }
 
   /// Installs [groups] read for [scope], unless the scope has changed since.

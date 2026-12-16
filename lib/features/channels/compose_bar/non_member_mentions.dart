@@ -162,7 +162,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   // The relay rejects an event whose `g` tag names a group turned off since
   // the picker read it: the ones the viewer is not in are read once more
   // before the prompt, which shows who inviting adds. (After the prompt a
-  // rejection is handled by sending again without the group tags.)
+  // rejection fails the send, and reads the groups again for the next try.)
   await refreshOutsideGroups(ref.read, [
     for (final candidate in selectedMentions) ?candidate.groupId,
   ]);
@@ -458,9 +458,10 @@ class _OutgoingMentions {
   /// A group's members outside are invited too, or left out: its `g` tag goes
   /// either way and adds no reference per member. Whoever was confirmed is
   /// invited as shown, even if a group was turned off since. The relay then
-  /// rejects the event for that `g` tag, and the send runs once more without
-  /// the group tags (`SendMessage`): the message goes out as text, with
-  /// nobody more added and no metadata read.
+  /// rejects the event for that `g` tag: the send fails as any other, the
+  /// draft comes back, and the people confirmed stay added. The refusal reads
+  /// the groups again (`refreshRefusedGroups`), so the next send keeps the
+  /// groups still on and sends the others as text.
   void resolveOutsideChoice(
     _NonMemberMentionChoice choice,
     _NonMemberMentionScan scan,

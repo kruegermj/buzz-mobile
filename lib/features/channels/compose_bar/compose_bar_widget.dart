@@ -660,8 +660,8 @@ class ComposeBar extends HookConsumerWidget {
       }
 
       // Read from the container, which outlives this widget while an upload
-      // runs. A send the relay still rejects for its `g` tags, after the one
-      // retry without them, forgets those groups.
+      // runs: a send the relay rejects for its `g` tags reads those groups
+      // again.
       final read = ProviderScope.containerOf(context, listen: false).read;
       Future<void> addMentionedNonMembers() => outgoing.addNonMembers(
         channelActions,
@@ -770,7 +770,7 @@ class ComposeBar extends HookConsumerWidget {
             }
             _reportSentGifs(queuedAttachments);
           } catch (error) {
-            forgetRefusedGroups(read, error, outgoing.groupIds);
+            refreshRefusedGroups(read, error, outgoing.groupIds);
             if (cancellation.isCancelled) return;
             if (context.mounted && attachments.current) {
               uploadError.value = _formatUploadError(error);

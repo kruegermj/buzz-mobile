@@ -129,21 +129,24 @@ void main() {
       });
     });
 
-    test('a group the relay refused is forgotten, for that refusal only', () {
+    test('a refused message reads its groups again, for that refusal only', () {
       fakeAsync((async) {
         final run = start(async);
-        forgetRefusedGroups(run.container.read, 'invalid: event rejected', [
+        refreshRefusedGroups(run.container.read, 'invalid: event rejected', [
           opsId,
         ]);
+        async.elapse(const Duration(seconds: 2));
         expect(
           run.container.read(mentionableGroupsProvider).value,
           contains(opsId),
         );
-        forgetRefusedGroups(
+        refreshRefusedGroups(
           run.container.read,
           'invalid: g tag must name a mentionable group',
           [opsId],
         );
+        async.elapse(const Duration(seconds: 2));
+        // Read from the relay, which no longer marks it mentionable.
         expect(
           run.container.read(mentionableGroupsProvider).value,
           isNot(contains(opsId)),

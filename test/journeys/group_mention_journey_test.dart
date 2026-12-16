@@ -522,44 +522,13 @@ void main() {
     await tester.enterText(find.byType(TextField), '');
     await app.settle(const Duration(seconds: 1));
 
-    // Two groups share Avery. Each group's entry counts its own members, and
-    // Avery is added once.
-    await openComposer();
-    await tester.enterText(composer, '@en');
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
-    await app.settle(const Duration(seconds: 1));
-    await tester.enterText(composer, '${draft()}and @ops');
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.descendant(of: popover, matching: find.text('ops')));
-    await app.settle(const Duration(seconds: 1));
-    await tester.enterText(composer, '${draft()}share the notes');
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-    await app.settle();
-    app.expectSees(['1 member of @eng', '1 member of @ops']);
-    await app.tapText('Invite');
-    await app.settle(const Duration(seconds: 2));
-    expect(
-      [
-        for (final event in app.relay.published)
-          if (event.kind == 9000) event.getTagValue('p'),
-      ],
-      [avery.public],
-    );
-    final shared = app.sent(EventKind.streamMessage).last;
-    expect(
-      shared.tags.where((tag) => tag[0] == 'g').map((tag) => tag[1]).toSet(),
-      {_eng, _ops},
-    );
-
     // The phone is in eng, whose member Avery is outside this channel. With
     // the prompt open an admin turns eng off, and the phone hears nothing of
     // it. The sender confirmed Avery, so Avery is added as shown, with no
-    // second look at eng. The relay rejects the message for its `g` tag, and
-    // the send goes once more with the same content and no group tag: one
-    // accepted message, no error, the draft cleared and nobody added again.
-    // eng is forgotten, and offered again once the list reads it as on.
+    // second look at eng. The relay rejects the message for its `g` tag: the
+    // send fails as any other, with the draft kept. The refusal makes the
+    // channel list read eng again, so sending again goes out as text and adds
+    // nobody more.
     await openComposer();
     await tester.enterText(find.byType(TextField), '@en');
     await app.settle(const Duration(seconds: 1));
@@ -574,67 +543,83 @@ void main() {
     await tester.tap(find.byIcon(BuzzIcons.arrowUp));
     await app.settle();
     app.expectSees(['1 member of @eng is not in this conversation']);
-    final sentBeforeEng = app.sent(EventKind.streamMessage).length;
     _replaceMetadata(app.relay, engMetadata(mentionable: false));
-    app.relay.rejectNext(
-      groupTagRefusal,
-      match: (event) =>
-          event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
-    );
+    bool namesEng(NostrEvent event) =>
+        event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng);
+    app.relay.rejectNext(groupTagRefusal, match: namesEng);
     await app.tapText('Invite');
     await app.settle(const Duration(milliseconds: 500));
-    expect(app.sees('g tag must name a mentionable group'), isFalse);
-    await app.settle(const Duration(seconds: 1));
-    expect(app.sees('g tag must name a mentionable group'), isFalse);
+    expect(app.sees('g tag must name a mentionable group'), isTrue);
+    await app.settle(const Duration(milliseconds: 1500));
     expect(
       [
         for (final event in app.relay.published)
           if (event.kind == 9000) event.getTagValue('p'),
       ],
-      [avery.public, avery.public],
+      [avery.public],
     );
-    final attempts = app
-        .sent(EventKind.streamMessage)
-        .skip(sentBeforeEng)
-        .toList();
-    expect(attempts, hasLength(2));
-    final [refused, resent] = attempts;
-    expect(refused.tags.where((tag) => tag[0] == 'g').toList(), [
-      ['g', _eng],
-    ]);
-    expect(resent.content, '@eng while you were deciding');
-    expect(resent.content, refused.content);
-    expect(resent.tags.where((tag) => tag[0] == 'g'), isEmpty);
-    List<List<String>> others(NostrEvent event) => [
-      for (final tag in event.tags)
-        if (const {'p', 'mention', 'h'}.contains(tag[0])) tag,
-    ];
-    expect(others(resent), others(refused));
+    // The notice has gone, and the list has read eng again, before the send
+    // button can be reached. The draft is kept.
+    await app.settle(const Duration(seconds: 10));
     expect(
-      find.byType(TextField).evaluate().isEmpty ||
-          tester
-              .widget<TextField>(find.byType(TextField))
-              .controller!
-              .text
-              .isEmpty,
-      isTrue,
+      find.textContaining('while you were deciding', findRichText: true),
+      findsOneWidget,
     );
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    final disabled = app.sent(EventKind.streamMessage).last;
+    expect(disabled.content, '@eng while you were deciding');
+    expect(disabled.tags.where((tag) => tag[0] == 'g'), isEmpty);
     expect(
-      ProviderScope.containerOf(
-        tester.element(find.byType(App)),
-        listen: false,
-      ).read(channelGroupsProvider)[_eng]?.group,
-      isNull,
+      app.relay.published.where((event) => event.kind == 9000),
+      hasLength(1),
     );
+    expect(app.sees('g tag must name a mentionable group'), isFalse);
+
+    // Two groups, and only one of them is off: eng, which the phone is in,
+    // and ops, which it is not. The refusal reads both again, and sending
+    // again keeps ops as a group and sends eng as text.
+    await adminEditsEng(mentionable: true);
+    await app.settle(const Duration(seconds: 10));
     await openComposer();
     await tester.enterText(find.byType(TextField), '@en');
     await app.settle(const Duration(seconds: 1));
-    expect(
-      find.descendant(of: popover, matching: find.text('group')),
-      findsNothing,
-    );
-    await tester.enterText(find.byType(TextField), '');
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
     await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      find.byType(TextField),
+      '${tester.widget<TextField>(find.byType(TextField)).controller!.text}'
+      'and @ops',
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('ops')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      find.byType(TextField),
+      '${tester.widget<TextField>(find.byType(TextField)).controller!.text}'
+      'one of us is off',
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    app.expectSees(['1 member of @eng', '1 member of @ops']);
+    _replaceMetadata(app.relay, engMetadata(mentionable: false));
+    app.relay.rejectNext(groupTagRefusal, match: namesEng);
+    await app.tapText('Invite');
+    await app.settle(const Duration(milliseconds: 500));
+    expect(app.sees('g tag must name a mentionable group'), isTrue);
+    await app.settle(const Duration(seconds: 10));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    // Avery is asked about again here, since the roster read has not changed.
+    await app.tapText('Do nothing');
+    await app.settle();
+    final oneOff = app.sent(EventKind.streamMessage).last;
+    expect(oneOff.content, '@eng and @ops one of us is off');
+    expect(
+      oneOff.tags.where((tag) => tag[0] == 'g').map((tag) => tag[1]).toList(),
+      [_ops],
+    );
     // Back as it was for what follows.
     await adminEditsEng(mentionable: true);
     await app.settle(const Duration(seconds: 10));
@@ -763,7 +748,7 @@ void main() {
           widget.pubkey == key &&
           widget.label == label,
     );
-    // One in each message that names ops: this one and the shared one.
+    // One in each message that names ops: this one and the two-group one.
     expect(chip(groupMentionKey(_ops), 'ops'), findsNWidgets(2));
     // The group keeps the bare handle, so the person's chip carries the
     // short form of their key.
@@ -774,6 +759,38 @@ void main() {
         '${opsPerson.public.substring(60)})',
       ),
       findsOneWidget,
+    );
+
+    // Two groups share Avery. Each group's entry counts its own members, and
+    // Avery is added once.
+    await openComposer();
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(composer, '${draft()}and @ops');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('ops')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(composer, '${draft()}share the notes');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    app.expectSees(['1 member of @eng', '1 member of @ops']);
+    await app.tapText('Invite');
+    await app.settle(const Duration(seconds: 2));
+    expect(
+      [
+        for (final event in app.relay.published)
+          if (event.kind == 9000) event.getTagValue('p'),
+      ],
+      [avery.public, avery.public, avery.public],
+      reason: 'one add for Avery in each of the steps above, and one in this',
+    );
+    final shared = app.sent(EventKind.streamMessage).last;
+    expect(
+      shared.tags.where((tag) => tag[0] == 'g').map((tag) => tag[1]).toSet(),
+      {_eng, _ops},
     );
 
     // The relay turns ops off after the picker listed it, and the phone is
@@ -806,12 +823,11 @@ void main() {
     expect(closed.tags.where((tag) => tag[0] == 'g'), isEmpty);
     expect(
       app.relay.published.where((event) => event.kind == 9000),
-      hasLength(2), // Avery, twice: from the steps above.
+      hasLength(3), // Avery, once in each step above.
     );
 
-    // The relay can still refuse one: a group the phone is not in, turned off
-    // between the read and the send. The send goes once more as text, with no
-    // error, and the group is not offered again.
+    // The relay can still refuse one: a group turned off between the read
+    // and the send. The send says so, and sending again goes as text.
     final manyZero = _manyGroup(0);
     await openComposer();
     await tester.enterText(composer, '@many0');
@@ -830,19 +846,17 @@ void main() {
         _replaceMetadata(app.relay, groupOff(manyZero, 'many0'));
       }
     };
-    final sentBeforeMany = app.sent(EventKind.streamMessage).length;
     await tester.tap(find.byIcon(BuzzIcons.arrowUp));
     await app.settle();
-    expect(app.sees('g tag must name a mentionable group'), isFalse);
+    expect(app.sees('g tag must name a mentionable group'), isTrue);
     app.relay.onPublish = null;
-    final [refusedMany, retried] = app
-        .sent(EventKind.streamMessage)
-        .skip(sentBeforeMany)
-        .toList();
-    expect(refusedMany.tags.where((tag) => tag[0] == 'g').length, 1);
+    // The notice goes away before the send button can be reached.
+    await app.settle(const Duration(seconds: 10));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    final retried = app.sent(EventKind.streamMessage).last;
     expect(retried.content, '@many0 is closed');
     expect(retried.tags.where((tag) => tag[0] == 'g'), isEmpty);
-    expect(draft(), isEmpty);
 
     // The phone is added to eng again, and leaves a draft that mentions it
     // and a person this phone has not loaded. The draft's group key names no
@@ -1871,6 +1885,159 @@ void main() {
     slowFollow.complete();
     await app.settle(_listReads);
     expect(scope.read(channelGroupsProvider)[late]?.group, isNotNull);
+    await app.quit();
+  });
+
+  testWidgets('a forum post the relay refuses for a group tag reads the group '
+      'again, and sending again goes as text', (tester) async {
+    const forum = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final launchedAt = clock;
+    NostrEvent engMetadata(FakeRelay relay, {required bool mentionable}) =>
+        relay.sign(
+          kind: 39000,
+          author: relayKeys,
+          createdAt: ++clock,
+          tags: [
+            ['d', _eng],
+            ['name', 'eng'],
+            ['t', 'group'],
+            if (mentionable) ['t', 'mentionable'],
+            ['handle', 'eng'],
+            if (mentionable) ['mentionable'],
+          ],
+        );
+    final app = await AppJourney.start(
+      tester,
+      channels: {forum: 'ideas'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.stored.removeWhere(
+          (event) => event.kind == 39000 && event.getTagValue('d') == forum,
+        );
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            tags: [
+              ['d', forum],
+              ['name', 'ideas'],
+              ['t', 'forum'],
+              ['public'],
+            ],
+          ),
+          engMetadata(app.relay, mentionable: true),
+          app.relay.sign(
+            kind: EventKind.forumPost,
+            content: 'first post',
+            createdAt: launchedAt - 100,
+            author: avery,
+            tags: [
+              ['h', forum],
+            ],
+          ),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            tags: [
+              ['d', _eng],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+              ['p', avery.public],
+            ],
+          ),
+          app.relay.sign(
+            kind: EventKind.memberAddedNotification,
+            createdAt: launchedAt - 500,
+            author: relayKeys,
+            tags: [
+              ['p', app.relay.pubkey],
+              ['h', _eng],
+              ['t', 'group'],
+            ],
+          ),
+        ]);
+      },
+    );
+    // Mobile lists no forums: this one is reached from a mention of the
+    // phone in a post, and answered in its thread.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.forumPost,
+        content: 'please weigh in',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', forum],
+          ['p', app.relay.pubkey],
+        ],
+      ),
+    );
+    await app.openTab('Activity');
+    await app.settle(const Duration(seconds: 3));
+    await app.tapText('please weigh in');
+    await app.settle(const Duration(seconds: 3));
+    await tester.tap(find.byTooltip('New post'));
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.text('Write your post…'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      composer,
+      '${tester.widget<TextField>(composer).controller!.text}new idea',
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    app.expectSees(['1 member of @eng is not in this conversation']);
+    // An admin turns eng off with the prompt open, and the phone hears
+    // nothing of it. The relay rejects the post for its `g` tag.
+    _replaceMetadata(app.relay, engMetadata(app.relay, mentionable: false));
+    app.relay.rejectNext(
+      groupTagRefusal,
+      match: (event) =>
+          event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
+    );
+    await app.tapText('Invite');
+    await app.settle(const Duration(milliseconds: 500));
+    expect(app.sees('g tag must name a mentionable group'), isTrue);
+    await app.settle(const Duration(seconds: 1));
+    expect(
+      [
+        for (final event in app.relay.published)
+          if (event.kind == 9000) event.getTagValue('p'),
+      ],
+      [avery.public],
+    );
+    // The refusal made the channel list read eng again before the send
+    // button can be reached; the draft is kept.
+    await app.settle(const Duration(seconds: 10));
+    expect(find.textContaining('new idea', findRichText: true), findsOneWidget);
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    final posts = app.sent(EventKind.forumPost);
+    expect(posts, hasLength(2));
+    expect(posts.last.content, '@eng new idea');
+    expect(posts.last.tags.where((tag) => tag[0] == 'g'), isEmpty);
+    expect(
+      app.relay.published.where((event) => event.kind == 9000),
+      hasLength(1),
+    );
     await app.quit();
   });
 

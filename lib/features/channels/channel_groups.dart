@@ -52,6 +52,14 @@ class _GroupsRead {
   const _GroupsRead(this.groups, {required this.complete});
 }
 
+/// What the composer asks of the channel list when a send's group tags were
+/// refused.
+extension ChannelGroupsRefresh on ChannelsNotifier {
+  /// Schedules a list read, which reads the viewer's groups' metadata again,
+  /// coalesced with the other reads waiting.
+  void readGroupsAgain() => _noteListChanged();
+}
+
 extension _ChannelGroupReads on ChannelsNotifier {
   /// Reads again when the relay starts (or stops) routing group mentions
   /// after a list read has already run without (or with) groups.
