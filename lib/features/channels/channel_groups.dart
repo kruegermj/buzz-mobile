@@ -11,6 +11,12 @@ class _GroupReads {
   /// the next read goes to the writer pool, and reads join times again.
   bool noticed = false;
 
+  /// Group notices may have been missed (a connection dropped, or the notice
+  /// subscription reopened), so the viewer may have left and rejoined a
+  /// group in the gap: the next read reads join times again, even for the
+  /// same set of groups.
+  bool timesStale = false;
+
   /// A join-time read failed, so those groups count from the start of the
   /// history (an unknown join time) until a read succeeds.
   bool joinTimesPending = false;
@@ -21,6 +27,16 @@ class _GroupReads {
 
   /// The live metadata-edit subscriptions, by the group ids each names.
   final edits = <String, void Function()>{};
+
+  /// The groups the edit subscriptions are for as of the newest sync, and
+  /// the number of that sync: an older sync stops opening chunks the moment
+  /// a newer one has replaced the groups.
+  Set<String> wanted = const {};
+  Set<String> wantedKeys = const {};
+  int editsGeneration = 0;
+
+  /// Reopens an edit subscription the relay closed for capacity.
+  final editsRetry = _Backoff();
 }
 
 /// The viewer's groups as one refresh read them. [complete] is false when
@@ -85,7 +101,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
     String relaySelf,
   ) async {
     final strong = _groups.noticed;
+    final stale = _groups.timesStale;
     _groups.noticed = false;
+    _groups.timesStale = false;
     var read = false;
     try {
       // A group roster read opts in with `#t: ["group"]`: groups are
@@ -108,10 +126,11 @@ extension _ChannelGroupReads on ChannelsNotifier {
       );
       final ids = {for (final roster in rosters) ?roster.getTagValue('d')};
       final previous = _lifecycleRef.read(channelGroupsProvider);
-      // Join times are read once per change of the group set: the rosters
-      // carry none.
+      // Join times are read when the group set changes, and when notices
+      // may have been missed: the rosters carry none.
       final needTimes =
           strong ||
+          stale ||
           _groups.joinTimesPending ||
           !setEquals(ids, previous.keys.toSet());
       final metas = _readGroupMetadata(session, ids, relaySelf);
@@ -137,7 +156,10 @@ extension _ChannelGroupReads on ChannelsNotifier {
       }
       return null;
     } finally {
-      if (!read) _groups.noticed = _groups.noticed || strong;
+      if (!read) {
+        _groups.noticed = _groups.noticed || strong;
+        _groups.timesStale = _groups.timesStale || stale;
+      }
     }
   }
 
@@ -245,23 +267,33 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// Keeps one metadata-edit subscription per chunk of [ids]: an admin edit
   /// (kind:9002) on a group the viewer is in, which makes the relay send its
   /// metadata again, schedules a list read. Cheap: it names only the viewer's
-  /// own groups, replays nothing, and follows the set as it changes. A closed
-  /// one is opened again by the next list read.
+  /// own groups, replays nothing, and follows the set as it changes. One the
+  /// relay closes for capacity is retried with backoff, as the notice
+  /// subscriptions are; one it refuses for another reason would be refused
+  /// again, so the next list read (each launch, resume, reconnect and change)
+  /// is what tries it afresh.
   Future<void> _syncGroupEdits(Set<String> ids) async {
+    final generation = ++_groups.editsGeneration;
+    _groups.wanted = ids;
     final desired = {
       for (final chunk in chunkChannelIdsForLiveSubscriptions(ids))
         _liveChunkKey(chunk): chunk,
     };
+    _groups.wantedKeys = desired.keys.toSet();
     for (final key in _groups.edits.keys.toList()) {
       if (!desired.containsKey(key)) _groups.edits.remove(key)?.call();
     }
     final session = _lifecycleRef.read(relaySessionProvider.notifier);
     for (final MapEntry(key: key, value: chunk) in desired.entries) {
+      // A newer sync has replaced the groups: what is left of this one's
+      // chunks is its to open, not this one's.
+      if (generation != _groups.editsGeneration) return;
       if (_groups.edits.containsKey(key)) continue;
       void Function() stop = () {};
       void stopped() => stop();
       _groups.edits[key] = stopped;
       var interrupted = false;
+      var closed = false;
       try {
         stop = await session.subscribeWithStatus(
           NostrFilter(
@@ -270,9 +302,11 @@ extension _ChannelGroupReads on ChannelsNotifier {
             limit: 0,
           ),
           (_) => _noteListChanged(),
-          onClosed: (_) {
+          onClosed: (message) {
+            closed = true;
             if (identical(_groups.edits[key], stopped)) {
               _groups.edits.remove(key);
+              if (_isRelayCapacityClose(message)) _retryGroupEdits();
             }
           },
           // Edits sent while it was down are not replayed.
@@ -285,18 +319,41 @@ extension _ChannelGroupReads on ChannelsNotifier {
             }
           },
         );
-        if (!_lifecycleRef.mounted || !identical(_groups.edits[key], stopped)) {
+        final current = identical(_groups.edits[key], stopped);
+        if (!_lifecycleRef.mounted ||
+            !current ||
+            !_groups.wantedKeys.contains(key)) {
           stop();
+          if (current) _groups.edits.remove(key);
         }
       } catch (error) {
-        if (identical(_groups.edits[key], stopped)) _groups.edits.remove(key);
+        if (identical(_groups.edits[key], stopped)) {
+          _groups.edits.remove(key);
+          if (!closed) _retryGroupEdits();
+        }
         debugPrint('[ChannelsNotifier] group edits failed: $error');
       }
       if (!_lifecycleRef.mounted) return;
     }
+    if (generation == _groups.editsGeneration) _groups.editsRetry.opened();
+  }
+
+  void _retryGroupEdits() {
+    _groups.editsRetry.schedule(() {
+      if (!_lifecycleRef.mounted ||
+          _lifecycleRef.read(relaySessionProvider).status !=
+              SessionStatus.connected) {
+        return;
+      }
+      unawaited(_syncGroupEdits(_groups.wanted));
+    });
   }
 
   void _clearGroupEdits() {
+    _groups.editsGeneration++;
+    _groups.wanted = const {};
+    _groups.wantedKeys = const {};
+    _groups.editsRetry.cancel();
     for (final stop in _groups.edits.values.toList()) {
       stop();
     }

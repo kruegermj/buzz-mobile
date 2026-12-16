@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' show max;
 
 import 'package:buzz/app.dart';
+import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/shared/relay/relay.dart';
@@ -28,6 +29,8 @@ const _random = '44444444-4444-4444-8444-444444444444';
 const _launch = '66666666-6666-4666-8666-666666666666';
 // A channel nothing mentions a group in.
 const _projects = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+// A quiet channel: one old mention of a group, under many newer ones elsewhere.
+const _quiet = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 // A mentionable group of 33, the phone among them: 32 others.
 const _staff = '77777777-7777-4777-8777-777777777777';
 // A group whose handle a person in general shares.
@@ -95,7 +98,12 @@ void main() {
     var relayInfo = Completer<void>()..complete();
     final app = await AppJourney.start(
       tester,
-      channels: {_general: 'general', _random: 'random', _projects: 'projects'},
+      channels: {
+        _general: 'general',
+        _random: 'random',
+        _projects: 'projects',
+        _quiet: 'quiet',
+      },
       overrides: [
         // Profile parsing is real, off the isolate fake async can't run.
         profileEventBatchParserProvider.overrideWithValue(
@@ -320,9 +328,8 @@ void main() {
     );
     await app.settle();
     app.expectSees(['launch moved to monday']);
-    // Nothing reads group mentions again on a timer: one the relay dropped
-    // without saying so waits for the next connection, resume or change in
-    // the phone's groups.
+    // A mention the relay dropped without saying so is found by the periodic
+    // read of group mentions (NIP-LM), once per interval.
     int groupReads() => [
       for (final req in app.relay.reqs)
         for (final filter in req.skip(2).whereType<Map>())
@@ -342,8 +349,8 @@ void main() {
       ),
     ]);
     await app.settle(const Duration(minutes: 11));
-    expect(groupReads(), readsBefore);
-    expect(app.sees('retro at four'), isFalse);
+    expect(groupReads(), readsBefore + 2);
+    expect(app.sees('retro at four'), isTrue);
     await app.openTab('Messages');
 
     await app.tapText('general');
@@ -650,6 +657,68 @@ void main() {
       findsOneWidget,
     );
 
+    // The relay turns ops off after the picker listed it, and the phone is
+    // not in it, so nothing tells the phone. The send reads the group again:
+    // it goes as text, with no `g` and nobody invited for it.
+    NostrEvent groupOff(String id, String handle) => app.relay.sign(
+      kind: 39000,
+      author: relayKeys,
+      createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 60,
+      tags: [
+        ['d', id],
+        ['name', handle],
+        ['t', 'group'],
+        ['handle', handle],
+      ],
+    );
+    await openComposer();
+    await tester.enterText(composer, '@ops');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('ops')));
+    await app.settle(const Duration(seconds: 1));
+    _replaceMetadata(app.relay, groupOff(_ops, 'ops'));
+    await tester.enterText(composer, '${draft()}is closed');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    expect(app.sees('members of @ops'), isFalse);
+    final closed = app.sent(EventKind.streamMessage).last;
+    expect(closed.content, '@ops is closed');
+    expect(closed.tags.where((tag) => tag[0] == 'g'), isEmpty);
+    expect(app.relay.published.where((event) => event.kind == 9000), isEmpty);
+
+    // The relay can still refuse one: a group turned off between the read
+    // and the send. The send says so, and sending again goes as text.
+    final manyZero = _manyGroup(0);
+    await openComposer();
+    await tester.enterText(composer, '@many0');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(
+      find.descendant(of: popover, matching: find.text('many0')),
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(composer, '${draft()}is closed');
+    await app.settle(const Duration(seconds: 1));
+    bool namesMany(NostrEvent event) =>
+        event.tags.any((tag) => tag[0] == 'g' && tag[1] == manyZero);
+    app.relay.rejectNext(groupTagRefusal, match: namesMany);
+    app.relay.onPublish = (event) {
+      if (namesMany(event)) {
+        _replaceMetadata(app.relay, groupOff(manyZero, 'many0'));
+      }
+    };
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    expect(app.sees('g tag must name a mentionable group'), isTrue);
+    app.relay.onPublish = null;
+    // The notice goes away before the send button can be reached.
+    await app.settle(const Duration(seconds: 10));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    final retried = app.sent(EventKind.streamMessage).last;
+    expect(retried.content, '@many0 is closed');
+    expect(retried.tags.where((tag) => tag[0] == 'g'), isEmpty);
+
     // The phone is added to eng again, and leaves a draft that mentions it
     // and a person this phone has not loaded. The draft's group key names no
     // profile, so it is never asked of the relay as an author.
@@ -713,6 +782,31 @@ void main() {
         ],
       ),
     ]);
+    // More mentions of eng than one page holds, the oldest in a channel
+    // nothing else mentions a group in.
+    app.relay.seed([
+      app.relay.sign(
+        kind: EventKind.streamMessage,
+        content: '@eng the quiet one',
+        createdAt: ++clock,
+        author: avery,
+        tags: [
+          ['h', _quiet],
+          ['g', _eng],
+        ],
+      ),
+      for (var i = 0; i < 60; i++)
+        app.relay.sign(
+          kind: EventKind.streamMessage,
+          content: '@eng busy $i',
+          createdAt: ++clock,
+          author: avery,
+          tags: [
+            ['h', _random],
+            ['g', _eng],
+          ],
+        ),
+    ]);
     relayInfo = Completer<void>();
     await app.launch();
     await app.openTab('Messages');
@@ -741,6 +835,8 @@ void main() {
     final wholeWindow = launchedAt - 86400;
     expect(sinces(_random).last, lessThan(wholeWindow));
     expect(sinces(_projects).last, greaterThan(wholeWindow));
+    // Its mention is older than the newest 50, and still found.
+    expect(sinces(_quiet).last, lessThan(wholeWindow));
 
     // The restored draft's group key and its person are both in the open
     // composer, and only real keys were ever asked for as authors.
@@ -1097,6 +1193,50 @@ void main() {
       isTrue,
     );
 
+    Future<void> background() async {
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await app.settle();
+    }
+
+    void resume() {
+      for (final state in [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+    }
+
+    // NIP-LM's periodic read: the group mentions alone, once an interval
+    // while the phone is in the foreground and connected, and none while it
+    // is in the background.
+    final fullQuiet = fullReads();
+    final groupsQuiet = groupReads();
+    for (var i = 0; i < 3; i++) {
+      await app.settle(
+        groupMentionsRecoveryInterval + const Duration(seconds: 10),
+      );
+    }
+    expect(groupReads(), groupsQuiet + 3);
+    expect(fullReads(), fullQuiet);
+    await background();
+    final groupsAway = groupReads();
+    for (var i = 0; i < 2; i++) {
+      await app.settle(
+        groupMentionsRecoveryInterval + const Duration(seconds: 10),
+      );
+    }
+    expect(groupReads(), groupsAway);
+    resume();
+    await app.settle(_listReads);
+
     final fullConnected = fullReads();
     final groupsConnected = groupReads();
     app.relay.drop();
@@ -1105,6 +1245,70 @@ void main() {
     expect(groupReads(), groupsConnected + 1);
     expect(scopes, everyElement(greaterThan(0)));
     scopeListener.close();
+
+    // The phone leaves eng and is added back while it is offline: the
+    // notices are stored, and none comes live. The group is the same one, but
+    // the phone counts its mentions from the new join, so the join times are
+    // read again on reconnecting.
+    final joinedBefore = container.read(myMentionableGroupsProvider)[_eng];
+    expect(joinedBefore, isNotNull);
+    final left = ++clock;
+    final gap = ++clock;
+    final rejoined = ++clock;
+    final whileOut = app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: '@eng while you were out',
+      createdAt: gap,
+      author: avery,
+      tags: [
+        ['h', _general],
+        ['g', _eng],
+      ],
+    );
+    app.relay.seed([
+      notice(app.relay, _eng, EventKind.memberRemovedNotification, at: left),
+      whileOut,
+      notice(app.relay, _eng, EventKind.memberAddedNotification, at: rejoined),
+    ]);
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(container.read(myMentionableGroupsProvider)[_eng], rejoined);
+    // A mention from the gap, before the new join, is not one of the phone's.
+    expect(
+      container.read(activityProvider).value!.mentions.map((item) => item.id),
+      isNot(contains(whileOut.id)),
+    );
+
+    // The same when only the group notices' subscription is down: the relay
+    // closes it for capacity, and the retry that reopens it finds a leave and
+    // a rejoin it missed.
+    app.relay.closeLive(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(
+                EventKind.memberAddedNotification,
+              ) ==
+              true &&
+          (filter['#t'] as List?)?.contains('group') == true,
+      'error: too many subscriptions',
+    );
+    await app.settle(const Duration(seconds: 1));
+    final rejoinedAgain = (clock += 3);
+    app.relay.seed([
+      notice(
+        app.relay,
+        _eng,
+        EventKind.memberRemovedNotification,
+        at: rejoinedAgain - 1,
+      ),
+      notice(
+        app.relay,
+        _eng,
+        EventKind.memberAddedNotification,
+        at: rejoinedAgain,
+      ),
+    ]);
+    await app.settle(const Duration(seconds: 60));
+    expect(container.read(myMentionableGroupsProvider)[_eng], rejoinedAgain);
 
     // The phone left design: a mention after that is ordinary, and the one
     // that counted while it was in the group no longer does.
@@ -1152,27 +1356,6 @@ void main() {
     bool groupRoster(Map<String, dynamic> filter) =>
         (filter['kinds'] as List?)?.contains(39002) == true &&
         (filter['#t'] as List?)?.contains('group') == true;
-    Future<void> background() async {
-      for (final state in [
-        AppLifecycleState.inactive,
-        AppLifecycleState.hidden,
-        AppLifecycleState.paused,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
-      await app.settle();
-    }
-
-    void resume() {
-      for (final state in [
-        AppLifecycleState.hidden,
-        AppLifecycleState.inactive,
-        AppLifecycleState.resumed,
-      ]) {
-        tester.binding.handleAppLifecycleStateChanged(state);
-      }
-    }
-
     await background();
     final slow = app.relay.delayQuery(groupRoster);
     resume();
@@ -1203,4 +1386,147 @@ void main() {
     expect(app.badges['random'], 'Unread');
     await app.quit();
   });
+
+  testWidgets('an older read of the groups opens no edit subscription once a '
+      'newer one has replaced them', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    // 150 groups with the phone in each: two chunks of edit subscriptions.
+    final ids = ([for (var i = 0; i < 150; i++) _bulkGroup(i)]..sort());
+    NostrEvent roster(FakeRelay relay, String id, {required bool phoneIn}) =>
+        relay.sign(
+          kind: 39002,
+          author: relayKeys,
+          createdAt: ++clock,
+          tags: [
+            ['d', id],
+            ['t', 'group'],
+            if (phoneIn) ['p', relay.pubkey],
+            ['p', avery.public],
+          ],
+        );
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          for (final id in ids) roster(app.relay, id, phoneIn: true),
+        ]);
+      },
+    );
+    await app.openTab('Messages');
+    await app.settle(_listReads);
+    Iterable<Set<String>> editReqs(int from) => [
+      for (final req in app.relay.reqs.skip(from))
+        for (final filter in req.skip(2).whereType<Map>())
+          if ((filter['kinds'] as List?)?.contains(
+                EventKind.nip29EditMetadata,
+              ) ==
+              true)
+            if (((filter['#h'] as List?) ?? const []).any(ids.contains))
+              {...?filter['#h'] as List?}.cast<String>(),
+    ];
+    expect(editReqs(0).map((chunk) => chunk.length).toList()..sort(), [
+      22,
+      128,
+    ]);
+
+    // Ten groups drop the phone, which re-chunks the rest; the new chunks'
+    // REQs are slow to be admitted. Before the first is, 135 more drop it:
+    // the phone is left in five. The older read has nothing more to open.
+    final from = app.relay.reqs.length;
+    final held = app.relay.holdReq(
+      match: (filter) =>
+          (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+              true &&
+          ((filter['#h'] as List?) ?? const []).any(ids.contains),
+    );
+    Future<void> leave(Iterable<String> left, {bool notify = true}) async {
+      for (final id in left) {
+        app.relay.stored.removeWhere(
+          (event) => event.kind == 39002 && event.getTagValue('d') == id,
+        );
+        app.relay.seed([roster(app.relay, id, phoneIn: false)]);
+      }
+      if (!notify) return;
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.memberRemovedNotification,
+          createdAt: ++clock,
+          author: relayKeys,
+          tags: [
+            ['p', app.relay.pubkey],
+            ['h', left.first],
+            ['t', 'group'],
+          ],
+        ),
+      );
+    }
+
+    final afterFirst = ids.sublist(10);
+    await leave(ids.take(10));
+    // Until the first of its chunks has been asked for.
+    for (var i = 0; i < 100 && editReqs(from).isEmpty; i++) {
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    expect(editReqs(from), isNotEmpty);
+    // The phone resumes, reading the list afresh.
+    await leave(afterFirst.sublist(5), notify: false);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await app.settle(const Duration(seconds: 5));
+    held.complete();
+    await app.settle(_listReads);
+    final obsolete = afterFirst.sublist(128).toSet();
+    expect(
+      editReqs(from).where((chunk) => chunk.any(obsolete.contains)),
+      isEmpty,
+      reason: '${editReqs(from).map((c) => c.length).toList()}',
+    );
+
+    // The relay closes the edit subscription for capacity: it is asked for
+    // again after a backoff. One it refuses for another reason is not asked
+    // for again on its own (the next list read tries it afresh).
+    bool editsOfFive(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+            true &&
+        ((filter['#h'] as List?) ?? const []).any(afterFirst.take(5).contains);
+    int askedFor() => app.relay.reqs
+        .where(
+          (req) =>
+              req.skip(2).whereType<Map<String, dynamic>>().any(editsOfFive),
+        )
+        .length;
+    var asked = askedFor();
+    app.relay.closeLive(editsOfFive, 'error: too many subscriptions');
+    await app.settle(const Duration(seconds: 15));
+    expect(askedFor(), asked + 1);
+    asked = askedFor();
+    app.relay.closeLive(editsOfFive, 'restricted: not allowed');
+    await app.settle(const Duration(minutes: 2));
+    expect(askedFor(), asked);
+    await app.quit();
+  });
 }
+
+String _bulkGroup(int i) =>
+    '77777777-7777-4777-8777-${i.toRadixString(16).padLeft(12, '0')}';

@@ -443,6 +443,7 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     for (final sub in [_listNotices, _groupNotices]) {
       if (sub.reopened && sub.unsubscribe != null && !sub.interrupted) {
         _channelListChanges++;
+        if (identical(sub, _groupNotices)) _groups.timesStale = true;
       }
       sub.reopened = false;
     }

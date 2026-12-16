@@ -155,14 +155,19 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   // asked about below, and every member counts toward the recipient limit
   // once the outside choice is made ([_NonMemberMentionScan.checkReach]).
   final requested = selectedMentions;
+  // The relay refuses more than 32 distinct groups in one event: said before
+  // anything is read or anyone is asked about.
+  checkMentionedGroups([for (final m in requested) ?m.groupId]);
+  // The relay refuses a group it turned off since the picker read it: the
+  // ones the viewer is not in are read once more before anything is decided.
+  await refreshOutsideGroups(ref.read, [
+    for (final candidate in selectedMentions) ?candidate.groupId,
+  ]);
   selectedMentions = _withCurrentGroups(ref.read, selectedMentions);
   final groupPicks = [
     for (final candidate in selectedMentions)
       if (candidate.isGroup) candidate,
   ];
-  // The relay refuses more than 32 distinct groups in one event: said before
-  // any roster is read or anyone is asked about.
-  checkMentionedGroups([for (final group in groupPicks) group.groupId!]);
   // A group pick kept as text (see [_restoredGroupCandidates]) is no one.
   selectedMentions = [
     for (final candidate in selectedMentions)
@@ -464,8 +469,10 @@ class _OutgoingMentions {
   /// Drops each group the relay stopped offering since the scan, as a send
   /// that waited on an upload may find: its `g` tag goes, and so do the
   /// people invited only for it, so nobody is added for a mention the relay
-  /// would refuse. Run right before the first add.
-  void dropVanishedGroups(_Read read) {
+  /// would refuse. Run right before the first add, after reading the
+  /// invited groups' metadata afresh: a prompt or an upload can take a while.
+  Future<void> dropVanishedGroups(_Read read) async {
+    await refreshOutsideGroups(read, _invitedGroupMembers.keys);
     final gone = _vanishedGroups(read, groupIds);
     if (gone.isEmpty) return;
     referenceTags.removeWhere((tag) => tag[0] == 'g' && gone.contains(tag[1]));

@@ -29,6 +29,10 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
   _subscriptions = [];
   Completer<void>? mentionFetchGate;
 
+  /// Holds the next HTTP query's answer, which describes the relay as of when
+  /// it was asked, until it completes.
+  Completer<void>? heldQuery;
+
   /// Holds the group-mention (`#g`) history read until it completes.
   Completer<void>? groupFetchGate;
   int groupFetchCount = 0;
@@ -129,7 +133,11 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
       }
     }
     // Like the production bridge: each filter's results, concatenated.
-    return [for (final filter in filters) ..._window(filter)];
+    final answer = [for (final filter in filters) ..._window(filter)];
+    final held = heldQuery;
+    heldQuery = null;
+    if (held != null) await held.future;
+    return answer;
   }
 
   @override
@@ -798,6 +806,61 @@ void main() {
         );
         expect(container.read(activityProvider).value!.complete, isTrue);
       });
+
+      test(
+        'a read retired by a rebuild never replaces the newer feed',
+        () async {
+          final (container, session) = await start(mentioned: true);
+          // The first read is asked before anything is mentioned, and answers
+          // after a rebuild has published a feed that holds the mention.
+          final held = session.heldQuery = Completer<void>();
+          container.listen(activityProvider, (_, _) {});
+          await _waitFor(() => session.heldQuery == null);
+          session.seed(
+            NostrEvent(
+              id: 'direct-mention',
+              pubkey: 'agent_pk',
+              createdAt: 1_700_000_200,
+              kind: 9,
+              tags: const [
+                ['h', 'channel-1'],
+                ['p', 'me_pk'],
+              ],
+              content: 'hello',
+              sig: '',
+            ),
+          );
+          container.invalidate(activityProvider);
+          await _waitFor(
+            () =>
+                container
+                    .read(activityProvider)
+                    .value
+                    ?.mentions
+                    .map((item) => item.id)
+                    .contains('direct-mention') ??
+                false,
+          );
+          held.complete();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          // The group mentions merge into the newer feed's inputs.
+          session.groupFetchGate!.complete();
+          await _waitFor(
+            () =>
+                container
+                    .read(activityProvider)
+                    .value
+                    ?.mentions
+                    .map((item) => item.id)
+                    .contains('group-mention') ??
+                false,
+          );
+          expect(
+            container.read(activityProvider).value!.mentions.map((i) => i.id),
+            contains('direct-mention'),
+          );
+        },
+      );
 
       test('landing with nothing leaves the feed complete', () async {
         final (container, session) = await start(mentioned: false);

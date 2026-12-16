@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:hooks_riverpod/misc.dart' show ProviderListenable;
 
 import '../../../shared/mentions/mention_tags.dart';
 
@@ -205,6 +206,100 @@ class CommunityGroupsNotifier
     return memo.groups = previous != null && mapEquals(previous, groups)
         ? previous
         : groups;
+  }
+
+  /// Reads the metadata of [ids] afresh and replaces what the cache holds for
+  /// them: a group the relay no longer marks mentionable (or no longer has)
+  /// goes. One read, for a few ids. A failed read changes nothing.
+  Future<void> refreshGroups(Set<String> ids) async {
+    final author = ref.read(mentionableGroupsRelayProvider).value?.self;
+    if (ids.isEmpty || author == null) return;
+    final List<NostrEvent> events;
+    try {
+      events = await ref
+          .read(relaySessionProvider.notifier)
+          .fetchHistory(
+            NostrFilter(
+              kinds: const [39000],
+              authors: [author],
+              tags: {'#d': ids.toList()..sort()},
+              limit: ids.length,
+            ),
+          );
+    } catch (error) {
+      debugPrint('[CommunityGroups] group refresh failed: $error');
+      return;
+    }
+    if (!ref.mounted) return;
+    final found = mentionableGroupsFromEvents(events, author);
+    forget(ids.where((id) => !found.containsKey(id)));
+    if (found.isEmpty) return;
+    _install({...?(state.value ?? _memo.groups), ...found});
+  }
+
+  /// Drops [ids] from the cache, for groups the relay turned off or refused.
+  void forget(Iterable<String> ids) {
+    final held = state.value ?? _memo.groups;
+    if (held == null || !held.keys.any(ids.contains)) return;
+    _install({
+      for (final entry in held.entries)
+        if (!ids.contains(entry.key)) entry.key: entry.value,
+    });
+  }
+
+  _GroupsMemo get _memo => ref.read(_groupsMemoProvider);
+
+  void _install(Map<String, MentionableGroup> groups) {
+    final held = state.value ?? _memo.groups;
+    if (held != null && mapEquals(held, groups)) return;
+    _memo.groups = groups;
+    state = AsyncData(groups);
+  }
+}
+
+/// Reads a provider, as a widget's `ref.read` or a container's `read`.
+typedef ReadProvider = T Function<T>(ProviderListenable<T> provider);
+
+/// Before a send relies on the picked [groupIds], reads the metadata of those
+/// the viewer is not in again: the picker's list is read once per
+/// connection, and the relay refuses a `g` tag for a group turned off since.
+/// The viewer's own groups are kept current by the channel list.
+Future<void> refreshOutsideGroups(
+  ReadProvider read,
+  Iterable<String> groupIds,
+) async {
+  try {
+    final mine = read(channelGroupsProvider);
+    final outside = {
+      for (final id in groupIds)
+        if (!mine.containsKey(id)) id,
+    };
+    if (outside.isEmpty) return;
+    await read(_communityGroupsProvider.notifier).refreshGroups(outside);
+  } catch (error) {
+    debugPrint('[CommunityGroups] group refresh failed: $error');
+  }
+}
+
+/// What the relay says when a `g` tag names a group that is not mentionable.
+const groupTagRefusal = 'invalid: g tag must name a mentionable group';
+
+/// After the relay refused a send's `g` tag, forgets its groups the viewer
+/// is not in, so a retry sends them as text.
+void forgetRefusedGroups(
+  ReadProvider read,
+  Object error,
+  Iterable<String> groupIds,
+) {
+  if (!error.toString().contains(groupTagRefusal)) return;
+  try {
+    final mine = read(channelGroupsProvider);
+    read(_communityGroupsProvider.notifier).forget([
+      for (final id in groupIds)
+        if (!mine.containsKey(id)) id,
+    ]);
+  } catch (error) {
+    debugPrint('[CommunityGroups] forget failed: $error');
   }
 }
 

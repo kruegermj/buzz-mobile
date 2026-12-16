@@ -299,6 +299,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         _liveChunksRetry.cancel();
         _listNotices.onConnected();
         _groupNotices.onConnected();
+        _groups.timesStale = true;
         // Live events sent while disconnected are not replayed, so the list
         // may have changed. Counting that lets a failed read be retried.
         _channelListChanges++;

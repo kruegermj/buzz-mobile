@@ -27,6 +27,7 @@ Future<void> _sendTextOnlyDraft({
   required FocusNode focusNode,
   required VoidCallback clearComposer,
   required Future<void> Function() addMentionedNonMembers,
+  required _Read read,
   required _ComposeDraftPayload payload,
   required _OutgoingMentions outgoing,
   required ComposeBarOnSend onSend,
@@ -136,6 +137,7 @@ Future<void> _sendTextOnlyDraft({
     restoreClearedDraft();
     _reportSendCancelledByCommunitySwitch(messenger);
   } catch (error) {
+    forgetRefusedGroups(read, error, outgoing.groupIds);
     // The caller runs unawaited, so surface publish failures and restore the
     // sent draft unless the user has already started a new one.
     restoreClearedDraft();

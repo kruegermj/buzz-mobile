@@ -2,6 +2,11 @@
 // ignore_for_file: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
 part of 'channels_provider.dart';
 
+/// The page size, and the most pages, of the read of an entered group's
+/// mentions.
+const _enteredMentionsPage = 50;
+const _enteredMentionPages = 6;
+
 /// Synced thread follow choices in unread admission and re-evaluation.
 extension _ChannelThreadFollows on ChannelsNotifier {
   Set<String> _followedRootIds() =>
@@ -91,7 +96,8 @@ extension _ChannelThreadFollows on ChannelsNotifier {
   /// joined them (the same read Activity makes), and has only the channels
   /// holding one catch up again, as for a widened follow. Nothing else is
   /// touched, and nothing runs when the groups did not change, as on a
-  /// reconnect. A failed read has every channel catch up again.
+  /// reconnect. A failed read, or one too long to read through, has every
+  /// channel catch up again.
   Future<void> _catchUpEnteredGroups(GroupMentionScope entered) async {
     final myPk = ref.read(myPubkeyProvider);
     if (myPk == null) return;
@@ -100,27 +106,27 @@ extension _ChannelThreadFollows on ChannelsNotifier {
         : entered.values.whereType<int>().reduce(min);
     Set<String>? channelIds;
     try {
-      final events = await ref
-          .read(relaySessionProvider.notifier)
-          .fetchHistory(
-            NostrFilter(
-              kinds: groupMentionKinds,
-              tags: {'#g': entered.keys.toList()..sort()},
-              since: since,
-              limit: 50,
-            ),
-          );
-      final groups = ref.read(myMentionableGroupsProvider);
-      channelIds = {
-        for (final event in events)
-          if (tagsAddress(
-            event.tags,
-            myPk,
-            groups: groups,
-            createdAt: event.createdAt,
-          ))
-            ?event.channelId,
-      };
+      final events = await _readEnteredGroupMentions(
+        NostrFilter(
+          kinds: groupMentionKinds,
+          tags: {'#g': entered.keys.toList()..sort()},
+          since: since,
+          limit: _enteredMentionsPage,
+        ),
+      );
+      if (events != null) {
+        final groups = ref.read(myMentionableGroupsProvider);
+        channelIds = {
+          for (final event in events)
+            if (tagsAddress(
+              event.tags,
+              myPk,
+              groups: groups,
+              createdAt: event.createdAt,
+            ))
+              ?event.channelId,
+        };
+      }
     } catch (error) {
       debugPrint('[ChannelsNotifier] group mention catch-up failed: $error');
     }
@@ -133,6 +139,37 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       channelIds.forEach(_unreadCaughtUpByChannel.remove);
     }
     unawaited(_refreshInBackground(queueIfBusy: true));
+  }
+
+  /// Every event [filter] matches, a page at a time and newest first, or null
+  /// when there are more than a few pages of them.
+  Future<List<NostrEvent>?> _readEnteredGroupMentions(
+    NostrFilter filter,
+  ) async {
+    final session = ref.read(relaySessionProvider.notifier);
+    final events = <NostrEvent>[];
+    var page = filter;
+    for (var pages = 0; pages < _enteredMentionPages; pages++) {
+      final fetched = await session.fetchHistory(page);
+      events.addAll(fetched);
+      if (fetched.length < _enteredMentionsPage) return events;
+      // The oldest row, and among those with its time the highest id: the
+      // cursor for the page after it.
+      final last = fetched.reduce(
+        (a, b) => a.createdAt != b.createdAt
+            ? (a.createdAt < b.createdAt ? a : b)
+            : (a.id.compareTo(b.id) >= 0 ? a : b),
+      );
+      page = NostrFilter(
+        kinds: filter.kinds,
+        tags: filter.tags,
+        since: filter.since,
+        limit: filter.limit,
+        until: last.createdAt,
+        extensions: {'before_id': last.id},
+      );
+    }
+    return null;
   }
 
   /// Records again every kept unread message that names a group, with the

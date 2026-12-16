@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
@@ -64,6 +65,90 @@ void main() {
       expect(container.read(mentionableGroupsEnabledProvider), isTrue);
       expect(discoveryReads, 2);
       expect(otherRequests, isEmpty);
+    });
+  });
+
+  group('a send relies on current groups', () {
+    const opsId = '88888888-8888-4888-8888-888888888888';
+
+    // The relay turns ops off after the picker listed it.
+    ({ProviderContainer container, FakeRelay relay, nostr.Keys keys}) start(
+      FakeAsync async,
+    ) {
+      final relay = FakeRelay();
+      final keys = nostr.Keys.generate();
+      NostrEvent ops({required bool mentionable}) => relay.sign(
+        kind: 39000,
+        author: keys,
+        tags: [
+          ['d', opsId],
+          ['name', 'ops'],
+          ['t', 'group'],
+          if (mentionable) ['t', 'mentionable'],
+          ['handle', 'ops'],
+          if (mentionable) ['mentionable'],
+        ],
+      );
+      relay.seed([ops(mentionable: true)]);
+      final container = ProviderContainer(
+        overrides: [
+          ...relay.overrides,
+          verifiedProfileDiscoveryFetchProvider.overrideWith(
+            (ref) =>
+                () async => {
+                  'self': keys.public,
+                  'supported_extensions': ['buzz-mentionable-groups'],
+                },
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.listen(relaySessionProvider, (_, _) {});
+      container.listen(mentionableGroupsProvider, (_, _) {});
+      async.elapse(const Duration(seconds: 2));
+      expect(container.read(mentionableGroupsProvider).value, contains(opsId));
+      relay.stored.removeWhere((event) => event.kind == 39000);
+      relay.seed([ops(mentionable: false)]);
+      return (container: container, relay: relay, keys: keys);
+    }
+
+    test('a group turned off since the picker read it is read again', () {
+      fakeAsync((async) {
+        final run = start(async);
+        // The picker's list is read once per connection: still stale.
+        expect(
+          run.container.read(mentionableGroupsProvider).value,
+          contains(opsId),
+        );
+        unawaited(refreshOutsideGroups(run.container.read, [opsId]));
+        async.elapse(const Duration(seconds: 2));
+        expect(
+          run.container.read(mentionableGroupsProvider).value,
+          isNot(contains(opsId)),
+        );
+      });
+    });
+
+    test('a group the relay refused is forgotten, for that refusal only', () {
+      fakeAsync((async) {
+        final run = start(async);
+        forgetRefusedGroups(run.container.read, 'invalid: event rejected', [
+          opsId,
+        ]);
+        expect(
+          run.container.read(mentionableGroupsProvider).value,
+          contains(opsId),
+        );
+        forgetRefusedGroups(
+          run.container.read,
+          'invalid: g tag must name a mentionable group',
+          [opsId],
+        );
+        expect(
+          run.container.read(mentionableGroupsProvider).value,
+          isNot(contains(opsId)),
+        );
+      });
     });
   });
 }
