@@ -815,8 +815,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       final times = needTimes
           ? _readGroupJoinTimes(session, myPk, fence)
           : Future<_GroupNotices?>.value(null);
-      final metadata = await _fenced(fence, metas);
-      final noticed = await _fenced(fence, times);
+      // Both reads are awaited together: one that fails or is retired first
+      // must not leave the other's error without a listener.
+      final (metadata, noticed) = await _fenced(fence, (metas, times).wait);
       final joined = noticed?.joinedAt;
       _groups.joinTimesPending = needTimes && joined == null;
       // A group the relay's answer lacks is off. When there is no answer,

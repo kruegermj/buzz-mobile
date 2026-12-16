@@ -5393,6 +5393,60 @@ void main() {
     });
   }
 
+  bool readsAddedNotices(Map<String, dynamic> filter) =>
+      (filter['kinds'] as List?)?.contains(EventKind.memberAddedNotification) ==
+      true;
+
+  // The reads of a group's metadata and of its join times run together. A
+  // refresh that starts while they are out retires them; the one that answers
+  // first must not leave the other's retirement without a listener.
+  for (final metadataFirst in [false, true]) {
+    testWidgets('a refresh that retires a group read while its metadata and a '
+        'join-time page are out reports no uncaught error, '
+        '${metadataFirst ? 'the metadata' : 'the page'} answering first', (
+      tester,
+    ) async {
+      late final Completer<void> metadata;
+      late final Completer<void> page;
+      final run = await startFollowingGroups(
+        tester,
+        groups: const [(_eng, 'eng')],
+        beforeLaunch: (app) {
+          metadata = app.relay.holdReq(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                filter['authors'] != null &&
+                filter['#d'] != null,
+          );
+          page = app.relay.delayQuery(readsAddedNotices);
+        },
+      );
+      final app = run.app;
+      await app.settle(const Duration(seconds: 1));
+      // Another refresh starts, and the first read is retired.
+      unawaited(run.container.read(channelsProvider.notifier).refresh());
+      // The new refresh has begun its own read of the join times: the first
+      // is retired by now.
+      int pageReads() => [
+        for (final query in app.relay.queries) ...query,
+      ].where(readsAddedNotices).length;
+      for (var i = 0; i < 60 && pageReads() < 2; i++) {
+        await app.settle(const Duration(milliseconds: 100));
+      }
+      expect(pageReads(), greaterThan(1));
+      for (final held in metadataFirst ? [metadata, page] : [page, metadata]) {
+        held.complete();
+        await app.settle(const Duration(seconds: 1));
+      }
+      await app.settle(const Duration(seconds: 3));
+      expect(
+        run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+        'eng',
+      );
+      await app.quit();
+    });
+  }
+
   testWidgets('a refused subscription for the phone’s mentions leaves its '
       'groups’ alone', (tester) async {
     final run = await startFollowingGroups(
