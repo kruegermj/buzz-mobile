@@ -515,7 +515,11 @@ class _FeedCard extends HookConsumerWidget {
                     ? (openOnStack
                           ? '$mentionAuthor mentioned you'
                           : '$mentionAuthor mentioned you in')
-                    : mentionTitle(mentionAuthor, direct: false)
+                    // Before the channel name, "a group you're in" would
+                    // read as if the group were the channel.
+                    : (openOnStack
+                          ? mentionTitle(mentionAuthor, direct: false)
+                          : '$mentionAuthor mentioned your group in')
               : null,
           source: switch ((threadCard, openOnStack)) {
             (true, true) => 'Thread reply',
