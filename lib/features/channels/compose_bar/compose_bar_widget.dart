@@ -659,10 +659,6 @@ class ComposeBar extends HookConsumerWidget {
         }
       }
 
-      // Read from the container, which outlives this widget while an upload
-      // runs: a send the relay rejects for its `g` tags reads those groups
-      // again.
-      final read = ProviderScope.containerOf(context, listen: false).read;
       Future<void> addMentionedNonMembers() => outgoing.addNonMembers(
         channelActions,
         scan: scan,
@@ -684,7 +680,6 @@ class ComposeBar extends HookConsumerWidget {
             focusNode: focusNode,
             clearComposer: clearComposer,
             addMentionedNonMembers: addMentionedNonMembers,
-            read: read,
             payload: _ComposeDraftPayload.fromDraft(
               text: text,
               attachments: const [],
@@ -770,7 +765,6 @@ class ComposeBar extends HookConsumerWidget {
             }
             _reportSentGifs(queuedAttachments);
           } catch (error) {
-            refreshRefusedGroups(read, error, outgoing.groupIds);
             if (cancellation.isCancelled) return;
             if (context.mounted && attachments.current) {
               uploadError.value = _formatUploadError(error);

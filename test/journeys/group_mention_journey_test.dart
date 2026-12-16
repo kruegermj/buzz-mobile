@@ -445,9 +445,8 @@ void main() {
     // the prompt open an admin turns eng off, and the phone hears nothing of
     // it. The sender confirmed Avery, so Avery is added as shown, with no
     // second look at eng. The relay rejects the message for its `g` tag: the
-    // send fails as any other, with the draft kept. The refusal makes the
-    // channel list read eng again, so sending again goes out as text and adds
-    // nobody more.
+    // send fails as any other, with the draft kept. Sending again reads eng
+    // afresh, so it goes out as text and adds nobody more.
     await openComposer();
     await tester.enterText(find.byType(TextField), '@en');
     await app.settle(const Duration(seconds: 1));
@@ -496,7 +495,7 @@ void main() {
     expect(app.sees('g tag must name a mentionable group'), isFalse);
 
     // Two groups, and only one of them is off: eng, which the phone is in,
-    // and ops, which it is not. The refusal reads both again, and sending
+    // and ops, which it is not. Sending reads both afresh, and sending
     // again keeps ops as a group and sends eng as text.
     await adminEditsEng(mentionable: true);
     await app.settle(const Duration(seconds: 10));
@@ -931,6 +930,21 @@ void main() {
     await app.quit();
   });
 
+  // The reads of group metadata by id that a send makes of the groups it names.
+  int sendTimeReads(FakeRelay relay) => relay.reqs
+      .where(
+        (req) => req
+            .skip(2)
+            .any(
+              (filter) =>
+                  filter is Map &&
+                  (filter['kinds'] as List?)?.contains(39000) == true &&
+                  (filter['#t'] as List?)?.contains('mentionable') == true &&
+                  filter['#d'] != null,
+            ),
+      )
+      .length;
+
   bool readsGroupRoster(Map<String, dynamic> filter) =>
       (filter['kinds'] as List?)?.contains(39002) == true &&
       (filter['#t'] as List?)?.contains('group') == true;
@@ -948,13 +962,13 @@ void main() {
     }
   }
 
-  // A channel refresh may replace the read the refusal started, so that read
-  // installs nothing: the send then waits for the refresh's read instead.
+  // A refused send is a failed send: sending again reads the group again and
+  // sends it as text, with a channel refresh in between or not.
   for (final refresh in [false, true]) {
     testWidgets(
       'a forum post the relay refuses for a group tag reads the group '
       'again, and sending again goes as text'
-      '${refresh ? ', though a refresh replaces that read' : ''}',
+      '${refresh ? ', with a refresh before the retry' : ''}',
       (tester) async {
         const forum = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
         final relayKeys = nostr.Keys.generate();
@@ -1084,13 +1098,7 @@ void main() {
               event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
         );
         final lists = _listRosterQueries(app.relay);
-        final reread = app.relay.holdReq(
-          (filter) =>
-              (filter['kinds'] as List?)?.contains(39000) == true &&
-              filter['#d'] != null &&
-              filter['#t'] == null &&
-              (filter['authors'] as List?)?.contains(relayKeys.public) == true,
-        );
+        final reads = sendTimeReads(app.relay);
         await app.tapText('Invite');
         await app.settle(const Duration(milliseconds: 500));
         expect(app.sees('g tag must name a mentionable group'), isTrue);
@@ -1102,37 +1110,26 @@ void main() {
           ],
           [avery.public],
         );
-        // The refusal read eng again at once, not after the channel list's own
-        // wait of ten seconds. The relay is slow to answer, and a send in the
-        // meantime waits for the answer instead of sending the refused tag again.
-        await app.settle(const Duration(seconds: 1));
+        // The refusal is a failed send: the draft is back.
         expect(
           find.textContaining('new idea', findRichText: true),
           findsOneWidget,
         );
+        // The refusal itself reads nothing.
+        await app.settle(const Duration(seconds: 1));
+        expect(sendTimeReads(app.relay), reads);
+        if (refresh) {
+          // A channel refresh in the middle changes nothing for the retry.
+          await resume(tester);
+          await app.settle(const Duration(seconds: 2));
+        }
+        // The next send reads the group once more, and sends it as text.
+        final beforeRetry = sendTimeReads(app.relay);
         await tester.tap(find.byIcon(BuzzIcons.arrowUp));
         await app.settle(const Duration(seconds: 2));
-        expect(app.sent(EventKind.forumPost), hasLength(1));
-        if (refresh) {
-          // A refresh starts and its read of the groups is held; the refusal's
-          // read then answers, too late to install anything. The send keeps
-          // waiting, for the read that replaced it.
-          final replacement = app.relay.delayQuery(readsGroupRoster);
-          await resume(tester);
-          await app.settle(const Duration(seconds: 1));
-          reread.complete();
-          await app.settle(const Duration(seconds: 1));
-          // Nothing is published, not even to be refused again.
-          expect(
-            app.relay.published.where((e) => e.kind == EventKind.forumPost),
-            hasLength(1),
-          );
-          replacement.complete();
-          await app.settle();
-        } else {
-          reread.complete();
-          await app.settle();
-          // The refusal read the group, not the channel list.
+        expect(sendTimeReads(app.relay), beforeRetry + 1);
+        if (!refresh) {
+          // No group read of the channel list.
           expect(_listRosterQueries(app.relay), lists);
         }
         final posts = app.sent(EventKind.forumPost);
@@ -1489,8 +1486,10 @@ void main() {
     await app.quit();
   });
 
-  testWidgets('a message that mentions no group is not held back by the read '
-      'a refused group started', (tester) async {
+  // A send reads the metadata of the groups it names, once, and nothing when
+  // it names none.
+  testWidgets('a send that names no group does no group read, and one that '
+      'names a group does one', (tester) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
     final launchedAt = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -1554,57 +1553,32 @@ void main() {
       },
     );
     await app.openTab('Messages');
+    final reads = sendTimeReads(app.relay);
+    await app.tapText('random');
+    await app.send('a plain note');
+    await app.settle(const Duration(seconds: 2));
+    expect(app.sent(EventKind.streamMessage).single.content, 'a plain note');
+    expect(sendTimeReads(app.relay), reads);
+    await app.back();
     await app.tapText('general');
     await tester.tap(find.text('Message'));
     await app.settle(const Duration(seconds: 1));
-    final composer = find.byType(TextField);
     final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
-    await tester.enterText(composer, '@en');
+    await tester.enterText(find.byType(TextField), '@en');
     await app.settle(const Duration(seconds: 1));
     await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
     await app.settle(const Duration(seconds: 1));
     await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-    await app.settle();
+    await app.settle(const Duration(seconds: 2));
+    // Naming eng reads it once: the prompt asks about its members outside.
+    expect(sendTimeReads(app.relay), reads + 1);
     app.expectSees(['1 member of @eng is not in this conversation']);
-    // The relay refuses the message for its `g` tag, and is slow to answer
-    // the read of eng that the refusal starts.
-    app.relay.rejectNext(
-      groupTagRefusal,
-      match: (event) =>
-          event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
-    );
-    final reread = app.relay.holdReq(
-      (filter) =>
-          (filter['kinds'] as List?)?.contains(39000) == true &&
-          filter['#d'] != null &&
-          filter['#t'] == null &&
-          (filter['authors'] as List?)?.contains(relayKeys.public) == true,
-    );
-    await tester.tap(find.text('Invite'));
-    await app.settle(const Duration(milliseconds: 500));
-    // A message that mentions no group has nothing to wait for: it goes out
-    // while the read is still waiting.
-    // Quick taps: the read gives up after eight seconds.
-    await tester.tap(find.bySemanticsLabel(RegExp(r'^Messages(,|$)')).last);
-    await app.settle(const Duration(milliseconds: 1000));
-    await tester.tap(find.text('random').first);
-    await app.settle(const Duration(milliseconds: 2500));
-    // The refusal's notice covers the composer.
-    ScaffoldMessenger.of(
-      tester.element(find.byType(Scaffold).first),
-    ).hideCurrentSnackBar();
-    await app.settle(const Duration(milliseconds: 500));
-    await tester.tap(find.text('Message'));
-    await app.settle(const Duration(milliseconds: 300));
-    await tester.enterText(composer, 'a plain note');
-    await app.settle(const Duration(milliseconds: 300));
-    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-    await app.settle(const Duration(seconds: 1));
-    expect(
-      [for (final m in app.sent(EventKind.streamMessage)) m.content],
-      ['@eng', 'a plain note'],
-    );
-    reread.complete();
+    await app.tapText('Do nothing');
+    expect(sendTimeReads(app.relay), reads + 1);
+    final sent = app.sent(EventKind.streamMessage).last;
+    expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
     await app.quit();
   });
 

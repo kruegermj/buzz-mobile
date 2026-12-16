@@ -12,7 +12,6 @@ import '../../../shared/relay/relay.dart';
 import '../../../shared/relay/relay_author_provider.dart';
 import '../../../shared/relay/relay_document.dart';
 import '../../../shared/verified_profiles/verified_profile_directory.dart';
-import '../channels_provider.dart' show channelsProvider, ChannelGroupsRefresh;
 
 /// The NIP-11 extension a relay advertises when it routes `g` mentions.
 const mentionableGroupsExtension = 'buzz-mentionable-groups';
@@ -190,10 +189,18 @@ class CommunityGroupsNotifier
 
   /// Reads the metadata of [ids] afresh and replaces what the cache holds for
   /// them: a group the relay no longer marks mentionable (or no longer has)
-  /// goes. One read, for a few ids. A failed read changes nothing.
-  Future<void> refreshGroups(Set<String> ids) async {
+  /// goes. One read, for a few ids. Returns those the relay still marks
+  /// mentionable, or null when nothing was read: the read failed, or the
+  /// relay routes no group mentions. A failed read changes nothing. Those of
+  /// [ids] in [keep] stay in the cache even when not found: the viewer's own
+  /// groups are kept current by the channel list, and one the relay turned
+  /// off and on again must still be offered once the viewer has left it.
+  Future<Set<String>?> refreshGroups(
+    Set<String> ids, {
+    Set<String> keep = const {},
+  }) async {
     final author = ref.read(mentionableGroupsRelayProvider).value?.self;
-    if (ids.isEmpty || author == null) return;
+    if (ids.isEmpty || author == null) return null;
     final List<NostrEvent> events;
     try {
       events = await ref
@@ -213,13 +220,15 @@ class CommunityGroupsNotifier
           );
     } catch (error) {
       debugPrint('[CommunityGroups] group refresh failed: $error');
-      return;
+      return null;
     }
-    if (!ref.mounted) return;
+    if (!ref.mounted) return null;
     final found = mentionableGroupsFromEvents(events, author);
-    forget(ids.where((id) => !found.containsKey(id)));
-    if (found.isEmpty) return;
-    _install({...?(state.value ?? _memo.groups), ...found});
+    forget(ids.where((id) => !found.containsKey(id) && !keep.contains(id)));
+    if (found.isNotEmpty) {
+      _install({...?(state.value ?? _memo.groups), ...found});
+    }
+    return found.keys.toSet();
   }
 
   /// Drops [ids] from the cache, for groups the relay turned off or refused.
@@ -245,65 +254,41 @@ class CommunityGroupsNotifier
 /// Reads a provider, as a widget's `ref.read` or a container's `read`.
 typedef ReadProvider = T Function<T>(ProviderListenable<T> provider);
 
-/// Before a send relies on the picked [groupIds], finishes the read a refusal
-/// started and reads the metadata of those the viewer is not in again: the
-/// picker's list is read once per connection, and the relay refuses a `g` tag
-/// for a group turned off since. The viewer's own groups are kept current by
-/// the channel list.
-Future<void> refreshOutsideGroups(
+/// Before a send relies on the picked [groupIds], reads the metadata of every
+/// one of them afresh, the viewer's own groups too: the picker's list is read
+/// once per connection and the channel list's groups lag a change, and the
+/// relay refuses a `g` tag for a group turned off since. Returns the ids the
+/// read did not find mentionable, which the send keeps as text. Nothing is
+/// read for a send that names no group, or offline (the send's own checks
+/// decide then). When the read fails, none is dropped: the groups stay as
+/// last known.
+Future<Set<String>> readNamedGroups(
   ReadProvider read,
   Iterable<String> groupIds,
 ) async {
-  // A send that names no group has nothing to wait for.
-  if (groupIds.isEmpty) return;
-  // Offline the read would only wait out its timeout; the send's own
-  // checks decide then.
-  if (read(relaySessionProvider).status != SessionStatus.connected) return;
+  final ids = groupIds.toSet();
+  if (ids.isEmpty) return const {};
+  if (read(relaySessionProvider).status != SessionStatus.connected) {
+    return const {};
+  }
   try {
-    await read(channelsProvider.notifier).waitForRefusalRead();
-    await _readOutsideGroups(read, groupIds);
+    final mine = read(channelGroupsProvider);
+    final found = await read(_communityGroupsProvider.notifier).refreshGroups(
+      ids,
+      keep: {
+        for (final id in ids)
+          if (!(mine[id]?.unknown ?? true)) id,
+      },
+    );
+    return found == null ? const {} : ids.difference(found);
   } catch (error) {
     debugPrint('[CommunityGroups] group refresh failed: $error');
+    return const {};
   }
-}
-
-Future<void> _readOutsideGroups(
-  ReadProvider read,
-  Iterable<String> groupIds,
-) async {
-  final mine = read(channelGroupsProvider);
-  final outside = {
-    for (final id in groupIds)
-      if (mine[id]?.unknown ?? true) id,
-  };
-  if (outside.isEmpty) return;
-  await read(_communityGroupsProvider.notifier).refreshGroups(outside);
 }
 
 /// What the relay says when a `g` tag names a group that is not mentionable.
 const groupTagRefusal = 'invalid: g tag must name a mentionable group';
-
-/// After the relay refused a message for its `g` tags, reads the groups it
-/// names again at once. The refusal does not say which group is off, so none
-/// is dropped on its word: the groups the viewer is in are read through the
-/// channel list, and the rest from the relay (one metadata read, which
-/// installs those still mentionable and drops the rest). The sender's next
-/// send waits for the reads, keeps the groups still on and sends the others
-/// as text.
-void refreshRefusedGroups(
-  ReadProvider read,
-  Object error,
-  Iterable<String> groupIds,
-) {
-  if (!error.toString().contains(groupTagRefusal)) return;
-  try {
-    final ids = groupIds.toSet();
-    read(channelsProvider.notifier).readGroupsAgain(ids);
-    unawaited(_readOutsideGroups(read, ids));
-  } catch (error) {
-    debugPrint('[CommunityGroups] refresh after a refusal failed: $error');
-  }
-}
 
 final _communityGroupsProvider =
     AsyncNotifierProvider<

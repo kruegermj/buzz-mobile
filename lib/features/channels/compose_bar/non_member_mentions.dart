@@ -160,13 +160,14 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   // anything is read or anyone is asked about.
   checkMentionedGroups([for (final m in requested) ?m.groupId]);
   // The relay rejects an event whose `g` tag names a group turned off since
-  // the picker read it: the ones the viewer is not in are read once more
-  // before the prompt, which shows who inviting adds. (After the prompt a
-  // rejection fails the send, and reads the groups again for the next try.)
-  await refreshOutsideGroups(ref.read, [
+  // the picker (or the channel list) read it: every group the send names is
+  // read once more before the prompt, which shows who inviting adds, and one
+  // the relay no longer offers goes as text. A refused send is then just a
+  // failed one: sending again reads the groups again.
+  final off = await readNamedGroups(ref.read, [
     for (final candidate in selectedMentions) ?candidate.groupId,
   ]);
-  selectedMentions = _withCurrentGroups(ref.read, selectedMentions);
+  selectedMentions = _withCurrentGroups(ref.read, selectedMentions, off);
   final groupPicks = [
     for (final candidate in selectedMentions)
       if (candidate.isGroup) candidate,
@@ -213,7 +214,7 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
   };
   // Checked again after the reads: a group turned off meanwhile sends as
   // text.
-  final mentions = _withCurrentGroups(ref.read, requested);
+  final mentions = _withCurrentGroups(ref.read, requested, off);
   if (draftMembers != null) {
     return _NonMemberMentionScan(
       mentions: mentions,
@@ -388,15 +389,21 @@ Set<String> _vanishedGroups(_Read read, Iterable<String> ids) {
   };
 }
 
-/// [mentions] with each group pick the relay no longer offers kept as
+/// [mentions] with each group pick the relay no longer offers (it is gone
+/// from the groups known, or among [off], which a read for this send found
+/// not mentionable) kept as
 /// plain `@handle` text, as a restored pick is (see
 /// [_restoredGroupCandidates]): a group turned off while its chip sat in
 /// the composer sends no `g` tag.
 List<MentionCandidate> _withCurrentGroups(
   _Read read,
   List<MentionCandidate> mentions,
+  Set<String> off,
 ) {
-  final gone = _vanishedGroups(read, [for (final m in mentions) ?m.groupId]);
+  final gone = {
+    ..._vanishedGroups(read, [for (final m in mentions) ?m.groupId]),
+    ...off,
+  };
   if (gone.isEmpty) return mentions;
   return [
     for (final m in mentions)
@@ -459,9 +466,8 @@ class _OutgoingMentions {
   /// either way and adds no reference per member. Whoever was confirmed is
   /// invited as shown, even if a group was turned off since. The relay then
   /// rejects the event for that `g` tag: the send fails as any other, the
-  /// draft comes back, and the people confirmed stay added. The refusal reads
-  /// the groups again (`refreshRefusedGroups`), so the next send keeps the
-  /// groups still on and sends the others as text.
+  /// draft comes back, and the people confirmed stay added. The next send
+  /// reads the groups again and sends those turned off as text.
   void resolveOutsideChoice(
     _NonMemberMentionChoice choice,
     _NonMemberMentionScan scan,

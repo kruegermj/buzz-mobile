@@ -111,7 +111,21 @@ void main() {
       return (container: container, relay: relay, keys: keys);
     }
 
-    test('a group turned off since the picker read it is read again', () {
+    // The reads of group metadata by id: a send's own.
+    int metadataReads(FakeRelay relay) => relay.reqs
+        .where(
+          (req) => req
+              .skip(2)
+              .any(
+                (filter) =>
+                    filter is Map &&
+                    (filter['kinds'] as List?)?.contains(39000) == true &&
+                    filter['#d'] != null,
+              ),
+        )
+        .length;
+
+    test('a group turned off since the picker read it is sent as text', () {
       fakeAsync((async) {
         final run = start(async);
         // The picker's list is read once per connection: still stale.
@@ -119,8 +133,14 @@ void main() {
           run.container.read(mentionableGroupsProvider).value,
           contains(opsId),
         );
-        unawaited(refreshOutsideGroups(run.container.read, [opsId]));
+        Set<String>? off;
+        final before = metadataReads(run.relay);
+        unawaited(
+          readNamedGroups(run.container.read, [opsId]).then((ids) => off = ids),
+        );
         async.elapse(const Duration(seconds: 2));
+        expect(off, {opsId});
+        expect(metadataReads(run.relay) - before, 1);
         expect(
           run.container.read(mentionableGroupsProvider).value,
           isNot(contains(opsId)),
@@ -128,28 +148,20 @@ void main() {
       });
     });
 
-    test('a refused message reads its groups again, for that refusal only', () {
+    test('a send that names no group reads no group', () {
       fakeAsync((async) {
         final run = start(async);
-        refreshRefusedGroups(run.container.read, 'invalid: event rejected', [
-          opsId,
-        ]);
-        async.elapse(const Duration(seconds: 2));
-        expect(
-          run.container.read(mentionableGroupsProvider).value,
-          contains(opsId),
-        );
-        refreshRefusedGroups(
-          run.container.read,
-          'invalid: g tag must name a mentionable group',
-          [opsId],
+        final before = metadataReads(run.relay);
+        Set<String>? off;
+        unawaited(
+          readNamedGroups(
+            run.container.read,
+            const [],
+          ).then((ids) => off = ids),
         );
         async.elapse(const Duration(seconds: 2));
-        // Read from the relay, which no longer marks it mentionable.
-        expect(
-          run.container.read(mentionableGroupsProvider).value,
-          isNot(contains(opsId)),
-        );
+        expect(off, isEmpty);
+        expect(metadataReads(run.relay), before);
       });
     });
   });

@@ -50,9 +50,6 @@ class _GroupReads {
   /// Completes once the last group read, of any kind, has: later reads wait
   /// for it, so two never answer out of order.
   Future<void> latest = Future.value();
-
-  /// The read a refused send started, which the next send waits for.
-  Future<void>? refusalRead;
 }
 
 enum _GroupKnowledge { known, unknown, blind }
@@ -72,33 +69,6 @@ class _GroupsRead {
   });
 }
 
-/// What the composer asks of the channel list when a send's group tags were
-/// refused.
-extension ChannelGroupsRefresh on ChannelsNotifier {
-  /// Reads the metadata of those of [ids] the viewer is in at once, after
-  /// the relay refused a send naming them. The refusal does not say which
-  /// group is off, so each is read again; the next send waits for this
-  /// ([waitForRefusalRead]), so it never sends a refused tag again.
-  void readGroupsAgain(Set<String> ids) {
-    final fence = _groups.fence;
-    final read = _afterGroupReads(
-      () => _rereadGroupMetadata(fence, ids),
-    ).then((_) => _untilReadUnderCurrentFence(fence));
-    _groups.refusalRead = read;
-    unawaited(
-      read.whenComplete(() {
-        if (identical(_groups.refusalRead, read)) _groups.refusalRead = null;
-      }),
-    );
-  }
-
-  /// Completes once the groups have been read again after a refusal: by the
-  /// read it started, or, when a channel refresh replaced that one and so
-  /// dropped its answer, by the refresh's own group read (and so on, if that
-  /// is replaced too). At once when none is running.
-  Future<void> waitForRefusalRead() => _groups.refusalRead ?? Future.value();
-}
-
 extension _ChannelGroupReads on ChannelsNotifier {
   /// Runs [read] once the group reads before it have finished, so two reads
   /// never answer out of order. [read] never throws out of here.
@@ -113,51 +83,6 @@ extension _ChannelGroupReads on ChannelsNotifier {
           }
         }
       });
-
-  /// Waits out the group reads of the refreshes that came after [fence]: a
-  /// read under a fence that is no longer the newest installs nothing, so its
-  /// answer is the newest refresh's read of every group.
-  Future<void> _untilReadUnderCurrentFence(_ChannelRefreshFence? fence) async {
-    var waited = fence;
-    while (waited != null && !waited.isCurrent && _lifecycleRef.mounted) {
-      final newest = _groups.fence;
-      if (identical(newest, waited)) return;
-      waited = newest;
-      await _groups.latest;
-    }
-  }
-
-  /// Reads the metadata of those of [ids] the viewer is in, and installs
-  /// what it finds in place of what the list has. A failed read changes
-  /// nothing.
-  Future<void> _rereadGroupMetadata(
-    _ChannelRefreshFence? fence,
-    Set<String> ids,
-  ) async {
-    final author = _lifecycleRef
-        .read(mentionableGroupsRelayProvider)
-        .value
-        ?.self;
-    final own = ids.where(
-      _lifecycleRef.read(channelGroupsProvider).containsKey,
-    );
-    if (fence == null || author == null || !fence.isCurrent || own.isEmpty) {
-      return;
-    }
-    final metadata = await _readGroupMetadata(
-      _lifecycleRef.read(relaySessionProvider.notifier),
-      own.toSet(),
-      author,
-    );
-    if (metadata == null || !fence.isCurrent) return;
-    final notifier = _lifecycleRef.read(channelGroupsProvider.notifier);
-    notifier.install(fence.scope, {
-      for (final entry in _lifecycleRef.read(channelGroupsProvider).entries)
-        entry.key: ids.contains(entry.key)
-            ? MyGroup(group: metadata[entry.key])
-            : entry.value,
-    });
-  }
 
   /// Reads the viewer's groups again (rosters, then metadata) and installs
   /// them, after the group reads before it, under the newest refresh's fence
