@@ -177,8 +177,10 @@ void main() {
     int mentionReads() => app.relay.queries
         .where((query) => query.any((f) => f['#g'] != null))
         .length;
-    int strongReads() =>
-        queries().where((f) => f['consistency'] == 'strong').length;
+    // Roster reads from the writer; the reads of mentions are strong too.
+    int strongReads() => queries()
+        .where((f) => f['consistency'] == 'strong' && f['#g'] == null)
+        .length;
     // A roster read is a page and the empty page after it: two queries.
     const read = 2;
     // A cold start on a relay with the flag reads the channel list once, and

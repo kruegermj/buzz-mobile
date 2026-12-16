@@ -2959,6 +2959,227 @@ void main() {
     await run.app.quit();
   });
 
+  NostrEvent engPost(
+    FakeRelay relay,
+    nostr.Keys author,
+    String channel,
+    int at, {
+    String content = '@eng standup moved',
+  }) => relay.sign(
+    kind: EventKind.streamMessage,
+    content: content,
+    createdAt: at,
+    author: author,
+    tags: [
+      ['h', channel],
+      ['g', _eng],
+    ],
+  );
+
+  // The live post that is dropped as it arrives, before the group is known, is
+  // the one the read of the group's mentions must find, and a replica may not
+  // have heard of it: the read is from the writer.
+  testWidgets('a live post a lagging replica has not heard of is found by the '
+      'read of a gained group’s mentions', (tester) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) => const [],
+    );
+    final avery = nostr.Keys.generate();
+    run.app.relay.lagReplica();
+    run.app.relay.deliver(
+      engPost(
+        run.app.relay,
+        avery,
+        _random,
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 + 5,
+      ),
+    );
+    await run.app.settle(const Duration(milliseconds: 500));
+    expect(run.random(), isNull);
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 3));
+    expect(run.random(), 'Needs your attention');
+    await run.app.quit();
+  });
+
+  // A retry that comes due while the phone is offline, with the app in the
+  // foreground throughout, runs when the connection is back.
+  testWidgets('a retry of the mentions that comes due offline runs once the '
+      'connection is back', (tester) async {
+    // An old post: the catch-up that follows a reconnect reads only what is
+    // new, so only the read of the group's mentions can find it.
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) => [
+        engPost(
+          app.relay,
+          avery,
+          _random,
+          DateTime.now().millisecondsSinceEpoch ~/ 1000 - 7200,
+        ),
+      ],
+    );
+    // The first read of the mentions fails, whatever the route.
+    run.app.relay.failQuery((filter) => filter['#g'] != null);
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 2));
+    expect(run.random(), isNull);
+    // The connection is lost, and not back when the retry comes due.
+    final auth = run.app.relay.holdAuth();
+    run.app.relay.drop();
+    await run.app.settle(const Duration(seconds: 20));
+    expect(run.random(), isNull);
+    auth.complete();
+    await run.app.settle(const Duration(seconds: 15));
+    expect(run.random(), 'Needs your attention');
+    await run.app.quit();
+  });
+
+  // A gain of the same group again, while the read of the first is out, is
+  // read after it, not taken for the first.
+  testWidgets('a group gained again while its first read is out is read '
+      'again', (tester) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) => const [],
+    );
+    final app = run.app;
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final firstRead = app.relay.delayQuery((filter) => filter['#g'] != null);
+    run.release.complete();
+    await app.settle(const Duration(milliseconds: 500));
+    // Out of eng, and a post that names it arrives (and is dropped: no group
+    // is known), then back in eng, while the first read is still out.
+    final relayKeys = nostr.Keys.generate();
+    NostrEvent notice(int kind, int at) => app.relay.sign(
+      kind: kind,
+      createdAt: at,
+      author: relayKeys,
+      tags: [
+        ['p', app.relay.pubkey],
+        ['h', _eng],
+        ['t', 'group'],
+      ],
+    );
+    _setRoster(app.relay, relayKeys, _eng, [avery.public], at: clock + 10);
+    app.relay.deliver(notice(EventKind.memberRemovedNotification, clock + 11));
+    await app.settle(const Duration(seconds: 2));
+    app.relay.deliver(engPost(app.relay, avery, _random, clock + 20));
+    await app.settle(const Duration(seconds: 1));
+    expect(run.random(), isNull);
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: clock + 30);
+    app.relay.deliver(notice(EventKind.memberAddedNotification, clock + 31));
+    await app.settle(const Duration(seconds: 3));
+    // The first read answers (it saw none of this, and is held for less than
+    // the eight seconds a request waits), and the second follows.
+    firstRead.complete();
+    await app.settle(const Duration(seconds: 5));
+    expect(run.random(), 'Needs your attention');
+    await app.quit();
+  });
+
+  // More channels than a request holds go in more than one request. What one
+  // answers is applied though another failed, and only the channels of the
+  // failed one are read again.
+  testWidgets('a failed request of the mentions read does not discard the '
+      'channels another answered, and only its channels are read again', (
+    tester,
+  ) async {
+    String channelId(int i) =>
+        '00000000-0000-4000-8000-${i.toRadixString(16).padLeft(12, '0')}';
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final first = channelId(1);
+    final last = channelId(140);
+    late final Completer<void> release;
+    final app = await AppJourney.start(
+      tester,
+      channels: {
+        for (var i = 1; i <= 140; i++)
+          channelId(i): 'c${i.toString().padLeft(3, '0')}',
+      },
+      overrides: [
+        channelMutesProvider.overrideWith(() => _Muted({first, last})),
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: at - 1000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+          engPost(app.relay, avery, first, at + 5),
+          engPost(app.relay, avery, last, at + 6),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [
+          app.relay.pubkey,
+          avery.public,
+        ], at: at);
+        release = app.relay.delayQuery(readsGroupRoster);
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    Iterable<String> unreadChannels() => container
+        .read(channelsProvider.notifier)
+        .observedUnreadEventsByChannel
+        .entries
+        .where((entry) => entry.value.isNotEmpty)
+        .map((entry) => entry.key);
+    await app.settle(const Duration(seconds: 3));
+    expect(unreadChannels(), isEmpty);
+    // The request that asks about the last channel fails.
+    app.relay.failQuery(
+      (filter) =>
+          filter['#g'] != null &&
+          (filter['#h'] as List?)?.contains(last) == true,
+    );
+    release.complete();
+    await app.settle(const Duration(seconds: 2));
+    expect(unreadChannels(), [first]);
+    // Read again before the retry: only the failed request's channels.
+    final reads = app.relay.queries.where((q) => q.any((f) => f['#g'] != null));
+    final before = reads.length;
+    await app.settle(const Duration(seconds: 15));
+    final retried = app.relay.queries
+        .where((q) => q.any((f) => f['#g'] != null))
+        .skip(before);
+    expect(retried, hasLength(1));
+    expect({
+      for (final filter in retried.single)
+        ...(filter['#h'] as List).cast<String>(),
+    }, isNot(contains(first)));
+    expect(unreadChannels(), containsAll([first, last]));
+    await app.quit();
+  });
+
   for (final (muted, live) in [(false, false), (true, false), (true, true)]) {
     testWidgets('a ${muted ? 'muted ' : ''}channel whose '
         '${live ? 'live' : 'latest'} message '
