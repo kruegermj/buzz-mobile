@@ -110,6 +110,31 @@ final class PushWakeGroupsTests: XCTestCase {
     XCTAssertEqual(verdict(["eng"], PushWakeGroups.Reach(mentionable: ["eng"], members: [:])), .unknown)
   }
 
+  /// Counted as the relay counts against `p_tags_max` (block/buzz
+  /// `push_runtime.rs`, `Recipients`), as `push_wake_groups_test.dart` does.
+  func testReachCountsAsTheRelayDoes() {
+    let owner = String(repeating: "f", count: 64)
+    func others(_ count: Int) -> [String] { (0..<count).map { String(format: "%064x", $0 + 100) } }
+    func verdict(p: [String] = [], workflowOwner: Bool = false, members: [String])
+      -> PushWakeGroups.Verdict
+    {
+      var tags: [[String]] = [["h", "room"], ["g", "eng"]] + p.map { ["p", $0] }
+      if workflowOwner { tags += [["p", owner, "", "owner"], ["buzz:workflow", "true"]] }
+      return PushWakeGroups.verdict(
+        event(kind: 9, createdAt: 2_000, pubkey: friend, tags: tags), policy: lease,
+        reach: PushWakeGroups.Reach(mentionable: ["eng"], members: ["eng": Set(members)]))
+    }
+    // The sender in the group: 20 people besides it, at the limit; 21, past it.
+    XCTAssertEqual(verdict(members: [mine, friend] + others(19)), .notify)
+    XCTAssertEqual(verdict(members: [mine, friend] + others(20)), .quiet)
+    // A member tagged as well counts once; a tag outside the group counts.
+    XCTAssertEqual(verdict(p: [others(1)[0]], members: [mine] + others(19)), .notify)
+    XCTAssertEqual(
+      verdict(p: [String(repeating: "9", count: 64)], members: [mine] + others(19)), .quiet)
+    // A workflow message's owner attribution isn't a mention.
+    XCTAssertEqual(verdict(workflowOwner: true, members: [mine] + others(19)), .notify)
+  }
+
   func testGroupQueryReplacesTheViewerWithItsGroups() {
     let groups = PushWakeGroups(notices: [notice("eng", at: 1_500)], authority: authority)
     XCTAssertTrue(PushWakeGroups.isMentionLease(lease, mine: mine))

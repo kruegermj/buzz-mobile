@@ -337,10 +337,11 @@ enum PushWakeGroupVerdict {
 }
 
 /// What the mention lease [subscription]'s group-only match of [event] comes
-/// to, given [reach]: its `p` tags and every member of each mentionable group
-/// it names, each once, count against the lease's `p_tags_max`, as the relay
-/// counts them; a group whose metadata says it isn't mentionable now reaches
-/// nobody. People known to be reached already past the limit make it
+/// to, given [reach]. As the relay counts against the lease's `p_tags_max`
+/// (block/buzz `push_runtime.rs`, `Recipients`): the event's `p` tags without a
+/// workflow owner attribution ([pushWakePTagCount]), plus each member of a
+/// mentionable group it names who is neither its author nor already tagged.
+/// A group whose metadata says it isn't mentionable now reaches nobody. People known to be reached already past the limit make it
 /// [PushWakeGroupVerdict.quiet]; otherwise a named group whose reach wasn't
 /// read (no metadata, or no roster for a mentionable one) makes it
 /// [PushWakeGroupVerdict.unknown].
@@ -353,25 +354,28 @@ PushWakeGroupVerdict pushWakeGroupVerdict(
     for (final tag in event.tags)
       if (tag.length >= 2 && tag[0] == 'g') tag[1],
   };
-  final reached = <String>{
-    for (final tag in event.tags)
-      if (tag.length >= 2 && tag[0] == 'p') tag[1].toLowerCase(),
-  };
+  final author = event.pubkey.toLowerCase();
+  final tagged = pushWakeMentionedReaders(event);
+  // Group members the `p` tags don't already name; never the author, whom
+  // writing to a group doesn't mention.
+  final members = <String>{};
   var unread = false;
   for (final id in groups) {
     if (!reach.described.contains(id)) {
       unread = true;
     } else if (reach.mentionable.contains(id)) {
-      final members = reach.members[id];
-      if (members == null) {
+      final roster = reach.members[id];
+      if (roster == null) {
         unread = true;
       } else {
-        reached.addAll(members);
+        members.addAll(
+          roster.where((key) => key != author && !tagged.contains(key)),
+        );
       }
     }
   }
   final maximum = subscription.suppress?.pTagsMax;
-  if (maximum != null && reached.length > maximum) {
+  if (maximum != null && pushWakePTagCount(event) + members.length > maximum) {
     return PushWakeGroupVerdict.quiet;
   }
   return unread ? PushWakeGroupVerdict.unknown : PushWakeGroupVerdict.notify;

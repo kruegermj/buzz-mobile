@@ -46,6 +46,21 @@ bool _isWorkflow(NostrEvent event) => event.tags.any(
   (tag) => tag.length >= 2 && tag[0] == 'buzz:workflow' && tag[1] == 'true',
 );
 
+/// The `p` tags [event] counts against a lease's `p_tags_max`, as the relay
+/// counts them: every `p` tag, repeats included, but a workflow message's
+/// owner attribution.
+int pushWakePTagCount(NostrEvent event) => _tagCount(event, 'p');
+
+/// The people [event]'s `p` tags mention (lowercase), without a workflow
+/// message's owner attribution, as the relay reads them.
+Set<String> pushWakeMentionedReaders(NostrEvent event) {
+  final workflow = _isWorkflow(event);
+  return {
+    for (final tag in event.tags)
+      if (_countsAsTag(tag, 'p', workflow: workflow)) tag[1].toLowerCase(),
+  };
+}
+
 int _tagCount(NostrEvent event, String name) {
   final workflow = _isWorkflow(event);
   return event.tags

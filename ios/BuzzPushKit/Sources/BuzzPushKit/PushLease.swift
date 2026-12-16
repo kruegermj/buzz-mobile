@@ -157,6 +157,13 @@ extension VerifiedNostrEvent {
     }
   }
 
+  /// The people the `p` tags mention (lowercase), without a workflow
+  /// message's owner attribution, as the relay reads them.
+  public var mentionedReaders: Set<String> {
+    let workflow = isWorkflow
+    return Set(tags.filter { countsAsTag($0, named: "p", workflow: workflow) }.map { $0[1].lowercased() })
+  }
+
   public func hasAnyTag(named name: String, values: [String]) -> Bool {
     let expected = Set(values.map { $0.lowercased() })
     let workflow = isWorkflow

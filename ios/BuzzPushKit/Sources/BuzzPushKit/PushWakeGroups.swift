@@ -256,9 +256,11 @@ public struct PushWakeGroups: Equatable, Sendable {
   }
 
   /// What the mention lease `policy`'s group-only match of `event` comes to,
-  /// given `reach`: its `p` tags and every member of each mentionable group it
-  /// names, each once, count against `p_tags_max`, as the relay counts them; a
-  /// group that isn't mentionable now reaches nobody. People known to be
+  /// given `reach`. As the relay counts against `p_tags_max` (block/buzz
+  /// `push_runtime.rs`, `Recipients`): the event's `p` tags without a workflow
+  /// owner attribution, plus each member of a mentionable group it names who is
+  /// neither its author nor already tagged. A group that isn't mentionable now
+  /// reaches nobody. People known to be
   /// reached already past the limit make it `quiet`; otherwise a named group
   /// whose reach wasn't read makes it `unknown`. A port of
   /// `pushWakeGroupVerdict`.
@@ -266,17 +268,26 @@ public struct PushWakeGroups: Equatable, Sendable {
     _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, reach: Reach
   ) -> Verdict {
     let groups = Set(event.tags.filter { $0.count >= 2 && $0[0] == "g" }.map { $0[1] })
-    var reached = Set(
-      event.tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1].lowercased() })
+    let author = event.pubkey.lowercased()
+    let tagged = event.mentionedReaders
+    // Group members the `p` tags don't already name; never the author, whom
+    // writing to a group doesn't mention.
+    var members = Set<String>()
     var unread = false
     for id in groups {
       if !reach.described.contains(id) {
         unread = true
       } else if reach.mentionable.contains(id) {
-        if let members = reach.members[id] { reached.formUnion(members) } else { unread = true }
+        if let roster = reach.members[id] {
+          members.formUnion(roster.filter { $0 != author && !tagged.contains($0) })
+        } else {
+          unread = true
+        }
       }
     }
-    if let maximum = policy.suppress?.pTagsMax, reached.count > maximum { return .quiet }
+    if let maximum = policy.suppress?.pTagsMax, event.tagCount(named: "p") + members.count > maximum {
+      return .quiet
+    }
     return unread ? .unknown : .notify
   }
 }
