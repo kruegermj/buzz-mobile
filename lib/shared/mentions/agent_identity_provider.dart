@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
@@ -286,6 +287,8 @@ class _ChannelBotRoleSubscription
   final String channelId;
   void Function()? _unsubscribe;
   int _subscriptionVersion = 0;
+  Timer? _signerRetry;
+  int _signerFailures = 0;
 
   _ChannelBotRoleSubscription(this.channelId);
 
@@ -300,6 +303,7 @@ class _ChannelBotRoleSubscription
     });
 
     if (sessionState.status != SessionStatus.connected) {
+      _signerFailures = 0;
       return const ChannelMembershipUpdateState();
     }
     Future.microtask(() => _subscribe(channelId, subscriptionVersion));
@@ -312,7 +316,30 @@ class _ChannelBotRoleSubscription
     try {
       // Only the relay's own lists can change the membership, so only they
       // should trigger a re-read.
-      final relay = await readRelaySignerFor(ref, session);
+      final String relay;
+      try {
+        relay = await readRelaySignerFor(ref, session);
+      } on RelaySignerSuperseded {
+        rethrow;
+      } catch (error) {
+        // The relay's key couldn't be read (a 503, a dropped NIP-11 request):
+        // nothing else restarts this subscription while the socket stays up,
+        // so try again with capped backoff, staying not-ready meanwhile.
+        if (!_isCurrent(subscriptionVersion)) return;
+        state = ChannelMembershipUpdateState(
+          version: state.version,
+          error: error,
+        );
+        final delay = Duration(seconds: 1 << _signerFailures.clamp(0, 5));
+        _signerFailures++;
+        _signerRetry = Timer(delay, () {
+          if (_isCurrent(subscriptionVersion)) {
+            _subscribe(channelId, subscriptionVersion);
+          }
+        });
+        return;
+      }
+      _signerFailures = 0;
       if (!_isCurrent(subscriptionVersion)) return;
       final unsubscribe = await session.subscribeWithStatus(
         NostrFilter(
@@ -377,6 +404,8 @@ class _ChannelBotRoleSubscription
       subscriptionVersion == _subscriptionVersion;
 
   void _clearSubscription() {
+    _signerRetry?.cancel();
+    _signerRetry = null;
     _unsubscribe?.call();
     _unsubscribe = null;
   }

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart' show ProviderListenable;
@@ -142,6 +143,44 @@ void main() {
     final state = container.read(channelMembershipUpdateProvider(_channelId));
     expect(state.isReady, isFalse);
     expect(state.error, isA<StateError>());
+  });
+
+  test('retries bot-role subscription setup after the relay key recovers', () {
+    fakeAsync((async) {
+      final relaySession = _MembershipRelaySessionNotifier([
+        _membershipEvent(role: 'member'),
+      ]);
+      var signerReads = 0;
+      final container = ProviderContainer(
+        overrides: [
+          relaySessionProvider.overrideWith(() => relaySession),
+          relaySignerProvider.overrideWith((ref) async {
+            // NIP-11 answers 503 once, then recovers.
+            if (signerReads++ == 0) throw const RelaySignerUnavailable();
+            return _relayKey;
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        channelMembershipUpdateProvider(_channelId),
+        (_, _) {},
+        fireImmediately: true,
+      );
+      addTearDown(keepAlive.close);
+
+      async.flushMicrotasks();
+      var state = container.read(channelMembershipUpdateProvider(_channelId));
+      expect(state.isReady, isFalse);
+      expect(state.error, isA<RelaySignerUnavailable>());
+
+      async.elapse(const Duration(seconds: 1));
+      async.flushMicrotasks();
+      state = container.read(channelMembershipUpdateProvider(_channelId));
+      expect(signerReads, 2);
+      expect(state.isReady, isTrue);
+      expect(state.error, isNull);
+    });
   });
 
   test('surfaces terminal bot-role subscription closure', () async {
