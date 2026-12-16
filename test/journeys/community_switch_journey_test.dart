@@ -292,7 +292,7 @@ void main() {
       tester.element(find.byType(App)),
       listen: false,
     );
-    await app.openTab('Home');
+    await app.openTab('Activity');
     // Every read of the phone's groups on the new relay is held.
     final slowRosters = [
       for (var i = 0; i < 6; i++)
@@ -351,7 +351,7 @@ void main() {
     bool readsGroups(Map<String, dynamic> filter) =>
         (filter['kinds'] as List?)?.contains(39002) == true &&
         (filter['#t'] as List?)?.contains('group') == true;
-    await app.openTab('Home');
+    await app.openTab('Activity');
     // A notice, whose strong read never answers before the switch.
     final stuck = [
       for (var i = 0; i < 4; i++)
@@ -561,7 +561,7 @@ void main() {
       tester.element(find.byType(App)),
       listen: false,
     );
-    await app.openTab('Home');
+    await app.openTab('Activity');
     tester
         .widget<CatchUpPage>(find.byType(CatchUpPage))
         .communityActions

@@ -1082,7 +1082,7 @@ void main() {
           ),
         );
         await app.openTab('Activity');
-        await app.settle(const Duration(seconds: 3));
+        await app.tapText('All Activity');
         await app.tapText('please weigh in');
         await app.settle(const Duration(seconds: 3));
         await tester.tap(find.byTooltip('New post'));
@@ -3505,13 +3505,11 @@ void main() {
     await app.quit();
   });
 
-  // A restart judges with the groups saved: so do Home's catch-up card and
-  // Activity's Mentions filter, not only Messages, whether the roster is read
-  // yet or not.
-  testWidgets('a restart shows a top-level group-only post in Home and in '
-      'Activity’s Mentions while the roster is held, and after', (
-    tester,
-  ) async {
+  // A restart judges with the groups saved: so do the Inbox's Summary card and
+  // its All Activity list (and Mentions filter), not only Messages, whether the
+  // roster is read yet or not.
+  testWidgets('a restart shows a top-level group-only post as a mention in the '
+      'Inbox while the roster is held, and after', (tester) async {
     final first = await startWithSlowGroups(tester);
     first.slowRoster.complete();
     await first.app.settle(const Duration(seconds: 3));
@@ -3555,32 +3553,53 @@ void main() {
       await app.settle(const Duration(milliseconds: 300));
     }
 
-    Future<void> pumpUntilSeen() async {
-      for (var i = 0; i < 20 && !app.sees('standup moved'); i++) {
+    Future<void> pumpUntilSeen([String text = 'standup moved']) async {
+      for (var i = 0; i < 20 && !app.sees(text); i++) {
         await app.settle(const Duration(milliseconds: 100));
       }
     }
 
+    Future<void> tapSegment(String label) async {
+      // Its page may be coming in under the header still.
+      await app.settle(const Duration(milliseconds: 300));
+      await tester.tap(find.text(label).first);
+      await app.settle(const Duration(milliseconds: 300));
+    }
+
     Future<void> expectShown(String where) async {
-      await tapTab('Home');
+      await tapTab('Activity');
+      // The Inbox's Summary: a card that says a group was mentioned.
+      await tapSegment('Updates');
       await pumpUntilSeen();
       expect(
-        app.sees('standup moved'),
+        app.sees('standup moved') && app.sees('mentioned a group you’re in') ||
+            app.sees('standup moved') &&
+                app.sees("mentioned a group you're in"),
         isTrue,
-        reason: 'Home, $where: ${app.screen.join(' | ')}',
+        reason: 'Summary, $where: ${app.screen.join(' | ')}',
       );
-      await tapTab('Activity');
-      // The Activity type menu: Mentions.
-      await tester.tap(find.bySemanticsLabel(RegExp('^Activity type')));
-      // The menu's own entries (the header may already read Mentions).
+      // All Activity, and its Mentions filter.
+      await tapSegment('All Activity');
+      await pumpUntilSeen("Mentioned a group you're in");
+      expect(
+        app.sees('standup moved') && app.sees("Mentioned a group you're in"),
+        isTrue,
+        reason: 'All Activity, $where: ${app.screen.join(' | ')}',
+      );
+      // Tapping the segment again opens the filters, once its page has come in.
+      await app.settle(const Duration(seconds: 1));
+      await tapSegment('All Activity');
       for (var i = 0; i < 20 && find.text('Threads').evaluate().isEmpty; i++) {
         await app.settle(const Duration(milliseconds: 100));
       }
-      await tester.tap(find.text('Mentions').last);
+      await tester.tap(find.byKey(const ValueKey('activity-choice-Mentions')));
       await app.settle(const Duration(milliseconds: 300));
+      // The sheet stays up while a choice is made: dismissed by its scrim.
+      await tester.tapAt(const Offset(20, 60));
+      await app.settle(const Duration(milliseconds: 500));
       await pumpUntilSeen();
       expect(
-        app.sees('standup moved'),
+        app.sees('standup moved') && app.sees("Mentioned a group you're in"),
         isTrue,
         reason: 'Mentions, $where: ${app.screen.join(' | ')}',
       );
