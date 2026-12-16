@@ -16,6 +16,9 @@ import 'inbox_item.dart';
 
 part 'activity_inbox_providers.dart';
 
+/// The event kinds the feed reads as a mention when they address the viewer.
+const feedMentionKinds = {9, 40002, 1, 45001, 45003};
+
 typedef DmResurfaceAction = Future<String> Function(List<String> pubkeys);
 
 final dmResurfaceActionProvider = Provider<DmResurfaceAction>(
@@ -560,7 +563,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         e.pubkey.toLowerCase() != myPk.toLowerCase();
     bool isAddressedToMe(NostrEvent event) => tagsAddress(event.tags, myPk);
 
-    const mentionKinds = {9, 40002, 1, 45001, 45003};
     const needsActionKinds = {46010, 46011, 46012};
     const agentActivityKinds = {43001, 43002, 43003, 43004, 43005, 43006};
     final dmChannelIdSet = dmChannelIds.toSet();
@@ -589,7 +591,7 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     add(
       events.where(
         (event) =>
-            mentionKinds.contains(event.kind) &&
+            feedMentionKinds.contains(event.kind) &&
             isAddressedToMe(event) &&
             isFromOther(event),
       ),

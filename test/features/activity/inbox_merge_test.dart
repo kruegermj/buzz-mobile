@@ -5,6 +5,7 @@ import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart
 import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/shared/activity/feed_item.dart';
+import 'package:buzz/shared/relay/relay_provider.dart';
 import 'package:buzz/shared/theme/theme_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
@@ -48,15 +49,21 @@ void main() {
     category: category,
   );
 
+  const me = 'b0b0000000000000000000000000000000000000000000000000000000000000';
+
   Future<List<InboxItem>> inbox({
-    required String observed,
+    String? observed,
     required String fed,
+    Set<String> groups = const {groupId},
+    FeedItem? feedItem,
   }) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final container = ProviderContainer(
       overrides: [
         savedPrefsProvider.overrideWithValue(prefs),
+        myPubkeyProvider.overrideWithValue(me),
+        effectiveMentionGroupsProvider.overrideWithValue(groups),
         channelMutesProvider.overrideWith(_NoMutes.new),
         channelsProvider.overrideWith(() => _Channels([dm])),
         activityProvider.overrideWith(
@@ -64,12 +71,14 @@ void main() {
             HomeFeedResponse(
               mentions: const [],
               needsAction: const [],
-              activity: [groupOnly(fed)],
+              activity: [feedItem ?? groupOnly(fed)],
               agentActivity: const [],
             ),
           ),
         ),
-        observedActivityItemsProvider.overrideWithValue([groupOnly(observed)]),
+        observedActivityItemsProvider.overrideWithValue([
+          if (observed != null) groupOnly(observed),
+        ]),
       ],
     );
     addTearDown(container.dispose);
@@ -89,8 +98,47 @@ void main() {
   test('the feed raises it, and on a tie the feed’s item stands', () async {
     final raised = await inbox(observed: 'activity', fed: 'mention');
     expect(raised.single.item.category, 'mention');
-    final tie = await inbox(observed: 'activity', fed: 'activity');
+    final tie = await inbox(
+      observed: 'activity',
+      fed: 'activity',
+      groups: const {},
+    );
     expect(tie.single.item.category, 'activity');
+  });
+
+  // A read message has no observed copy: unread catch-up skips what is at or
+  // before the read marker, so after a restart only the feed's DM history has
+  // it, and that classifies by `p` tags alone.
+  group('a message only the feed has', () {
+    test('names a group of the viewer\'s, so it is a mention', () async {
+      final rows = await inbox(fed: 'activity');
+      expect(rows.single.item.category, 'mention');
+      expect(matchesInboxFilter(rows.single, InboxFilter.mention), isTrue);
+    });
+
+    test('stays activity when the group is not the viewer\'s', () async {
+      final rows = await inbox(fed: 'activity', groups: const {});
+      expect(rows.single.item.category, 'activity');
+    });
+
+    test('stays activity when the viewer wrote it', () async {
+      final own = FeedItem(
+        id: 'g1',
+        kind: 9,
+        pubkey: me,
+        content: 'note to the group',
+        createdAt: now - 60,
+        channelId: 'dm1',
+        channelName: '',
+        tags: const [
+          ['h', 'dm1'],
+          ['g', groupId],
+        ],
+        category: 'activity',
+      );
+      final rows = await inbox(fed: 'activity', feedItem: own);
+      expect(rows.single.item.category, 'activity');
+    });
   });
 }
 

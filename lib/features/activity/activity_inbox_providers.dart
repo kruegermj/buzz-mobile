@@ -62,11 +62,36 @@ final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
     );
   }
 
+  final myPk = ref.watch(myPubkeyProvider);
+  // The effective scope, so a roster change re-projects without another read.
+  final groups = ref.watch(effectiveMentionGroupsProvider);
+  // The feed's DM history classifies by `p` tags only, so a message that names
+  // only a group of the viewer's comes back as plain activity, even once read.
+  FeedItem projected(FeedItem item) =>
+      item.category == 'activity' &&
+          myPk != null &&
+          feedMentionKinds.contains(item.kind) &&
+          item.pubkey.toLowerCase() != myPk.toLowerCase() &&
+          tagsAddress(item.tags, myPk, groups: groups)
+      ? FeedItem(
+          id: item.id,
+          kind: item.kind,
+          pubkey: item.pubkey,
+          content: item.content,
+          createdAt: item.createdAt,
+          channelId: item.channelId,
+          channelName: item.channelName,
+          tags: item.tags,
+          category: 'mention',
+        )
+      : item;
+
   final byId = <String, FeedItem>{
     for (final item in ref.watch(observedActivityItemsProvider)) item.id: item,
   };
   // The channel list applies live deletions; the feed does not see them.
-  for (final item in feed?.all ?? const <FeedItem>[]) {
+  for (final fed in feed?.all ?? const <FeedItem>[]) {
+    final item = projected(fed);
     if (quieted(item) ||
         channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId)) {
       continue;
