@@ -338,7 +338,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       if (_lifecycleRef.read(relaySessionProvider).status ==
               SessionStatus.connected &&
           fence.isCurrent) {
-        await _fenced(fence, _syncGroupEdits(ids));
+        await _fenced(fence, _syncGroupEdits(ids, fence: fence));
       }
       final previous = _lifecycleRef.read(channelGroupsProvider);
       // Join times are read when the group set changes and after a notice
@@ -350,9 +350,15 @@ extension _ChannelGroupReads on ChannelsNotifier {
           (strong ||
               _groups.joinTimesPending ||
               !setEquals(ids, previous.keys.toSet()));
-      final metas = _readGroupMetadata(session, ids, relaySelf, strong: strong);
+      final metas = _readGroupMetadata(
+        session,
+        ids,
+        relaySelf,
+        fence,
+        strong: strong,
+      );
       final times = needTimes
-          ? _readGroupJoinTimes(session, myPk)
+          ? _readGroupJoinTimes(session, myPk, fence)
           : Future<_GroupNotices?>.value(null);
       final metadata = await _fenced(fence, metas);
       final noticed = await _fenced(fence, times);
@@ -411,10 +417,14 @@ extension _ChannelGroupReads on ChannelsNotifier {
   Future<Map<String, MentionableGroup>?> _readGroupMetadata(
     RelaySessionNotifier session,
     Set<String> ids,
-    String relaySelf, {
+    String relaySelf,
+    _ChannelRefreshFence fence, {
     bool strong = false,
   }) async {
     if (ids.isEmpty) return const {};
+    // This runs after the follow of the groups' edits opened, which can
+    // outlast a community switch: no request is sent for a retired read.
+    if (!fence.isCurrent) return null;
     final sorted = ids.toList()..sort();
     try {
       final events = await Future.wait([
@@ -456,6 +466,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
   Future<_GroupNotices?> _readGroupJoinTimes(
     RelaySessionNotifier session,
     String myPk,
+    _ChannelRefreshFence fence,
   ) async {
     try {
       // From the writer pool: a replica that has the leave but not the
@@ -475,6 +486,8 @@ extension _ChannelGroupReads on ChannelsNotifier {
                 '#t': const ['group'],
               },
               operation: 'Group join times',
+              // Checked before each page, so a retired read sends no more.
+              ensureCurrent: fence.ensureCurrent,
               strong: true,
             ),
         ]))
@@ -500,6 +513,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       }
       return (joinedAt: joinedAt, leftAt: leftAt);
     } catch (error) {
+      if (error is StaleChannelRefresh) rethrow;
       debugPrint('[ChannelsNotifier] group join times failed: $error');
       return null;
     }
@@ -587,6 +601,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
   Future<void> _syncGroupEdits(
     Set<String> ids, {
     bool reopening = false,
+    _ChannelRefreshFence? fence,
   }) async {
     var opened = false;
     final generation = ++_groups.editsGeneration;
@@ -604,6 +619,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // A newer sync has replaced the groups: what is left of this one's
       // chunks is its to open, not this one's.
       if (generation != _groups.editsGeneration) return;
+      // A read that a community switch retired opens no more follows (the
+      // teardown has cleared the ones it had).
+      if (fence != null && !fence.isCurrent) return;
       if (_groups.edits.containsKey(key)) continue;
       void Function() stop = () {};
       void stopped() => stop();
@@ -687,7 +705,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       return;
     }
     _groups.editsDue = false;
-    unawaited(_syncGroupEdits(_groups.wanted, reopening: true));
+    unawaited(
+      _syncGroupEdits(_groups.wanted, reopening: true, fence: _groups.fence),
+    );
   }
 
   void _clearGroupEdits() {

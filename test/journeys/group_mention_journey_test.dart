@@ -5451,6 +5451,51 @@ void main() {
     await app.quit();
   });
 
+  // A read of the groups a newer refresh retires sends no more requests: the
+  // join times are read a page at a time, and the page after the one that was
+  // out is not asked for.
+  testWidgets('a read of the join times that a refresh retired asks for no '
+      'further page', (tester) async {
+    final run = await startFollowingGroups(tester);
+    final app = run.app;
+    await app.settle(_listReads);
+    bool firstJoinPage(Map<String, dynamic> f) =>
+        (f['kinds'] as List?)?.contains(EventKind.memberAddedNotification) ==
+            true &&
+        f['consistency'] == 'strong';
+    int laterPages() => [
+      for (final query in app.relay.queries)
+        for (final f in query)
+          if (firstJoinPage(f) && f['until'] != null) f,
+    ].length;
+    final before = laterPages();
+    final held = app.relay.delayQuery(
+      (f) => firstJoinPage(f) && f['until'] == null,
+    );
+    // A notice reads the groups again, and its join-time read is held.
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: run.clock,
+        author: run.relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _eng],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(const Duration(seconds: 1));
+    // A refresh begins and retires it; the held page then answers.
+    unawaited(run.container.read(channelsProvider.notifier).refresh());
+    await app.settle(const Duration(seconds: 1));
+    held.complete();
+    await app.settle(const Duration(seconds: 5));
+    // The refresh's own read asked for its second page, and only it.
+    expect(laterPages() - before, 1);
+    await app.quit();
+  });
+
   // The relay holds four marked REQs per connection, and a group leaving
   // moves every chunk after it: the REQs that are replaced open one at a time,
   // each after one that is no longer wanted closes when all four are open.
