@@ -3572,7 +3572,8 @@ void main() {
       await tapSegment('Updates');
       await pumpUntilSeen();
       expect(
-        app.sees('standup moved') && app.sees('mentioned your group in'),
+        app.sees('standup moved') &&
+            app.sees("mentioned a group you're in, in"),
         isTrue,
         reason: 'Summary, $where: ${app.screen.join(' | ')}',
       );
