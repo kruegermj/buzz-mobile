@@ -280,7 +280,6 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     _listReadRetry.cancel();
     _unreadCatchUpRetry.cancel();
     _groups.retry.cancel();
-    _groups.mentionRetry.cancel();
   }
 
   /// Reads the list again, keeping existing state on transient failure.

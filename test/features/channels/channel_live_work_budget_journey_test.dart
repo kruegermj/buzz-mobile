@@ -1,8 +1,6 @@
 import 'dart:convert';
 
 import 'package:buzz/features/channels/channel.dart';
-import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
-import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channel_messages_provider.dart';
 import 'package:buzz/features/channels/message_content.dart';
@@ -69,7 +67,6 @@ void main() {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
     const general = '11111111-1111-4111-8111-111111111111';
-    const other = '77777777-7777-4777-8777-777777777777';
     const eng = '22222222-2222-4222-8222-222222222222';
     final joined = [
       for (var i = 0; i < 5; i++) '3333333$i-3333-4333-8333-333333333333',
@@ -120,10 +117,8 @@ void main() {
 
     final app = await AppJourney.start(
       tester,
-      channels: {general: 'general', other: 'other'},
+      channels: {general: 'general'},
       overrides: [
-        // Only a muted channel is read for a gained group's mentions.
-        channelMutesProvider.overrideWith(() => _Muted({general})),
         relayDocumentOverride(
           () => Future.value(
             RelayInformation(
@@ -179,19 +174,10 @@ void main() {
     int metadataReads() =>
         filters().where(readsMetadata).length +
         queries().where(readsMetadata).length;
-    // The requests for the posts that name a group the phone has just gained.
-    int mentionReads() => app.relay.queries
-        .where((query) => query.any((f) => f['#g'] != null))
-        .length;
-    // Roster reads from the writer (the metadata read after a notice, and
-    // the reads of mentions, are strong too).
+    // Roster reads from the writer (the metadata read after a notice is strong
+    // too).
     int strongReads() => queries()
-        .where(
-          (f) =>
-              f['consistency'] == 'strong' &&
-              f['#g'] == null &&
-              !has(f, 'kinds', 39000),
-        )
+        .where((f) => f['consistency'] == 'strong' && !has(f, 'kinds', 39000))
         .length;
     // A roster read is a page and the empty page after it: two queries.
     const read = 2;
@@ -203,14 +189,6 @@ void main() {
     expect(groupRosterReads(), read);
     expect(metadataReads(), 1);
     expect(strongReads(), 0);
-    // Every request that names a channel names the muted one alone.
-    Iterable<Object?> mentionChannels() => [
-      for (final f in queries())
-        if (f['#g'] != null) ...(f['#h'] as List),
-    ];
-    // Eng was installed before the list landed, so the catch-up judged with
-    // it: no gain after that, no read of mentions.
-    expect(mentionReads(), 0);
     final atStart = (list: listReads(), rosters: groupRosterReads());
 
     // A burst of live group mentions: no group work at all.
@@ -251,10 +229,6 @@ void main() {
       notices++;
       await app.settle(const Duration(seconds: 12));
     }
-    // One request for the mentions of each of the five joins, none for a
-    // leave, each for the muted channel alone.
-    expect(mentionChannels().toSet(), {general});
-    expect(mentionReads(), joined.length);
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters + notices * read);
     expect(strongReads(), notices * read);
@@ -304,8 +278,6 @@ void main() {
     expect(groupRosterReads() - before.rosters, read);
     expect(metadataReads() - before.metadata, 1);
     expect(strongReads() - before.strong, 0);
-    // Nothing was gained, so no mentions are read again.
-    expect(mentionReads(), joined.length);
     final afterReconnect = (
       rosters: groupRosterReads(),
       metadata: metadataReads(),
@@ -1926,21 +1898,4 @@ class _LinkChannels extends ChannelsNotifier {
       memberCount: 1,
     ),
   ];
-}
-
-/// A reader who has muted [muted] channels.
-class _Muted extends ChannelMutesNotifier {
-  _Muted(this.muted);
-  final Set<String> muted;
-
-  @override
-  ChannelMutesState build() => ChannelMutesState(
-    isReady: true,
-    store: ChannelMuteStore(
-      channels: {
-        for (final id in muted)
-          id: const ChannelMuteEntry(muted: true, updatedAt: 1),
-      },
-    ),
-  );
 }

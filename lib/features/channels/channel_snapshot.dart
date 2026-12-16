@@ -48,7 +48,7 @@ extension _ChannelSnapshots on ChannelsNotifier {
           .toList();
       _hiddenDmIds = Set.unmodifiable(snapshot.hiddenDmIds);
       // The groups as they were: until they are read, mentions are judged
-      // with them, and only groups beyond them count as gained.
+      // with them.
       if (snapshot.groupIds case final ids?) {
         _groups.cachedGroupIds = ids;
         _groups.groupsKnown = true;
