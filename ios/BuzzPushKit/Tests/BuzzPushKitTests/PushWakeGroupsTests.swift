@@ -87,8 +87,10 @@ final class PushWakeGroupsTests: XCTestCase {
     let crowd = (0..<20).map { String(format: "%064x", $0 + 100) }
     let reach = PushWakeGroups.Reach(
       mentionable: ["eng", "others"], members: ["eng": [mine], "others": Set(crowd)])
+    let joined = PushWakeGroups(
+      joined: ["eng": 1_000, "others": 1_000], mentionable: ["eng", "others"])
     func verdict(_ ids: [String], _ reach: PushWakeGroups.Reach) -> PushWakeGroups.Verdict {
-      PushWakeGroups.verdict(mention(ids), policy: lease, reach: reach)
+      joined.verdict(mention(ids), policy: lease, reach: reach, mine: mine)
     }
     XCTAssertEqual(verdict(["eng"], reach), .notify)
     // With the viewer, 21 people.
@@ -111,18 +113,23 @@ final class PushWakeGroupsTests: XCTestCase {
   }
 
   /// Counted as the relay counts against `p_tags_max` (block/buzz
-  /// `push_runtime.rs`, `Recipients`), as `push_wake_groups_test.dart` does.
+  /// `push_runtime.rs`, `Recipients`), and the viewer must be in a group's
+  /// newest roster, as `push_wake_groups_test.dart` checks.
   func testReachCountsAsTheRelayDoes() {
     let owner = String(repeating: "f", count: 64)
     func others(_ count: Int) -> [String] { (0..<count).map { String(format: "%064x", $0 + 100) } }
-    func verdict(p: [String] = [], workflowOwner: Bool = false, members: [String])
-      -> PushWakeGroups.Verdict
+    func verdict(
+      p: [String] = [], workflowOwner: Bool = false, mentionable: Bool = true, members: [String]
+    ) -> PushWakeGroups.Verdict
     {
       var tags: [[String]] = [["h", "room"], ["g", "eng"]] + p.map { ["p", $0] }
       if workflowOwner { tags += [["p", owner, "", "owner"], ["buzz:workflow", "true"]] }
-      return PushWakeGroups.verdict(
+      return PushWakeGroups(joined: ["eng": 1_000], mentionable: ["eng"]).verdict(
         event(kind: 9, createdAt: 2_000, pubkey: friend, tags: tags), policy: lease,
-        reach: PushWakeGroups.Reach(mentionable: ["eng"], members: ["eng": Set(members)]))
+        reach: PushWakeGroups.Reach(
+          described: ["eng"], mentionable: mentionable ? ["eng"] : [],
+          members: ["eng": Set(members)]),
+        mine: mine)
     }
     // The sender in the group: 20 people besides it, at the limit; 21, past it.
     XCTAssertEqual(verdict(members: [mine, friend] + others(19)), .notify)
@@ -133,6 +140,10 @@ final class PushWakeGroupsTests: XCTestCase {
       verdict(p: [String(repeating: "9", count: 64)], members: [mine] + others(19)), .quiet)
     // A workflow message's owner attribution isn't a mention.
     XCTAssertEqual(verdict(workflowOwner: true, members: [mine] + others(19)), .notify)
+    // The viewer must be in the newest roster of a group still mentionable: a
+    // member who left since isn't notified.
+    XCTAssertEqual(verdict(members: [friend] + others(3)), .quiet)
+    XCTAssertEqual(verdict(mentionable: false, members: [mine] + others(3)), .quiet)
   }
 
   func testGroupQueryReplacesTheViewerWithItsGroups() {

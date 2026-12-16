@@ -752,7 +752,8 @@ Future<void> _resolveCommunity(
       var complete = fetched.complete;
       for (final (:event, :leases) in candidates) {
         final verdicts = {
-          for (final lease in leases) pushWakeGroupVerdict(lease, event, reach),
+          for (final lease in leases)
+            pushWakeGroupVerdict(lease, event, groups, reach, mine: mine),
         };
         if (verdicts.contains(PushWakeGroupVerdict.notify)) {
           found.add(event);

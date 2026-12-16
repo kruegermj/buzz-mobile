@@ -444,6 +444,7 @@ void main() {
       joinedAt: joined,
       leftAt: joined.add(const Duration(minutes: 1)),
     );
+    final gone = relay.group('gone', joinedAt: joined, leaveNoticeLost: true);
     final crowd = relay.group(
       'crowd',
       joinedAt: joined,
@@ -466,13 +467,15 @@ void main() {
       extraTags: g(eng),
     );
     // Not notifying: a group that isn't mentionable (with or without the
-    // relay's label), one the user isn't in or has left, one whose members
+    // relay's label), one the user isn't in or has left (even when only its
+    // newest roster says so), one whose members
     // pass the lease's limit, one that does with another group's members,
     // and a mention from before the user joined.
     relay.message(room, friend, '@design look', extraTags: g(design));
     relay.message(room, friend, '@legacy look', extraTags: g(legacy));
     relay.message(room, friend, '@ops look', extraTags: g(ops));
     relay.message(room, friend, '@left look', extraTags: g(left));
+    relay.message(room, friend, '@gone look', extraTags: g(gone));
     relay.message(room, friend, '@crowd look', extraTags: g(crowd));
     relay.message(
       room,

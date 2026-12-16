@@ -234,7 +234,9 @@ class FakePushRelay {
 
   /// A group with its relay-signed metadata and roster. The app user is in
   /// it when [joinedAt] is given (its join notice is then), is added again
-  /// at [readdedAt] while still in it, and leaves it at [leftAt]. [mentionable] groups carry the relay's `["t", "mentionable"]`
+  /// at [readdedAt] while still in it, and leaves it at [leftAt]. With
+  /// [leaveNoticeLost] it has left, but the relay published only the new
+  /// roster, not the leave notice. [mentionable] groups carry the relay's `["t", "mentionable"]`
   /// label and bare `["mentionable"]` flag; a [labelOnly] one carries the
   /// label alone, as an older channel may.
   String group(
@@ -244,6 +246,7 @@ class FakePushRelay {
     DateTime? joinedAt,
     DateTime? readdedAt,
     DateTime? leftAt,
+    bool leaveNoticeLost = false,
     List<String> others = const [],
   }) {
     final id = const Uuid().v4();
@@ -275,7 +278,8 @@ class FakePushRelay {
           tags: [
             ['d', id],
             ['t', 'group'],
-            if (joinedAt != null && leftAt == null) ['p', me.pubkey],
+            if (joinedAt != null && leftAt == null && !leaveNoticeLost)
+              ['p', me.pubkey],
             for (final pubkey in others) ['p', pubkey],
           ],
           content: '',

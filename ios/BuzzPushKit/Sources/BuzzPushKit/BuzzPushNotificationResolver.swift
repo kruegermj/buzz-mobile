@@ -474,7 +474,7 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
             candidates.filter { event in
               leases.contains { lease in
                 groups.matches(event: event, policy: lease)
-                  && PushWakeGroups.verdict(event, policy: lease, reach: reach) == .notify
+                  && groups.verdict(event, policy: lease, reach: reach, mine: mine) == .notify
               }
             })
         }

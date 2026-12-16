@@ -5,8 +5,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 String _key(int n) => n.toRadixString(16).padLeft(64, '0');
 
-/// Who a group mention reaches, counted as the relay counts it against a
-/// lease's `p_tags_max` (block/buzz `push_runtime.rs`, `Recipients`).
+/// Whether a group-only mention notifies the viewer: through a group whose
+/// newest roster lists it, with its reach counted as the relay counts it
+/// against a lease's `p_tags_max` (block/buzz `push_runtime.rs`, `Recipients`).
 void main() {
   final me = _key(1);
   final sender = _key(2);
@@ -36,51 +37,81 @@ void main() {
         'content': '@eng',
         'sig': '',
       });
-  PushWakeGroupReach eng(List<String> members) => (
+  PushWakeGroupReach eng(List<String> members, {bool mentionable = true}) => (
     described: {'eng'},
-    mentionable: {'eng'},
+    mentionable: {if (mentionable) 'eng'},
     members: {'eng': members.toSet()},
   );
+  // The viewer joined eng before the message.
+  const joined = PushWakeGroups(joined: {'eng': 1000}, mentionable: {'eng'});
 
-  for (final (name, event, members, verdict) in [
+  for (final (name, event, reach, verdict) in [
     // Me and 19 others, with the sender in the group: 20 people besides the
     // sender, at the limit.
     (
       'sender in the group, at the limit',
       mention(),
-      [me, sender, ...others(19)],
+      eng([me, sender, ...others(19)]),
       PushWakeGroupVerdict.notify,
     ),
     (
       'sender in the group, one past the limit',
       mention(),
-      [me, sender, ...others(20)],
+      eng([me, sender, ...others(20)]),
       PushWakeGroupVerdict.quiet,
     ),
     // A member tagged as well counts once.
     (
       'a tagged member counts once',
       mention(p: [_key(100)]),
-      [me, ...others(19)],
+      eng([me, ...others(19)]),
       PushWakeGroupVerdict.notify,
     ),
     // A tag for someone outside the group counts beside its members.
     (
       'a tag outside the group counts',
       mention(p: [_key(50)]),
-      [me, ...others(19)],
+      eng([me, ...others(19)]),
       PushWakeGroupVerdict.quiet,
+    ),
+    // The viewer must be in the group's newest roster, and the group still
+    // mentionable: a member who left since isn't notified.
+    (
+      'the newest roster no longer lists the viewer',
+      mention(),
+      eng([sender, ...others(3)]),
+      PushWakeGroupVerdict.quiet,
+    ),
+    (
+      'the group is no longer mentionable',
+      mention(),
+      eng([me, ...others(3)], mentionable: false),
+      PushWakeGroupVerdict.quiet,
+    ),
+    // A roster that wasn't read can't say.
+    (
+      'the roster is unread',
+      mention(),
+      (
+        described: {'eng'},
+        mentionable: {'eng'},
+        members: <String, Set<String>>{},
+      ),
+      PushWakeGroupVerdict.unknown,
     ),
     // A workflow message's owner attribution isn't a mention.
     (
       'workflow owner attribution does not count',
       mention(workflowOwner: true),
-      [me, ...others(19)],
+      eng([me, ...others(19)]),
       PushWakeGroupVerdict.notify,
     ),
   ]) {
     test(name, () {
-      expect(pushWakeGroupVerdict(lease, event, eng(members)), verdict);
+      expect(
+        pushWakeGroupVerdict(lease, event, joined, reach, mine: me),
+        verdict,
+      );
     });
   }
 }

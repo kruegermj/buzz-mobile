@@ -256,38 +256,50 @@ public struct PushWakeGroups: Equatable, Sendable {
   }
 
   /// What the mention lease `policy`'s group-only match of `event` comes to,
-  /// given `reach`. As the relay counts against `p_tags_max` (block/buzz
+  /// given `reach`, the named groups' newest metadata and rosters. A port of
+  /// `pushWakeGroupVerdict`: change the two together.
+  ///
+  /// It notifies `mine` only through a named group it is in by `groups` from
+  /// before the message, that is still mentionable, and whose newest roster
+  /// still lists it. As the relay counts against `p_tags_max` (block/buzz
   /// `push_runtime.rs`, `Recipients`): the event's `p` tags without a workflow
   /// owner attribution, plus each member of a mentionable group it names who is
-  /// neither its author nor already tagged. A group that isn't mentionable now
-  /// reaches nobody. People known to be
-  /// reached already past the limit make it `quiet`; otherwise a named group
-  /// whose reach wasn't read makes it `unknown`. A port of
-  /// `pushWakeGroupVerdict`.
-  public static func verdict(
-    _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, reach: Reach
+  /// neither its author nor already tagged; a group that isn't mentionable now
+  /// reaches nobody. People known to be reached past the limit, or no named
+  /// group that could notify `mine`, make it `quiet`; otherwise a named group
+  /// whose reach wasn't read makes it `unknown`.
+  public func verdict(
+    _ event: VerifiedNostrEvent, policy: PushResolutionPolicy, reach: Reach, mine: String
   ) -> Verdict {
-    let groups = Set(event.tags.filter { $0.count >= 2 && $0[0] == "g" }.map { $0[1] })
+    let named = Set(event.tags.filter { $0.count >= 2 && $0[0] == "g" }.map { $0[1] })
     let author = event.pubkey.lowercased()
     let tagged = event.mentionedReaders
     // Group members the `p` tags don't already name; never the author, whom
     // writing to a group doesn't mention.
     var members = Set<String>()
     var unread = false
-    for id in groups {
+    // Whether a group notifies `mine`, or might once its reach is read.
+    var lists = false
+    var mightList = false
+    for id in named {
+      let member = joined[id].map { event.createdAt >= $0 } ?? false
       if !reach.described.contains(id) {
         unread = true
+        mightList = mightList || member
       } else if reach.mentionable.contains(id) {
         if let roster = reach.members[id] {
+          lists = lists || (member && roster.contains(mine))
           members.formUnion(roster.filter { $0 != author && !tagged.contains($0) })
         } else {
           unread = true
+          mightList = mightList || member
         }
       }
     }
     if let maximum = policy.suppress?.pTagsMax, event.tagCount(named: "p") + members.count > maximum {
       return .quiet
     }
+    if !lists { return mightList ? .unknown : .quiet }
     return unread ? .unknown : .notify
   }
 }

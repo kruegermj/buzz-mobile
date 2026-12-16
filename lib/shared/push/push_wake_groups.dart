@@ -337,20 +337,31 @@ enum PushWakeGroupVerdict {
 }
 
 /// What the mention lease [subscription]'s group-only match of [event] comes
-/// to, given [reach]. As the relay counts against the lease's `p_tags_max`
-/// (block/buzz `push_runtime.rs`, `Recipients`): the event's `p` tags without a
-/// workflow owner attribution ([pushWakePTagCount]), plus each member of a
-/// mentionable group it names who is neither its author nor already tagged.
-/// A group whose metadata says it isn't mentionable now reaches nobody. People known to be reached already past the limit make it
-/// [PushWakeGroupVerdict.quiet]; otherwise a named group whose reach wasn't
-/// read (no metadata, or no roster for a mentionable one) makes it
-/// [PushWakeGroupVerdict.unknown].
+/// to, given [reach], the named groups' newest metadata and rosters.
+///
+/// It notifies [mine] only through a named group it is in by [groups] from
+/// before the message, that is still mentionable, and whose newest roster
+/// still lists it: a member who left since, or a group whose mentions were
+/// turned off, isn't notified.
+///
+/// As the relay counts against the lease's `p_tags_max` (block/buzz
+/// `push_runtime.rs`, `Recipients`): the event's `p` tags without a workflow
+/// owner attribution ([pushWakePTagCount]), plus each member of a mentionable
+/// group it names who is neither its author nor already tagged. A group whose
+/// metadata says it isn't mentionable now reaches nobody.
+///
+/// People known to be reached already past the limit make it
+/// [PushWakeGroupVerdict.quiet], as does no named group that could notify
+/// [mine]. Otherwise a named group whose reach wasn't read (no metadata, or no
+/// roster for a mentionable one) makes it [PushWakeGroupVerdict.unknown].
 PushWakeGroupVerdict pushWakeGroupVerdict(
   BuzzPushSubscription subscription,
   NostrEvent event,
-  PushWakeGroupReach reach,
-) {
-  final groups = {
+  PushWakeGroups groups,
+  PushWakeGroupReach reach, {
+  required String mine,
+}) {
+  final named = {
     for (final tag in event.tags)
       if (tag.length >= 2 && tag[0] == 'g') tag[1],
   };
@@ -360,14 +371,22 @@ PushWakeGroupVerdict pushWakeGroupVerdict(
   // writing to a group doesn't mention.
   final members = <String>{};
   var unread = false;
-  for (final id in groups) {
+  // Whether a group notifies [mine], or might once its reach is read.
+  var lists = false;
+  var mightList = false;
+  for (final id in named) {
+    final joinedAt = groups.joined[id];
+    final member = joinedAt != null && event.createdAt >= joinedAt;
     if (!reach.described.contains(id)) {
       unread = true;
+      mightList |= member;
     } else if (reach.mentionable.contains(id)) {
       final roster = reach.members[id];
       if (roster == null) {
         unread = true;
+        mightList |= member;
       } else {
+        lists |= member && roster.contains(mine);
         members.addAll(
           roster.where((key) => key != author && !tagged.contains(key)),
         );
@@ -377,6 +396,11 @@ PushWakeGroupVerdict pushWakeGroupVerdict(
   final maximum = subscription.suppress?.pTagsMax;
   if (maximum != null && pushWakePTagCount(event) + members.length > maximum) {
     return PushWakeGroupVerdict.quiet;
+  }
+  if (!lists) {
+    return mightList
+        ? PushWakeGroupVerdict.unknown
+        : PushWakeGroupVerdict.quiet;
   }
   return unread ? PushWakeGroupVerdict.unknown : PushWakeGroupVerdict.notify;
 }
