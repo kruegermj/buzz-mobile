@@ -221,6 +221,10 @@ extension _UnreadCatchUp on ChannelsNotifier {
       // pubkey. Live messages are judged as they arrive, with the groups
       // known then; this read, sent once the groups are, covers them again.
       await _groups.settled;
+      // Unknown groups are judged without: if they turn up later, so is this.
+      if (_groups.knowledge == _GroupKnowledge.unknown) {
+        _groups.knowledge = _GroupKnowledge.blind;
+      }
       if (!_lifecycleRef.mounted ||
           _isCatchUpRetired(fence, subscriptionGeneration)) {
         return;

@@ -68,41 +68,38 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       state = state.whenData((channels) => List<Channel>.of(channels));
     });
     // Joining or leaving a mentionable group changes which kept messages
-    // mention the viewer. Their priority was judged when they arrived, so
-    // only the kept messages that mention a group are judged again.
-    // Listening also keeps the groups read while the channel list lives.
+    // mention the viewer: each is judged again, both ways, from the event
+    // kept. Listening also keeps the groups read while the channel list
+    // lives.
     ref.listen(myMentionableGroupsProvider, (previous, next) {
       if (previous == null || identical(previous, next)) return;
-      if (_rejudgeGroupMentions()) {
-        state = state.whenData((channels) => List<Channel>.of(channels));
-      }
+      _rejudgeGroupMentions();
+      // Admission reads the groups too (see [_admittedObserved]).
+      state = state.whenData((channels) => List<Channel>.of(channels));
     });
   }
 
   /// Judges again every kept unread message that names a group, with the
-  /// viewer's current groups, and keeps one that now mentions the viewer as
-  /// such. Only ever adds: a message already kept stays kept, whatever the
-  /// groups are now. Returns whether any was upgraded.
-  bool _rejudgeGroupMentions() {
+  /// viewer's current groups, and keeps it as what that makes it: a mention
+  /// of the viewer, or ordinary unread. Nothing is removed: whether a kept
+  /// message counts at all is judged where it is read, so leaving a group
+  /// takes its mentions out of a muted channel, and joining it again brings
+  /// them back from the message kept.
+  void _rejudgeGroupMentions() {
     final myPk = ref.read(myPubkeyProvider);
     final channels = state.value;
-    if (myPk == null || channels == null) return false;
+    if (myPk == null || channels == null) return;
     final byId = {for (final channel in channels) channel.id: channel};
-    var changed = false;
     for (final MapEntry(key: channelId, value: events)
         in _observedUnreadEventsByChannel.entries.toList()) {
       final channel = byId[channelId];
       if (channel == null) continue;
       for (final observed in events.values.toList()) {
-        if (observed.highPriority) continue;
         final event = observed.recapEvent ?? observed.activityEvent;
         if (event == null || readGroupMentionTags(event.tags).isEmpty) continue;
-        if (_recordUnreadEvent(channel, event, myPk, upgrade: true).inserted) {
-          changed = true;
-        }
+        _recordUnreadEvent(channel, event, myPk, rejudge: true);
       }
     }
-    return changed;
   }
 
   Set<String> _mutedChannelIds() =>
@@ -153,6 +150,7 @@ extension _ChannelThreadFollows on ChannelsNotifier {
         muted,
         follows.followedRootIds,
         follows.unfollowedRootIds,
+        _mentionGroups(),
       ),
     );
   }
@@ -176,7 +174,9 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       _observedUnreadRevisions.of,
       admit: (channelId, events) =>
           rules.myPk == null ||
-              (rules.unfollowed.isEmpty && !rules.muted.contains(channelId))
+              (rules.unfollowed.isEmpty &&
+                  !_groups.observedNamesGroup &&
+                  !rules.muted.contains(channelId))
           ? events
           : _admittedObserved(channelId, events, rules, isDm: isDm(channelId)),
     );
@@ -197,7 +197,10 @@ extension _ChannelThreadFollows on ChannelsNotifier {
   }) {
     final myPk = rules.myPk;
     final muted = rules.muted.contains(channelId);
-    if (myPk == null || (!muted && (isDm || rules.unfollowed.isEmpty))) {
+    if (myPk == null ||
+        (!muted &&
+            (isDm ||
+                (rules.unfollowed.isEmpty && !_groups.observedNamesGroup)))) {
       return events;
     }
     final key = (
@@ -238,7 +241,8 @@ extension _ChannelThreadFollows on ChannelsNotifier {
       final event = observed.activityEvent ?? observed.recapEvent;
       return event == null ||
           (!muted &&
-              !rules.unfollowed.contains(event.threadReference.rootId)) ||
+              !rules.unfollowed.contains(event.threadReference.rootId) &&
+              readGroupMentionTags(event.tags).isEmpty) ||
           _admits(
             event,
             channelId,
@@ -360,29 +364,32 @@ typedef _UnreadAdmissionRules = ({
 });
 
 /// Numbers the admission rules by value: the number changes only when the
-/// reader, the muted chats or the followed or unfollowed threads change, not
-/// whenever their providers rebuild (a read mark rebuilds thread follows).
+/// reader, the muted chats, the followed or unfollowed threads or the
+/// viewer's groups change, not whenever their providers rebuild (a read mark
+/// rebuilds thread follows).
 class _AdmissionVersion {
   int _version = 0;
-  (String?, Set<String>, Set<String>, Set<String>)? _last;
+  (String?, Set<String>, Set<String>, Set<String>, Set<String>)? _last;
 
   int of(
     String? myPk,
     Set<String> muted,
     Set<String> followed,
     Set<String> unfollowed,
+    Set<String> groups,
   ) {
     final last = _last;
     if (last == null ||
         last.$1 != myPk ||
         !setEquals(last.$2, muted) ||
         !setEquals(last.$3, followed) ||
-        !setEquals(last.$4, unfollowed)) {
+        !setEquals(last.$4, unfollowed) ||
+        !setEquals(last.$5, groups)) {
       _version++;
     }
     // Kept even when equal, so the next read with these same sets stops at
     // setEquals' identity check instead of walking them again.
-    _last = (myPk, muted, followed, unfollowed);
+    _last = (myPk, muted, followed, unfollowed, groups);
     return _version;
   }
 }

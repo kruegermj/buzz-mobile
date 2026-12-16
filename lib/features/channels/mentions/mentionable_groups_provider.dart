@@ -254,6 +254,8 @@ Future<void> refreshOutsideGroups(
   ReadProvider read,
   Iterable<String> groupIds,
 ) async {
+  // A send that names no group has nothing to wait for.
+  if (groupIds.isEmpty) return;
   // Offline the read would only wait out its timeout; the send's own
   // checks decide then.
   if (read(relaySessionProvider).status != SessionStatus.connected) return;

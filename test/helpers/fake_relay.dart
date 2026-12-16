@@ -70,6 +70,7 @@ class FakeRelay {
   bool Function(Map<String, dynamic> filter)? _reqHoldMatch;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
+  List<NostrEvent>? _replica;
   final _queryDelays =
       <
         ({bool Function(Map<String, dynamic>) match, Completer<void> release})
@@ -210,6 +211,14 @@ class FakeRelay {
     _queryDelays.add((match: match, release: release));
     return release;
   }
+
+  /// From now on, HTTP queries that do not ask for `consistency: strong` are
+  /// answered from the events stored at this moment, as a lagging replica
+  /// would, until [catchUpReplica]. A strong query reads the writer.
+  void lagReplica() => _replica = List.of(stored);
+
+  /// The replica has caught up with everything stored.
+  void catchUpReplica() => _replica = null;
 
   /// Holds HTTP queries until the completer completes, as a slow relay would.
   Completer<void> holdQuery() => _queryHold = Completer<void>();
@@ -352,15 +361,19 @@ class FakeRelay {
   /// Stored events for [filters], or null after recording why it cannot
   /// answer. Each filter applies its own limit before the union, as the
   /// relay does.
-  List<NostrEvent>? _query(List<Map<String, dynamic>> filters) {
+  List<NostrEvent>? _query(
+    List<Map<String, dynamic>> filters, {
+    List<NostrEvent>? from,
+  }) {
     if (!_answerable(filters)) return null;
     final result = <String, NostrEvent>{};
     for (final filter in filters) {
       final limit = filter['limit'] as int?;
       // Buzz offset pagination: `page` N (from 1) skips N-1 pages of `limit`.
       final page = filter['page'] as int?;
-      final matches = stored.where((e) => _matches(filter, e)).toList()
-        ..sort(_newestFirst);
+      final matches =
+          (from ?? stored).where((e) => _matches(filter, e)).toList()
+            ..sort(_newestFirst);
       final skipped = page == null || limit == null
           ? matches
           : matches.skip((page - 1) * limit);
@@ -554,7 +567,12 @@ class FakeRelay {
         ? _threadPage(filters.single)
         : filters.length == 1 && filters.single['resolve_thread_roots'] == true
         ? _threadRoots(filters.single)
-        : _query(filters);
+        : _query(
+            filters,
+            from: filters.any((f) => f['consistency'] == 'strong')
+                ? null
+                : _replica,
+          );
     if (events == null) return http.Response('unanswerable', 501);
     final response = http.Response(
       jsonEncode([for (final e in events) e.toJson()]),
@@ -773,7 +791,8 @@ const _filterKeys = {
   'limit',
   'before_id',
   'page',
-  // `strong` reads the writer pool; the fake has one store, so it is ignored.
+  // `strong` reads the writer pool; the fake answers it from its one store, and
+  // a lagging replica only when a test asks (see `lagReplica`).
   'consistency',
 };
 const _windowKeys = {

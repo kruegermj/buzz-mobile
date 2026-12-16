@@ -156,14 +156,14 @@ bool recordObservedUnreadEvent(
   String channelId,
   ObservedUnreadEvent event,
   int limit, {
-  bool upgrade = false,
+  bool replace = false,
 }) {
   final eventsById = eventsByChannel.putIfAbsent(channelId, () => {});
   final kept = eventsById[event.id];
   if (kept != null) {
-    // An event already kept is never dropped; with [upgrade] it is replaced
-    // by a judgment that makes it a mention it was not kept as.
-    if (!upgrade || !event.highPriority || kept.highPriority) return false;
+    // An event already kept is never dropped. With [replace] it is kept as
+    // judged again, when that changes whether it earns attention.
+    if (!replace || kept.highPriority == event.highPriority) return false;
     eventsById[event.id] = event;
     return true;
   }
