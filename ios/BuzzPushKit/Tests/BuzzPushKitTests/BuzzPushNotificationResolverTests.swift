@@ -568,6 +568,87 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     )
   }
 
+  /// Older messages that fill the size limit before the newest ones don't
+  /// cost them: the read is asked again in small pages, and paged on while
+  /// none of a page's messages can show, so each push still shows the newest
+  /// message not yet shown, with its preview and reply target. Pages follow
+  /// the relay's `(until, before_id)` cursor, so even one-event pages move on
+  /// through messages in the same second.
+  func testOversizedFirstReadStillShowsTheNewestUnshownMessage() throws {
+    // Over the limit above three events, and then above one.
+    for (overLimitAbove, sameSecond) in [(Self.smallPage, false), (1, false), (1, true)] {
+      URLProtocolStub.reset()
+      try assertOversizedFirstRead(overLimitAbove: overLimitAbove, sameSecond: sameSecond)
+    }
+  }
+
+  private func assertOversizedFirstRead(overLimitAbove: Int, sameSecond: Bool) throws {
+    let messages = try (0..<6).map { age in
+      try Self.signedEvent(
+        privateKey: Self.profilePrivateKey, createdAt: Self.now - (sameSecond ? 0 : age * 10),
+        kind: 9, tags: [["h", Self.channelID]], content: "message \(age)")
+    }.sorted { $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt }
+    let lock = NSLock()
+    var limits: [Int] = []
+    var paged = false
+    URLProtocolStub.handler = { request in
+      let filters =
+        (try? JSONSerialization.jsonObject(with: Self.body(of: request))) as? [[String: Any]] ?? []
+      guard let filter = filters.first(where: { $0["#h"] != nil }) else {
+        return Self.response(request, status: 200, data: Data("[]".utf8))
+      }
+      let limit = filter["limit"] as? Int ?? 0
+      let until = filter["until"] as? Int
+      let beforeID = filter["before_id"] as? String
+      lock.lock()
+      limits.append(limit)
+      paged = paged || until != nil
+      lock.unlock()
+      var data = Data()
+      if limit > overLimitAbove {
+        // Valid JSON, but past the limit, as large older messages make it.
+        data = Data(repeating: 0x20, count: BuzzPushNotificationResolver.maximumQueryResponseBytes)
+      }
+      // As the relay pages: newest first, equal times by ascending id, after
+      // the cursor.
+      let page = messages.filter { event in
+        guard let until else { return true }
+        return event.createdAt < until
+          || (event.createdAt == until && beforeID.map { event.id > $0 } ?? true)
+      }.prefix(limit)
+      data.append(try JSONEncoder().encode(Array(page)))
+      return Self.response(request, status: 200, data: data)
+    }
+    let snapshot = try snapshotData([community()])
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+    let scope = try XCTUnwrap(BuzzNotificationCacheScope(community: community()))
+    let now = Date(timeIntervalSince1970: TimeInterval(Self.now))
+    func push() -> BuzzPushResolution? {
+      resolve(makeResolver(communitiesData: snapshot,
+        cacheOverride: BuzzNotificationCache(directory: root, now: { now }, isCurrent: { $0 == scope }),
+        now: now))
+    }
+
+    let shown = overLimitAbove == 1 ? 4 : 5
+    for (index, message) in messages.prefix(shown).enumerated() {
+      let result = try XCTUnwrap(push(), "push \(index), over the limit above \(overLimitAbove)")
+      XCTAssertEqual(result.body, message.content)
+      XCTAssertEqual(
+        result.navigationTarget,
+        BuzzPushNavigationTarget(
+          eventID: message.id, communityID: "community-id", channelID: Self.channelID))
+      XCTAssertNotNil(result.replyContext)
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    // Each push's first read, then small pages only.
+    XCTAssertEqual(limits.filter { $0 > Self.smallPage }, Array(repeating: 10, count: shown))
+    XCTAssertTrue(paged)
+  }
+
+  static let smallPage = 3
+
   /// A push carries no event reference. Each push must show a message not shown before,
   /// including after the extension process restarts, instead of the newest match again.
   func testEachPushShowsANewMessageAndNeverRepeatsOne() throws {

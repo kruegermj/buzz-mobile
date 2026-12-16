@@ -238,6 +238,14 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       completion([], nil, false)
       return
     }
+    func select(_ events: [VerifiedNostrEvent]) -> [VerifiedNostrEvent] {
+      Self.messages(
+        events: events.filter { event in
+          event.hasValidIDAndSignature()
+            && community.policies.contains { PushLeaseMatcher.matches(event: event, policy: $0) }
+        },
+        community: community)
+    }
     withFederatedIdentity(relayURL: relayURL, privateKey: privateKey) {
       (assertion, finish: @escaping (Result<Data, Error>, Bool) -> Void) in
       self.send(
@@ -254,20 +262,113 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
         finish(result, true)
       }
     } completion: { result, assertion in
+      // Large older messages can fill the size limit before the newest one, so
+      // an oversized read is read again in small pages.
+      if case .failure(BuzzNotificationDownload.Failure.tooLarge) = result {
+        self.smallPages(
+          community, url: url, privateKey: privateKey, assertion: assertion, select: select
+        ) { events in
+          completion(select(events ?? []), assertion, events != nil)
+        }
+        return
+      }
       guard let events = self.decode(result, community: community, assertion: assertion)
       else {
         completion([], assertion, false)
         return
       }
-      completion(
-        Self.messages(
-          events: events.filter { event in
-            event.hasValidIDAndSignature()
-              && community.policies.contains { PushLeaseMatcher.matches(event: event, policy: $0) }
-          },
-          community: community
-        ), assertion, true)
+      completion(select(events), assertion, true)
     }
+  }
+
+  /// Events each lease asks for per page once its first read was over the size
+  /// limit, and the most pages read then.
+  static let smallPageSize = 3
+  static let maximumSmallPages = 4
+
+  /// `community`'s ordinary filters read again after an oversized first read, a
+  /// few events each and newest first, a page at a time. The next page is read
+  /// only while no message found can show (all already shown, say), at most
+  /// `maximumSmallPages`, each lease past the last event it returned. Pages
+  /// follow the relay's composite cursor, `until` with `before_id`: the relay
+  /// orders newest first and equal times by ascending id, so the next page is
+  /// older, or at that second past that id, and even a one-event page moves on.
+  /// A page still over the limit is asked again with fewer events. Nil when the
+  /// first page can't be read.
+  private func smallPages(
+    _ community: PushLeaseCommunity, url: URL, privateKey: String,
+    assertion: BuzzRelayAssertion?, select: @escaping ([VerifiedNostrEvent]) -> [VerifiedNostrEvent],
+    completion: @escaping ([VerifiedNostrEvent]?) -> Void
+  ) {
+    let scope = BuzzNotificationCacheScope(community: community)
+    var found: [String: VerifiedNostrEvent] = [:]
+    // Where each lease's next page starts, after the last event it returned; a
+    // lease that came back short is done.
+    var cursor: [Int: (until: Int, beforeID: String)?] = Dictionary(
+      uniqueKeysWithValues: community.policies.indices.map { ($0, nil) })
+    var limit = Self.smallPageSize
+    var pages = 0
+    func canShow(_ event: VerifiedNostrEvent) -> Bool {
+      guard let notificationCache, let scope else { return true }
+      return !notificationCache.isPresented(event, scope: scope)
+    }
+    func next() {
+      let filters: [[String: Any]] = cursor.keys.sorted().map { index in
+        var filter = community.policies[index].filter.queryFilter(since: nil, limit: limit)
+        if let position = cursor[index] ?? nil {
+          filter["until"] = position.until
+          filter["before_id"] = position.beforeID
+        }
+        return filter
+      }
+      guard pages < Self.maximumSmallPages, !filters.isEmpty,
+        stillValid(community, privateKey: privateKey, assertion: assertion),
+        let body = try? JSONSerialization.data(withJSONObject: filters)
+      else {
+        completion(pages == 0 ? nil : Array(found.values))
+        return
+      }
+      send(
+        url: url, body: body, privateKey: privateKey, federatedIdentity: assertion?.header,
+        session: session, canRetry: nil
+      ) { result in
+        if case .failure(BuzzNotificationDownload.Failure.tooLarge) = result, limit > 1 {
+          limit = 1
+          next()
+          return
+        }
+        guard let page = self.decode(result, community: community, assertion: assertion) else {
+          completion(pages == 0 ? nil : Array(found.values))
+          return
+        }
+        pages += 1
+        for event in page { found[event.id] = event }
+        if select(page).contains(where: canShow) {
+          completion(Array(found.values))
+          return
+        }
+        for index in cursor.keys.sorted() {
+          let position = cursor[index] ?? nil
+          // The lease's own page, in the relay's order.
+          let own = page.filter { event in
+            community.policies[index].filter.matches(event)
+              && position.map {
+                event.createdAt < $0.until
+                  || (event.createdAt == $0.until && event.id > $0.beforeID)
+              } != false
+          }.sorted {
+            $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt > $1.createdAt
+          }
+          guard own.count >= limit else {
+            cursor.removeValue(forKey: index)
+            continue
+          }
+          cursor[index] = (until: own[limit - 1].createdAt, beforeID: own[limit - 1].id)
+        }
+        next()
+      }
+    }
+    next()
   }
 
   /// Longest the group mention reads may take, from the first. Each read is
