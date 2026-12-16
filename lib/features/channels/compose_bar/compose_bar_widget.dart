@@ -638,6 +638,7 @@ class ComposeBar extends HookConsumerWidget {
               retry == null && onQueueText != null && attachments.value.isEmpty,
           retrySend: () => unawaited(send(retry)),
           draftRevision: () => draftRevision.value,
+          submittedRevision: submittedDraftRevision,
         );
       } finally {
         if (checkingSend.value == submittedDraftRevision) {

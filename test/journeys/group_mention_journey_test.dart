@@ -2344,127 +2344,144 @@ void main() {
   // at once instead of waiting for the next scheduled read (five minutes).
   // A draft edited while that read is out is not what Retry was tapped on: it
   // is not sent, and the edit stays in the editor.
-  for (final edited in [false, true]) {
-    testWidgets(
-      'Retry of a send that waits on a relay document that failed to '
-      'load reads it again, '
-      '${edited ? 'and sends nothing if the draft is edited meanwhile' : 'and the send carries its group'}',
-      (tester) async {
-        final relayKeys = nostr.Keys.generate();
-        final avery = nostr.Keys.generate();
-        final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-        var answers = true;
-        var reads = 0;
-        Completer<void>? hold;
-        final app = await AppJourney.start(
-          tester,
-          channels: {_general: 'general'},
-          overrides: [
-            verifiedProfileDiscoveryFetchProvider.overrideWith(
-              (ref) => () async {
-                reads++;
-                if (!answers) throw Exception('NIP-11 status 503');
-                await hold?.future;
-                return {
-                  'self': relayKeys.public,
-                  'supported_extensions': ['buzz-mentionable-groups'],
-                };
-              },
+  // Retry is of the draft that failed: written over after the failure, or
+  // edited while the document is read, it sends nothing.
+  for (final mode in ['plain', 'edited', 'replaced']) {
+    final edited = mode == 'edited';
+    final replaced = mode == 'replaced';
+    testWidgets('Retry of a send that waits on a relay document that failed to '
+        'load reads it again, '
+        '${edited
+            ? 'and sends nothing if the draft is edited meanwhile'
+            : replaced
+            ? 'and sends nothing if the draft was replaced before the tap'
+            : 'and the send carries its group'}', (tester) async {
+      final relayKeys = nostr.Keys.generate();
+      final avery = nostr.Keys.generate();
+      final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+      var answers = true;
+      var reads = 0;
+      Completer<void>? hold;
+      final app = await AppJourney.start(
+        tester,
+        channels: {_general: 'general'},
+        overrides: [
+          verifiedProfileDiscoveryFetchProvider.overrideWith(
+            (ref) => () async {
+              reads++;
+              if (!answers) throw Exception('NIP-11 status 503');
+              await hold?.future;
+              return {
+                'self': relayKeys.public,
+                'supported_extensions': ['buzz-mentionable-groups'],
+              };
+            },
+          ),
+        ],
+        beforeLaunch: (app) {
+          app.relay.seed([
+            app.relay.sign(
+              kind: 39000,
+              author: relayKeys,
+              createdAt: clock - 1000,
+              tags: [
+                ['d', _eng],
+                ['name', 'eng'],
+                ['t', 'group'],
+                ['t', 'mentionable'],
+                ['handle', 'eng'],
+                ['mentionable'],
+              ],
             ),
-          ],
-          beforeLaunch: (app) {
-            app.relay.seed([
-              app.relay.sign(
-                kind: 39000,
-                author: relayKeys,
-                createdAt: clock - 1000,
-                tags: [
-                  ['d', _eng],
-                  ['name', 'eng'],
-                  ['t', 'group'],
-                  ['t', 'mentionable'],
-                  ['handle', 'eng'],
-                  ['mentionable'],
-                ],
-              ),
-              app.relay.sign(
-                kind: EventKind.streamMessage,
-                content: 'morning',
-                createdAt: clock - 100,
-                author: avery,
-                tags: [
-                  ['h', _general],
-                ],
-              ),
-            ]);
-            _setRoster(app.relay, relayKeys, _eng, [
-              app.relay.pubkey,
-              avery.public,
-            ], at: clock);
-          },
-        );
-        await app.openTab('Messages');
-        await app.tapText('general');
-        await tester.tap(find.text('Message'));
-        await app.settle(const Duration(seconds: 1));
-        final composer = find.byType(TextField);
-        final popover = find.byKey(
-          const ValueKey('mention-suggestions-popover'),
-        );
-        await tester.enterText(composer, '@en');
-        await app.settle(const Duration(seconds: 1));
-        await tester.tap(
-          find.descendant(of: popover, matching: find.text('eng')),
-        );
-        await app.settle(const Duration(seconds: 1));
-        await tester.enterText(
-          composer,
-          '${tester.widget<TextField>(composer).controller!.text}hello',
-        );
-        await app.settle(const Duration(seconds: 2));
-        // The draft is saved, and the document fails on the next start.
-        await app.quit();
-        answers = false;
-        await app.launch();
-        await app.openTab('Messages');
-        await app.tapText('general');
-        await tester.tap(find.textContaining('hello', findRichText: true));
-        await app.settle(const Duration(seconds: 1));
-        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-        await app.settle(const Duration(seconds: 2));
-        expect(app.sees('Couldn’t check members'), isTrue);
-        expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
-        // The endpoint is back; Retry reads the document now, not in five minutes.
-        answers = true;
-        final before = reads;
-        if (edited) hold = Completer<void>();
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'morning',
+              createdAt: clock - 100,
+              author: avery,
+              tags: [
+                ['h', _general],
+              ],
+            ),
+          ]);
+          _setRoster(app.relay, relayKeys, _eng, [
+            app.relay.pubkey,
+            avery.public,
+          ], at: clock);
+        },
+      );
+      await app.openTab('Messages');
+      await app.tapText('general');
+      await tester.tap(find.text('Message'));
+      await app.settle(const Duration(seconds: 1));
+      final composer = find.byType(TextField);
+      final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+      await tester.enterText(composer, '@en');
+      await app.settle(const Duration(seconds: 1));
+      await tester.tap(
+        find.descendant(of: popover, matching: find.text('eng')),
+      );
+      await app.settle(const Duration(seconds: 1));
+      await tester.enterText(
+        composer,
+        '${tester.widget<TextField>(composer).controller!.text}hello',
+      );
+      await app.settle(const Duration(seconds: 2));
+      // The draft is saved, and the document fails on the next start.
+      await app.quit();
+      answers = false;
+      await app.launch();
+      await app.openTab('Messages');
+      await app.tapText('general');
+      await tester.tap(find.textContaining('hello', findRichText: true));
+      await app.settle(const Duration(seconds: 1));
+      await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+      await app.settle(const Duration(seconds: 2));
+      expect(app.sees('Couldn’t check members'), isTrue);
+      expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
+      // The endpoint is back; Retry reads the document now, not in five minutes.
+      answers = true;
+      final before = reads;
+      if (replaced) {
+        // The draft is cleared and a plain note typed, with the error showing.
+        await tester.enterText(find.byType(TextField), 'a plain note');
+        await app.settle(const Duration(milliseconds: 500));
         await app.tapText('Retry');
-        if (edited) {
-          await app.settle(const Duration(seconds: 1));
-          await tester.enterText(find.byType(TextField), 'something else');
-          await app.settle(const Duration(milliseconds: 500));
-          hold!.complete();
-          await app.settle(const Duration(seconds: 3));
-          expect(reads, greaterThan(before));
-          expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
-          expect(
-            tester.widget<TextField>(find.byType(TextField)).controller!.text,
-            'something else',
-          );
-          await app.quit();
-          return;
-        }
-        await app.settle(const Duration(seconds: 2));
-        expect(reads, greaterThan(before));
-        app.expectSees(['1 member of @eng is not in this conversation']);
-        await app.tapText('Do nothing');
-        final sent = app.sent(EventKind.streamMessage).single;
-        expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
-          ['g', _eng],
-        ]);
+        expect(reads, before);
+        expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          'a plain note',
+        );
         await app.quit();
-      },
-    );
+        return;
+      }
+      if (edited) hold = Completer<void>();
+      await app.tapText('Retry');
+      if (edited) {
+        await app.settle(const Duration(seconds: 1));
+        await tester.enterText(find.byType(TextField), 'something else');
+        await app.settle(const Duration(milliseconds: 500));
+        hold!.complete();
+        await app.settle(const Duration(seconds: 3));
+        expect(reads, greaterThan(before));
+        expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
+        expect(
+          tester.widget<TextField>(find.byType(TextField)).controller!.text,
+          'something else',
+        );
+        await app.quit();
+        return;
+      }
+      await app.settle(const Duration(seconds: 2));
+      expect(reads, greaterThan(before));
+      app.expectSees(['1 member of @eng is not in this conversation']);
+      await app.tapText('Do nothing');
+      final sent = app.sent(EventKind.streamMessage).single;
+      expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+        ['g', _eng],
+      ]);
+      await app.quit();
+    });
   }
 
   // The check a send makes of its groups runs once for two taps.
@@ -2603,7 +2620,9 @@ void main() {
     // The lookup of the first answers, too late for that draft.
     held.complete();
     await app.settle(const Duration(seconds: 2));
-    if (app.sees('1 member of @eng')) await app.tapText('Do nothing');
+    // The first draft's prompt never comes up over the conversation that moved
+    // on.
+    expect(app.sees('1 member of @eng'), isFalse);
     expect(
       [for (final m in app.sent(EventKind.streamMessage)) m.content],
       ['a plain note'],
@@ -2732,51 +2751,66 @@ void main() {
 
   // The read of the groups after a notice is from the writer all through: the
   // metadata of a group just created is not on a replica yet, and a read from
-  // there would install the group as off.
-  testWidgets('a group created and joined while a replica lags its metadata '
-      'installs as mentionable after the notice', (tester) async {
-    final run = await startInEng(tester);
-    final app = run.app;
-    var clock = run.clock + 10;
-    app.relay.lagReplica();
-    app.relay.seed([
-      app.relay.sign(
-        kind: 39000,
-        author: run.relayKeys,
-        createdAt: ++clock,
-        tags: [
-          ['d', _ops],
-          ['name', 'ops'],
-          ['t', 'group'],
-          ['t', 'mentionable'],
-          ['handle', 'ops'],
-          ['mentionable'],
-        ],
-      ),
-    ]);
-    _setRoster(app.relay, run.relayKeys, _ops, [
-      app.relay.pubkey,
-      run.avery.public,
-    ], at: ++clock);
-    app.relay.deliver(
-      app.relay.sign(
-        kind: EventKind.memberAddedNotification,
-        createdAt: ++clock,
-        author: run.relayKeys,
-        tags: [
-          ['p', app.relay.pubkey],
-          ['h', _ops],
-          ['t', 'group'],
-        ],
-      ),
-    );
-    await app.settle(_listReads);
-    expect(
-      run.container.read(channelGroupsProvider)[_ops]?.group?.handle,
-      'ops',
-    );
-    await app.quit();
-  });
+  // there would install the group as off. If that strong read of the metadata
+  // fails, the retry is still from the writer (the replica is still behind
+  // then): the notice was not read for until a read of it was complete.
+  for (final failOnce in [false, true]) {
+    testWidgets('a group created and joined while a replica lags its metadata '
+        'installs as mentionable after the notice'
+        '${failOnce ? ', though the first read of its metadata fails' : ''}', (
+      tester,
+    ) async {
+      final run = await startInEng(tester);
+      final app = run.app;
+      var clock = run.clock + 10;
+      app.relay.lagReplica();
+      if (failOnce) {
+        app.relay.failQuery(
+          (filter) =>
+              (filter['kinds'] as List?)?.contains(39000) == true &&
+              filter['#d'] != null &&
+              filter['consistency'] == 'strong',
+        );
+      }
+      app.relay.seed([
+        app.relay.sign(
+          kind: 39000,
+          author: run.relayKeys,
+          createdAt: ++clock,
+          tags: [
+            ['d', _ops],
+            ['name', 'ops'],
+            ['t', 'group'],
+            ['t', 'mentionable'],
+            ['handle', 'ops'],
+            ['mentionable'],
+          ],
+        ),
+      ]);
+      _setRoster(app.relay, run.relayKeys, _ops, [
+        app.relay.pubkey,
+        run.avery.public,
+      ], at: ++clock);
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.memberAddedNotification,
+          createdAt: ++clock,
+          author: run.relayKeys,
+          tags: [
+            ['p', app.relay.pubkey],
+            ['h', _ops],
+            ['t', 'group'],
+          ],
+        ),
+      );
+      await app.settle(_listReads);
+      expect(
+        run.container.read(channelGroupsProvider)[_ops]?.group?.handle,
+        'ops',
+      );
+      await app.quit();
+    });
+  }
 
   // The phone leaves eng, and its writer read of the groups is waiting when
   // the channel list starts a refresh, whose read reaches a replica that

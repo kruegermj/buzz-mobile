@@ -657,12 +657,14 @@ extension _ChannelGroupReads on ChannelsNotifier {
       _lifecycleRef
           .read(channelGroupsProvider.notifier)
           .install(fence.scope, read?.groups ?? const {});
-      if (read != null) {
-        _groups.noticesRead = max(_groups.noticesRead, read.notices);
-      }
       if (author != null && !read!.complete) {
         _groups.retry.schedule(_retryGroupRead);
         return;
+      }
+      // Only a complete read has seen the notices it began with: after one
+      // that failed, the retry still reads from the writer.
+      if (read != null) {
+        _groups.noticesRead = max(_groups.noticesRead, read.notices);
       }
       _groups.retry.cancel();
       _groups.retryDue = false;
