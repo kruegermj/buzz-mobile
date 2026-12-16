@@ -59,26 +59,13 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   ];
 
   void Function()? _unsubscribeAddressed;
-  final List<void Function()> _unsubscribeGroupMentions = [];
-  // Whether live setup has reached the group subscriptions, and which call
-  // owns them: a change in the groups replaces only these.
-  bool _groupMentionsOpen = false;
-  int _groupMentionsToken = 0;
-  // The group-mention source is read on its own and never holds the feed: it
-  // merges when it lands, or when the groups change, from the stored inputs
-  // (the rest of the feed) without reading anything else again. The token
-  // names the current read; its result is for the groups it was made for.
-  int _groupReadToken = 0;
-  ({String key, ({List<NostrEvent> events, bool complete})? result})?
-  _groupRead;
-  _FeedInputs? _feedInputs;
-  final Set<String> _groupLiveIds = {};
-  bool _groupMergeDirty = false;
+  // The group ids the addressed subscription was opened for, and which open
+  // owns it: a change in the groups replaces only this one subscription.
+  String? _addressedGroupsKey;
+  int _addressedToken = 0;
   final List<void Function()> _unsubscribeDms = [];
   final List<void Function()> _unsubscribeHiddenDms = [];
   Timer? _liveRefreshTimer;
-  Timer? _groupRefreshTimer;
-  Timer? _groupRecovery;
   Future<void>? _refreshInFlight;
   int? _refreshGeneration;
   bool _refreshQueued = false;
@@ -118,24 +105,19 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     ref.listen(channelsProvider.select(_dmChannelKey), (_, _) => refreshFeed());
 
     final generation = ++_subscriptionGeneration;
-    _feedInputs = null;
-    _groupRead = null;
-    _groupLiveIds.clear();
-    _groupMergeDirty = false;
-    // Mentions of the viewer's mentionable groups are read beside its own.
-    // A change in the groups reads only those again, and opens the group
-    // subscriptions anew: the rest of the feed, and the DM and addressed
-    // subscriptions, never go down for it. The relay's live-mentions
-    // descriptor, read after setup, opens (or stops) the subscriptions the
-    // same way.
+    // The viewer's mentionable groups are followed beside its own address
+    // (`#p`): in the same live subscription and the same feed read. A change
+    // in them opens that one subscription anew, and the feed is read again;
+    // so does the relay's live-mentions descriptor (NIP-LM), which arrives
+    // after setup.
     ref.listen(myMentionableGroupsProvider, (_, _) {
       if (generation != _subscriptionGeneration) return;
-      unawaited(_syncGroupMentions(generation));
-      unawaited(_resubscribeGroupMentions(generation));
+      unawaited(_resubscribeAddressed(generation));
+      _scheduleLiveRefresh(generation);
     });
     ref.listen(liveGroupMentionsProvider, (_, _) {
       if (generation != _subscriptionGeneration) return;
-      unawaited(_resubscribeGroupMentions(generation));
+      unawaited(_resubscribeAddressed(generation));
     });
     final currentScope =
         '${ref.read(relayConfigProvider).baseUrl}\u0000$currentPubkey';
@@ -154,12 +136,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         generation == _subscriptionGeneration) {
       unawaited(_subscribeLive(generation));
     }
-    // A group read that landed before the feed was published merges now.
-    if (_groupMergeDirty) {
-      Future(() {
-        if (generation == _subscriptionGeneration) _mergeGroupMentions();
-      });
-    }
     return response;
   }
 
@@ -177,36 +153,21 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       if (generation != _subscriptionGeneration) return;
       debugPrint('[ActivityNotifier] live subscription failed: $error');
     }
-    // Group mentions are set up on their own: a source above that was
-    // refused costs only itself, never the live group mentions or the
-    // periodic read that backs them.
-    _groupMentionsOpen = true;
-    try {
-      await _openGroupMentions(session, generation, since);
-    } catch (error) {
-      if (generation == _subscriptionGeneration) {
-        debugPrint('[ActivityNotifier] group mentions failed: $error');
-      }
-    }
   }
 
-  /// The addressed (`#p`) and direct-message live subscriptions. False when a
-  /// newer generation superseded this one.
+  /// The addressed live subscription (`#p`, and `#g` of the viewer's groups)
+  /// and the direct-message ones. False when a newer generation superseded
+  /// this one.
   Future<bool> _subscribeOrdinarySources(
     RelaySessionNotifier session,
     int generation,
     String myPk,
     int since,
   ) async {
+    final groupIds = _liveGroupIds();
+    _addressedGroupsKey = groupIds.join(',');
     final unsubscribeAddressed = await session.subscribe(
-      NostrFilter(
-        kinds: _addressedKinds,
-        tags: {
-          '#p': [myPk],
-        },
-        since: since,
-        limit: 100,
-      ),
+      _addressedFilter(myPk, since, groupIds),
       (event) => _handleAddressedLiveEvent(event, generation),
     );
     if (generation != _subscriptionGeneration) {
@@ -214,6 +175,8 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       return false;
     }
     _unsubscribeAddressed = unsubscribeAddressed;
+    // The groups changed while it was opening.
+    unawaited(_resubscribeAddressed(generation));
 
     final channels =
         ref.read(channelsProvider).asData?.value ?? const <Channel>[];
@@ -266,98 +229,80 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     return true;
   }
 
-  /// Opens the live subscriptions for group mentions (`g`) of the viewer's
-  /// mentionable groups, from every channel (NIP-LM). Only a relay that
-  /// follows group mentions live gets them, in chunks of the group ids it
-  /// allows per subscription and no more subscriptions than it allows;
-  /// elsewhere the feed's reads still find them. The relay can drop a live
-  /// mention without saying so, which the feed's reads on each connection,
-  /// resume and group change make good.
-  Future<void> _openGroupMentions(
-    RelaySessionNotifier session,
-    int generation,
-    int since,
-  ) async {
+  /// The group ids the addressed subscription follows live (NIP-LM): none
+  /// where the relay does not, and no more than it allows in the one REQ.
+  /// The feed's reads cover the rest.
+  List<String> _liveGroupIds() {
     final live = ref.read(liveGroupMentionsProvider);
-    final groupIds = ref.read(myMentionableGroupsProvider).keys.toList()
-      ..sort();
-    if (live == null) return;
-    final token = _groupMentionsToken;
-    // A retired subscription sends no further REQ, refused or not.
-    bool retired() =>
-        generation != _subscriptionGeneration || token != _groupMentionsToken;
-    // NIP-LM: the relay can drop a live mention without saying so, and a
-    // subscription can be down or refused, so the group mentions are also
-    // read again now and then, and nothing else is: only while the app is
-    // in the foreground and connected. It also covers groups past the
-    // subscription cap.
-    if (groupIds.isNotEmpty && !retired()) {
-      _groupRecovery = Timer.periodic(groupMentionsRecoveryInterval, (_) {
-        if (generation == _subscriptionGeneration &&
-            ref.read(appForegroundProvider) &&
-            ref.read(relaySessionProvider).status == SessionStatus.connected) {
-          unawaited(_syncGroupMentions(generation, quiet: true));
-        }
-      });
-    }
-    for (
-      var start = 0;
-      start < groupIds.length &&
-          _unsubscribeGroupMentions.length < live.maxSubscriptions;
-      start += live.maxGroups
-    ) {
-      if (retired()) return;
-      try {
-        final unsubscribeGroups = await session.subscribe(
-          NostrFilter(
-            kinds: groupMentionKinds,
-            tags: {
-              '#g': groupIds.sublist(
-                start,
-                min(start + live.maxGroups, groupIds.length),
-              ),
-              '#t': const [liveMentionsMarker],
-            },
-            since: since,
-            limit: 100,
-          ),
-          (event) => _handleGroupLiveEvent(event, generation),
-        );
-        if (retired()) {
-          unsubscribeGroups();
-          return;
-        }
-        _unsubscribeGroupMentions.add(unsubscribeGroups);
-      } catch (error) {
-        if (retired()) return;
-        debugPrint('[ActivityNotifier] group mentions refused: $error');
-      }
-    }
+    if (live == null) return const [];
+    final ids = ref.read(myMentionableGroupsProvider).keys.toList()..sort();
+    return ids.take(live.maxGroups * live.maxSubscriptions).toList();
   }
 
-  /// Opens the group-mention subscriptions again for a changed set of
-  /// groups, once live setup has reached them (until then it reads the
-  /// current set itself). Replays from just before, as at setup; the feed
-  /// read that follows the change covers the rest.
-  Future<void> _resubscribeGroupMentions(int generation) async {
-    if (!_groupMentionsOpen) return;
-    _groupMentionsToken++;
-    _stopGroupMentions();
-    final since = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5;
-    await _openGroupMentions(
-      ref.read(relaySessionProvider.notifier),
-      generation,
-      since,
+  /// The addressed filter: mentions of the viewer by key, and, in the same
+  /// REQ, mentions of its groups from every channel (filters of one REQ
+  /// are alternatives), in chunks of the group ids the relay allows in one.
+  NostrFilter _addressedFilter(String myPk, int since, List<String> groupIds) {
+    final addressed = NostrFilter(
+      kinds: _addressedKinds,
+      tags: {
+        '#p': [myPk],
+      },
+      since: since,
+      limit: 100,
     );
+    if (groupIds.isEmpty) return addressed;
+    final perFilter = ref.read(liveGroupMentionsProvider)!.maxGroups;
+    return NostrFilterSet([
+      addressed,
+      for (var start = 0; start < groupIds.length; start += perFilter)
+        NostrFilter(
+          kinds: groupMentionKinds,
+          tags: {
+            '#g': groupIds.sublist(
+              start,
+              min(start + perFilter, groupIds.length),
+            ),
+            '#t': const [liveMentionsMarker],
+          },
+          since: since,
+          limit: 100,
+        ),
+    ]);
   }
 
-  void _stopGroupMentions() {
-    _groupRecovery?.cancel();
-    _groupRecovery = null;
-    for (final unsubscribe in _unsubscribeGroupMentions) {
-      unsubscribe();
+  /// Opens the addressed subscription anew for a changed set of groups, once
+  /// live setup has opened it (until then setup reads the current set
+  /// itself). Replays from just before, as at setup; the feed read that
+  /// follows the change covers the rest. The old subscription closes only
+  /// once the new one is up.
+  Future<void> _resubscribeAddressed(int generation) async {
+    final myPk = ref.read(myPubkeyProvider);
+    if (myPk == null || _unsubscribeAddressed == null) return;
+    final groupIds = _liveGroupIds();
+    final key = groupIds.join(',');
+    if (key == _addressedGroupsKey) return;
+    final token = ++_addressedToken;
+    final since = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 5;
+    try {
+      final next = await ref
+          .read(relaySessionProvider.notifier)
+          .subscribe(
+            _addressedFilter(myPk, since, groupIds),
+            (event) => _handleAddressedLiveEvent(event, generation),
+          );
+      if (generation != _subscriptionGeneration || token != _addressedToken) {
+        next();
+        return;
+      }
+      final previous = _unsubscribeAddressed;
+      _unsubscribeAddressed = next;
+      _addressedGroupsKey = key;
+      previous?.call();
+    } catch (error) {
+      if (generation != _subscriptionGeneration) return;
+      debugPrint('[ActivityNotifier] addressed subscription refused: $error');
     }
-    _unsubscribeGroupMentions.clear();
   }
 
   /// Subscribes to a channel-scoped live feed split into batches that never
@@ -450,25 +395,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
 
   void _handleAddressedLiveEvent(NostrEvent event, int generation) {
     _scheduleLiveRefresh(generation);
-  }
-
-  /// A live group mention, or a replay after the groups changed, re-reads
-  /// only the group mentions, unless the read already holds it (or, while one
-  /// is under way, until it lands without it).
-  void _handleGroupLiveEvent(NostrEvent event, int generation) {
-    if (generation != _subscriptionGeneration) return;
-    final read = _groupRead;
-    if (read == null) {
-      _groupLiveIds.add(event.id);
-      return;
-    }
-    if (read.result?.events.any((e) => e.id == event.id) ?? false) return;
-    _groupRefreshTimer?.cancel();
-    _groupRefreshTimer = Timer(const Duration(milliseconds: 50), () {
-      if (generation == _subscriptionGeneration) {
-        unawaited(_syncGroupMentions(generation));
-      }
-    });
   }
 
   void _handleHiddenDmLiveEvent(NostrEvent event, int generation) {
@@ -629,15 +555,12 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
   void _clearLiveSubscriptions() {
     _liveRefreshTimer?.cancel();
     _liveRefreshTimer = null;
-    _groupRefreshTimer?.cancel();
-    _groupMentionsOpen = false;
-    _groupMentionsToken++;
+    _addressedToken++;
     _refreshInFlight = null;
     _refreshGeneration = null;
     _refreshQueued = false;
     _unsubscribeAddressed?.call();
     _unsubscribeAddressed = null;
-    _stopGroupMentions();
     for (final unsubscribe in _unsubscribeDms) {
       unsubscribe();
     }
@@ -689,6 +612,22 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         if (channel.isDm && channel.isMember) channel.id,
     ];
 
+    // Mentions of the viewer's mentionable groups (`#g`) are another of the
+    // feed's sources, from the earliest time it joined one when every join
+    // time is known.
+    final groups = ref.read(myMentionableGroupsProvider);
+    final joinedAt = groups.values.toList();
+    final groupFilter = groups.isEmpty
+        ? null
+        : NostrFilter(
+            kinds: groupMentionKinds,
+            tags: {'#g': groups.keys.toList()..sort()},
+            since: joinedAt.contains(null)
+                ? null
+                : joinedAt.whereType<int>().reduce(min),
+            limit: 50,
+          );
+
     final filters = <NostrFilter>[
       // Mentions of me on user-visible channel content.
       NostrFilter(
@@ -717,6 +656,7 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       // Recent DM traffic (filtered to other senders below).
       if (dmChannelIds.isNotEmpty)
         NostrFilter(kinds: const [9], tags: {'#h': dmChannelIds}, limit: 30),
+      ?groupFilter,
     ];
 
     // The HTTP bridge keeps each NIP-01 filter's independent limit while
@@ -728,10 +668,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
     // Taken before any read, so a read is never credited to a newer
     // subscription than the one it started under.
     final generation = _subscriptionGeneration;
-    // Read beside the rest, and on its own, so a relay that refuses `#g`
-    // costs only group mentions, never the rest of the feed; and not waited
-    // for, so a slow one costs the feed nothing. It merges when it lands.
-    unawaited(_syncGroupMentions(generation));
     final fetched = await _queryWithWebSocketFallback(
       session,
       filters,
@@ -742,106 +678,18 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       filters,
       fetched.events,
       generation,
+      counts: (event) =>
+          !isQuietAgentMessage(event.tags) && !_beforeJoin(event, myPk, groups),
     );
-    final inputs = (
-      myPk: myPk,
-      dmChannelIds: dmChannelIds,
-      events: [
-        for (final event in fetched.events)
-          if (!isQuietAgentMessage(event.tags)) event,
-        ...refill.events,
-      ],
-      complete: fetched.complete && refill.complete,
-    );
-    // A read a rebuild has retired never replaces the newer feed's inputs.
-    if (generation == _subscriptionGeneration) {
-      _feedInputs = inputs;
-      // Built with whatever group read has landed, so none is waiting.
-      _groupMergeDirty = false;
-    }
-    return _assembleFeed(inputs);
-  }
-
-  /// Reads the group-mention source for the viewer's current groups, on its
-  /// own, and merges it into the feed once it lands. A read the groups have
-  /// moved on from is dropped, and a newer one made in its place.
-  ///
-  /// A [quiet] read is a re-read of the same groups: what was read stays
-  /// until it lands, and one that fails changes nothing.
-  Future<void> _syncGroupMentions(int generation, {bool quiet = false}) async {
-    final groups = ref.read(myMentionableGroupsProvider);
-    final key = _groupKeyOf(groups);
-    final token = ++_groupReadToken;
-    if (!quiet) _groupRead = null;
-    final result = await _fetchGroupMentions(
-      ref.read(relaySessionProvider.notifier),
-      groups,
-      generation,
-    );
-    if (generation != _subscriptionGeneration || token != _groupReadToken) {
-      return;
-    }
-    if (quiet && result == null) return;
-    _groupRead = (key: key, result: result);
-    final held = {for (final e in result?.events ?? <NostrEvent>[]) e.id};
-    final missed = _groupLiveIds.any((id) => !held.contains(id));
-    _groupLiveIds.clear();
-    _mergeGroupMentions();
-    if (missed) unawaited(_syncGroupMentions(generation));
-  }
-
-  static String _groupKeyOf(GroupMentionScope groups) =>
-      (groups.keys.toList()..sort()).join(',');
-
-  /// Rebuilds the published feed with the group mentions read for the
-  /// current groups, when that changes it. Before the feed is published, the
-  /// merge waits for it.
-  void _mergeGroupMentions() {
-    if (!ref.mounted) return;
-    final inputs = _feedInputs;
-    if (inputs == null || !state.hasValue) {
-      _groupMergeDirty = true;
-      return;
-    }
-    _groupMergeDirty = false;
-    final read = _groupRead;
-    if (read == null ||
-        read.key != _groupKeyOf(ref.read(myMentionableGroupsProvider))) {
-      return;
-    }
-    final next = _assembleFeed(inputs);
-    final current = state.value;
-    if (current != null && _sameFeed(current, next)) return;
-    state = AsyncData(next);
-  }
-
-  static bool _sameFeed(HomeFeedResponse a, HomeFeedResponse b) {
-    bool same(List<FeedItem> x, List<FeedItem> y) =>
-        x.length == y.length &&
-        [for (final i in x) i.id].join(',') ==
-            [for (final i in y) i.id].join(',');
-    return a.complete == b.complete &&
-        same(a.mentions, b.mentions) &&
-        same(a.needsAction, b.needsAction) &&
-        same(a.activity, b.activity) &&
-        same(a.agentActivity, b.agentActivity);
-  }
-
-  /// The feed for [inputs] and the group mentions read so far for the
-  /// viewer's current groups. A group read still under way adds nothing and
-  /// holds nothing up: the mentions already shown stay, and the feed is as
-  /// complete as the rest of it. A failed one keeps them too, and the feed
-  /// reads as incomplete, never as having none.
-  HomeFeedResponse _assembleFeed(_FeedInputs inputs) {
-    final myPk = inputs.myPk;
-    final groups = ref.read(myMentionableGroupsProvider);
-    final read = _groupRead;
-    final groupsRead = read != null && read.key == _groupKeyOf(groups);
-    final groupMentions = groupsRead ? read.result : null;
-    final events = [...inputs.events, ...?groupMentions?.events];
+    final events = [
+      for (final event in fetched.events)
+        if (!isQuietAgentMessage(event.tags)) event,
+      ...refill.events,
+    ];
 
     bool isFromOther(NostrEvent e) =>
         e.pubkey.toLowerCase() != myPk.toLowerCase();
+    // A group mention reaches the viewer from when it joined the group.
     bool isAddressedToMe(NostrEvent event) => tagsAddress(
       event.tags,
       myPk,
@@ -851,7 +699,7 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
 
     const needsActionKinds = {46010, 46011, 46012};
     const agentActivityKinds = {43001, 43002, 43003, 43004, 43005, 43006};
-    final dmChannelIdSet = inputs.dmChannelIds.toSet();
+    final dmChannelIdSet = dmChannelIds.toSet();
 
     // Dedupe across sources by event id, keeping the higher-priority
     // category (needs_action > mention > agent_activity > activity).
@@ -900,16 +748,6 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
       'activity',
     );
 
-    // Until a group read lands (or when it failed), the group mentions
-    // already shown stay.
-    if (groupMentions == null) {
-      for (final item in state.value?.mentions ?? const <FeedItem>[]) {
-        // Only mentions of groups the viewer is still in, which also leaves
-        // out another community's: group ids are its channels.
-        if (!readGroupMentionTags(item.tags).any(groups.containsKey)) continue;
-        byId.putIfAbsent(item.id, () => item);
-      }
-    }
     final items = byId.values.toList()
       ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
 
@@ -930,64 +768,24 @@ class ActivityNotifier extends AsyncNotifier<HomeFeedResponse> {
         for (final i in items)
           if (i.category == 'agent_activity') i,
       ],
-      complete:
-          inputs.complete &&
-          (!groupsRead || (groupMentions?.complete ?? false)),
+      complete: fetched.complete && refill.complete,
     );
   }
 
-  /// Mentions of the viewer's mentionable [groups] (`#g`), from the earliest
-  /// time it joined one when every join time is known, refilled past quiet
-  /// agent messages like the `#p` source. Null when the read fails.
-  Future<({List<NostrEvent> events, bool complete})?> _fetchGroupMentions(
-    RelaySessionNotifier session,
+  /// A group mention from before the viewer joined the group: it names a
+  /// group of the viewer's and does not address it (see [tagsAddress]).
+  static bool _beforeJoin(
+    NostrEvent event,
+    String myPk,
     GroupMentionScope groups,
-    int generation,
-  ) async {
-    if (groups.isEmpty) return (events: const <NostrEvent>[], complete: true);
-    final joinedAt = groups.values.toList();
-    // A mention from before the viewer joined its group is dropped when the
-    // feed is built, so it doesn't count toward the window either.
-    final myPk = ref.read(myPubkeyProvider);
-    bool counts(NostrEvent event) =>
-        !isQuietAgentMessage(event.tags) &&
-        (myPk == null ||
-            tagsAddress(
-              event.tags,
-              myPk,
-              groups: groups,
-              createdAt: event.createdAt,
-            ));
-    final filter = NostrFilter(
-      kinds: groupMentionKinds,
-      tags: {'#g': groups.keys.toList()..sort()},
-      since: joinedAt.contains(null)
-          ? null
-          : joinedAt.whereType<int>().reduce(min),
-      limit: 50,
-    );
-    try {
-      final fetched = await session.fetchHistory(filter);
-      final refill = await _refillPastQuiet(
-        session,
-        [filter],
-        fetched,
-        generation,
-        counts: counts,
+  ) =>
+      readGroupMentionTags(event.tags).any(groups.containsKey) &&
+      !tagsAddress(
+        event.tags,
+        myPk,
+        groups: groups,
+        createdAt: event.createdAt,
       );
-      return (
-        events: [
-          for (final event in fetched)
-            if (counts(event)) event,
-          ...refill.events,
-        ],
-        complete: refill.complete,
-      );
-    } catch (error) {
-      debugPrint('[ActivityNotifier] group mentions failed: $error');
-      return null;
-    }
-  }
 
   /// Quiet agent messages still count against each filter's relay limit, so a
   /// window full of them can hide older items. For each filter, rebuilds its
@@ -1150,22 +948,7 @@ class _PendingResurface {
   bool retry = false;
 }
 
-/// How often Activity reads group mentions again while it follows them live
-/// (NIP-LM's periodic read for mentions the relay dropped without a CLOSED).
-@visibleForTesting
-const groupMentionsRecoveryInterval = Duration(minutes: 5);
-
 final activityProvider =
     AsyncNotifierProvider<ActivityNotifier, HomeFeedResponse>(
       ActivityNotifier.new,
     );
-
-/// What the feed is built from apart from the group mentions: the events its
-/// ordinary sources read, the DM channels it covers, and whether every one
-/// of those reads completed.
-typedef _FeedInputs = ({
-  String myPk,
-  List<String> dmChannelIds,
-  List<NostrEvent> events,
-  bool complete,
-});

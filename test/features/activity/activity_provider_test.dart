@@ -34,8 +34,12 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
   /// it was asked, until it completes.
   Completer<void>? heldQuery;
 
-  /// Holds the group-mention (`#g`) history read until it completes.
-  Completer<void>? groupFetchGate;
+  /// Fails the group-mention (`#g`) filter's read, by either transport,
+  /// while the rest of a refresh reads as usual.
+  bool failGroupRead = false;
+
+  /// How many `#g` filters were read on their own, which a refresh does not
+  /// do: it asks for them with the rest, in one batch.
   int groupFetchCount = 0;
   bool failNextMentionFetch = false;
   bool failNextQueryRelay = false;
@@ -69,7 +73,7 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
     final h = filter.tags['#h'];
     if (filter.tags.containsKey('#g')) {
       groupFetchCount += 1;
-      await groupFetchGate?.future;
+      if (failGroupRead) throw StateError('group read failed');
     }
     if (h != null && failDmHistory) throw StateError('DM read failed');
     if (h != null) dmQueries.add(h);
@@ -104,6 +108,9 @@ class _RecordingSessionNotifier extends RelaySessionNotifier {
     if (failHistory) throw StateError('relay unavailable');
     if (failDmHistory && filters.any((f) => f.tags.containsKey('#h'))) {
       throw StateError('DM read failed');
+    }
+    if (failGroupRead && filters.any((f) => f.tags.containsKey('#g'))) {
+      throw StateError('group read failed');
     }
     if (failNextQueryRelay) {
       failNextQueryRelay = false;
@@ -746,29 +753,27 @@ void main() {
       expect(feed.mentions.map((item) => item.id), ['older-for-a']);
     });
 
-    group('a held group-mention read', () {
+    group('group mentions read with the rest of the feed', () {
       const groupA = '22222222-2222-4222-8222-222222222222';
-      Future<(ProviderContainer, _RecordingSessionNotifier)> start({
-        required bool mentioned,
-      }) async {
-        final session = _RecordingSessionNotifier()
-          ..groupFetchGate = Completer<void>();
-        if (mentioned) {
-          session.seed(
-            NostrEvent(
-              id: 'group-mention',
-              pubkey: 'agent_pk',
-              createdAt: 1_700_000_100,
-              kind: 9,
-              tags: const [
-                ['h', 'channel-1'],
-                ['g', groupA],
-              ],
-              content: 'hi',
-              sig: '',
-            ),
-          );
-        }
+      NostrEvent mention(String id, int at) => NostrEvent(
+        id: id,
+        pubkey: 'agent_pk',
+        createdAt: at,
+        kind: 9,
+        tags: const [
+          ['h', 'channel-1'],
+          ['g', groupA],
+        ],
+        content: 'hi',
+        sig: '',
+      );
+
+      Future<(ProviderContainer, _RecordingSessionNotifier, _Scope)> start(
+        Iterable<NostrEvent> history,
+        int joinedAt,
+      ) async {
+        final session = _RecordingSessionNotifier();
+        history.forEach(session.seed);
         final container = ProviderContainer(
           overrides: [
             relayConfigProvider.overrideWith(_FixedRelayConfigNotifier.new),
@@ -777,100 +782,78 @@ void main() {
             channelsProvider.overrideWith(
               () => _FixedChannelsNotifier(const <Channel>[]),
             ),
-            myMentionableGroupsProvider.overrideWithValue({
-              groupA: 1_700_000_000,
-            }),
+            myMentionableGroupsProvider.overrideWith(
+              (ref) => ref.watch(_scopeProvider),
+            ),
           ],
         );
         addTearDown(container.dispose);
+        container.read(_scopeProvider.notifier).join(groupA, joinedAt);
         await container.read(channelsProvider.future);
-        return (container, session);
+        return (container, session, container.read(_scopeProvider.notifier));
       }
 
-      test('holds nothing up and merges when it lands', () async {
-        final (container, session) = await start(mentioned: true);
-        // Published without the group read, and as complete as the rest.
+      List<String> shown(ProviderContainer container) => [
+        for (final item
+            in container.read(activityProvider).value?.mentions ?? const [])
+          item.id,
+      ];
+
+      test('are one more filter of the same batch', () async {
+        final (container, session, _) = await start([
+          mention('group-mention', 1_700_000_100),
+        ], 1_700_000_000);
         final feed = await container.read(activityProvider.future);
-        expect(feed.mentions, isEmpty);
+        expect(feed.mentions.map((item) => item.id), ['group-mention']);
         expect(feed.complete, isTrue);
-        expect(session.groupFetchCount, 1);
-        session.groupFetchGate!.complete();
-        await _waitFor(
-          () =>
-              container
-                  .read(activityProvider)
-                  .value
-                  ?.mentions
-                  .map((item) => item.id)
-                  .contains('group-mention') ??
-              false,
+        // Three addressed filters and the groups': one batch, no read of its
+        // own.
+        expect(session.queryFilterCounts, [4]);
+        expect(session.groupFetchCount, 0);
+      });
+
+      test('a failed read drops them and reads as incomplete, as for the '
+          'phone’s own mentions', () async {
+        final direct = NostrEvent(
+          id: 'direct',
+          pubkey: 'agent_pk',
+          createdAt: 1_700_000_200,
+          kind: 9,
+          tags: const [
+            ['h', 'channel-1'],
+            ['p', 'me_pk'],
+          ],
+          content: 'hello',
+          sig: '',
         );
+        final (container, session, _) = await start([
+          mention('group-mention', 1_700_000_100),
+          direct,
+        ], 1_700_000_000);
+        container.listen(activityProvider, (_, _) {});
+        await container.read(activityProvider.future);
+        expect(shown(container), ['direct', 'group-mention']);
+
+        // The groups' filter fails; the others read as usual. What it would
+        // have found is not shown, and the feed says it is not complete.
+        session.failGroupRead = true;
+        await container.read(activityProvider.notifier).refresh();
+        expect(shown(container), ['direct']);
+        expect(container.read(activityProvider).value!.complete, isFalse);
+
+        session.failGroupRead = false;
+        await container.read(activityProvider.notifier).refresh();
+        expect(shown(container), ['direct', 'group-mention']);
         expect(container.read(activityProvider).value!.complete, isTrue);
       });
 
-      test(
-        'a read retired by a rebuild never replaces the newer feed',
-        () async {
-          final (container, session) = await start(mentioned: true);
-          // The first read is asked before anything is mentioned, and answers
-          // after a rebuild has published a feed that holds the mention.
-          final held = session.heldQuery = Completer<void>();
-          container.listen(activityProvider, (_, _) {});
-          await _waitFor(() => session.heldQuery == null);
-          session.seed(
-            NostrEvent(
-              id: 'direct-mention',
-              pubkey: 'agent_pk',
-              createdAt: 1_700_000_200,
-              kind: 9,
-              tags: const [
-                ['h', 'channel-1'],
-                ['p', 'me_pk'],
-              ],
-              content: 'hello',
-              sig: '',
-            ),
-          );
-          container.invalidate(activityProvider);
-          await _waitFor(
-            () =>
-                container
-                    .read(activityProvider)
-                    .value
-                    ?.mentions
-                    .map((item) => item.id)
-                    .contains('direct-mention') ??
-                false,
-          );
-          held.complete();
-          await Future<void>.delayed(const Duration(milliseconds: 50));
-          // The group mentions merge into the newer feed's inputs.
-          session.groupFetchGate!.complete();
-          await _waitFor(
-            () =>
-                container
-                    .read(activityProvider)
-                    .value
-                    ?.mentions
-                    .map((item) => item.id)
-                    .contains('group-mention') ??
-                false,
-          );
-          expect(
-            container.read(activityProvider).value!.mentions.map((i) => i.id),
-            contains('direct-mention'),
-          );
-        },
-      );
-
-      test('landing with nothing leaves the feed complete', () async {
-        final (container, session) = await start(mentioned: false);
-        final feed = await container.read(activityProvider.future);
-        expect(feed.complete, isTrue);
-        session.groupFetchGate!.complete();
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-        expect(container.read(activityProvider).value!.complete, isTrue);
-        expect(container.read(activityProvider).value!.mentions, isEmpty);
+      test('only the ones from after the viewer joined count', () async {
+        final (container, _, _) = await start([
+          mention('before-join', 1_700_000_110),
+          mention('after-join', 1_700_000_150),
+        ], 1_700_000_120);
+        await container.read(activityProvider.future);
+        expect(shown(container), ['after-join']);
       });
     });
 
@@ -2135,3 +2118,13 @@ class _UnfollowedRoots extends ThreadFollowsNotifier {
   ThreadFollowsState build() =>
       ThreadFollowsState(unfollowedRootIds: rootIds, incomplete: false);
 }
+
+/// The viewer's mentionable groups, each with the time it joined it.
+class _Scope extends Notifier<Map<String, int?>> {
+  @override
+  Map<String, int?> build() => const {};
+
+  void join(String group, int at) => state = {...state, group: at};
+}
+
+final _scopeProvider = NotifierProvider<_Scope, Map<String, int?>>(_Scope.new);
