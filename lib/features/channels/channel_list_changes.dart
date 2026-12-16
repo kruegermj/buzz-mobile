@@ -78,12 +78,10 @@ extension _ChannelListChanges on ChannelsNotifier {
             (event) {
               if (generation != sub.generation) return;
               if (groups) {
-                _groups.noticesLiveAt = _noticeClockSeconds();
-                // A notice replayed after a reconnect that was applied
-                // already proves nothing new.
-                if (!_groups.noteNotice(event.id)) return;
                 // A notice proves a change a replica may not show yet, so
-                // the roster read goes to the writer.
+                // the roster read goes to the writer, one replayed after a
+                // reconnect too: a replica read there could undo a join the
+                // writer confirmed.
                 _readGroupsSoon(strong: true);
                 return;
               }

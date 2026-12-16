@@ -55,8 +55,9 @@ class _GroupReads {
   bool mentionDue = false;
 
   /// When, by the app's clock in Unix seconds, the group notices were last
-  /// live: their subscription's last EOSE, or its last notice. A new
-  /// connection asks for notices from then on.
+  /// live: their subscription's last EOSE. A new connection asks for notices
+  /// from then on. (Not advanced by a notice, which may be one of a replay
+  /// not finished.)
   int? noticesLiveAt;
 
   /// Counts the times everything was forgotten, so a read begun before one
@@ -71,22 +72,10 @@ class _GroupReads {
   Set<String> cachedGroupIds = const {};
   bool groupsKnown = false;
 
-  /// The group notices already applied, newest last and bounded: the
-  /// subscription asks again from a few seconds before the last it saw, so one
-  /// comes back after a reconnect. [noteNotice] says whether [id] is new.
-  final _handledNotices = <String>[];
-  bool noteNotice(String id) {
-    if (_handledNotices.contains(id)) return false;
-    _handledNotices.add(id);
-    if (_handledNotices.length > 200) _handledNotices.removeAt(0);
-    return true;
-  }
-
   /// Forgets everything, for another community or identity: nothing counted
   /// or queued for one carries into the next.
   void reset() {
     scopes++;
-    _handledNotices.clear();
     cachedGroupIds = const {};
     groupsKnown = false;
     mentionPending.clear();
@@ -173,16 +162,19 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// The viewer's groups gained [gained]: the posts that name them are read
   /// from history (see [_readGroupMentions]), in the muted channels only: an
   /// unmuted channel counts what it holds as unread anyway, and the evidence
-  /// kept there is judged again with the groups, both ways. Nothing is read
-  /// for no gain.
-  void _groupsGained(Set<String> gained) {
+  /// kept there is judged again with the groups, both ways. Except when the
+  /// groups were not known until now ([blind]): the catch-up then judged every
+  /// channel without them, and dropped a post only a group made a mention (a
+  /// reply in a thread never followed, say) wherever it was, so every channel
+  /// is read. Nothing is read for no gain.
+  void _groupsGained(Set<String> gained, {bool blind = false}) {
     final channels = state.value;
     if (gained.isEmpty || channels == null) return;
     final muted = _mutedChannelIds();
     for (final channel in channels) {
       if (channel.isMember &&
           !channel.isArchived &&
-          muted.contains(channel.id)) {
+          (blind || muted.contains(channel.id))) {
         _groups.mentionPending.putIfAbsent(channel.id, () => {}).addAll(gained);
       }
     }
@@ -472,11 +464,21 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// [_recoverGroupMentions]).
   void _listenGroupsEnabled() {
     _lifecycleRef.listen(
-      mentionableGroupsRelayProvider.select((info) => info.value?.self != null),
-      (_, enabled) {
-        if (_groups.enabledSeen == null || enabled == _groups.enabledSeen) {
+      // Null while the relay's document is unread.
+      mentionableGroupsRelayProvider.select(
+        (info) => info.isLoading ? null : info.value?.self != null,
+      ),
+      (previous, enabled) {
+        if (enabled == null || _groups.enabledSeen == null) return;
+        // The document, read at last, confirms groups are off: what was saved
+        // of them goes (see [_installGroupsWhenRead]).
+        if (previous == null && !enabled) {
+          _groups.enabledSeen = false;
+          _groupNotices.clear();
+          _readGroupsSoon();
           return;
         }
+        if (enabled == _groups.enabledSeen) return;
         _groups.enabledSeen = enabled;
         final myPk = _lifecycleRef.read(myPubkeyProvider);
         if (enabled && myPk != null) {
@@ -630,6 +632,12 @@ extension _ChannelGroupReads on ChannelsNotifier {
     try {
       final read = await request;
       if (!fence.isCurrent) return;
+      // No document yet is not a relay without groups: what was saved of them
+      // stands until it says so.
+      if (author == null &&
+          _lifecycleRef.read(mentionableGroupsRelayProvider).isLoading) {
+        return;
+      }
       if (author != null && read == null) {
         _groups.retry.schedule(_retryGroupRead);
         return;
@@ -637,6 +645,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // What was judged with until now: the installed groups, and the saved
       // list's.
       final before = _mentionGroups();
+      final blind = !_groups.groupsKnown;
       _lifecycleRef
           .read(channelGroupsProvider.notifier)
           .install(fence.scope, read?.groups ?? const {});
@@ -654,7 +663,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       _groups.cachedGroupIds = const {};
       _groups.groupsKnown = true;
       final installed = _mentionGroups();
-      _groupsGained(installed.difference(before));
+      _groupsGained(installed.difference(before), blind: blind);
       final channels = state.value;
       if (channels != null && !setEquals(before, installed)) {
         _saveSnapshot?.call(channels, _hiddenDmIds);

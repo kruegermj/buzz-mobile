@@ -852,9 +852,10 @@ void main() {
         .where((entry) => entry.key.startsWith('random'))
         .map((entry) => entry.value)
         .firstOrNull;
-    // The first catch-up has read random without the groups.
+    // The relay's document is not read yet, and the groups saved with the
+    // list stand: the first catch-up judges with them.
     await app.settle();
-    expect(random(), 'Unread');
+    expect(random(), 'Needs your attention');
     relayInfo.complete();
     await app.settle(_listReads);
     expect(random(), 'Needs your attention');
@@ -2689,24 +2690,29 @@ void main() {
     await app.quit();
   });
 
-  // The group notices are asked for again from a little before the last one
-  // seen, so a reconnect replays it: a notice already applied is not read for
-  // again from the writer.
-  testWidgets('a group notice replayed after a reconnect is not read for '
-      'again', (tester) async {
+  // A notice replayed after a reconnect reads the groups from the writer once
+  // more, though it was applied: the reconnect's own read of the groups may
+  // come from a replica that has not heard of the join, and would undo it.
+  testWidgets('a join the writer confirmed is not undone by a lagging replica '
+      'after a reconnect', (tester) async {
     final run = await startInEng(tester);
     final app = run.app;
-    int strongRosterReads() => [
-      for (final query in app.relay.queries)
-        for (final filter in query)
-          if (readsGroupRoster(filter) && filter['consistency'] == 'strong')
-            filter,
-    ].length;
-    final before = strongRosterReads();
+    var clock = run.clock + 10;
+    // Out of eng, the replica taking that in, and in again, which only the
+    // writer has heard of.
+    _setRoster(app.relay, run.relayKeys, _eng, [run.avery.public], at: ++clock);
+    app.relay.deliver(leaveNotice(app.relay, run.relayKeys, ++clock));
+    await app.settle(_listReads);
+    expect(run.container.read(channelGroupsProvider), isEmpty);
+    app.relay.lagReplica();
+    _setRoster(app.relay, run.relayKeys, _eng, [
+      app.relay.pubkey,
+      run.avery.public,
+    ], at: ++clock);
     app.relay.deliver(
       app.relay.sign(
         kind: EventKind.memberAddedNotification,
-        createdAt: run.clock + 5,
+        createdAt: ++clock,
         author: run.relayKeys,
         tags: [
           ['p', app.relay.pubkey],
@@ -2715,13 +2721,12 @@ void main() {
         ],
       ),
     );
-    await app.settle(const Duration(seconds: 5));
-    final applied = strongRosterReads();
-    expect(applied, greaterThan(before));
+    await app.settle(_listReads);
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNotNull);
     app.relay.drop();
-    await app.settle(const Duration(seconds: 20));
+    await app.settle(const Duration(seconds: 30));
     expect(app.relay.sockets.length, greaterThan(1), reason: 'reconnected');
-    expect(strongRosterReads(), applied);
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNotNull);
     await app.quit();
   });
 
@@ -2985,50 +2990,53 @@ void main() {
   }
 
   // A reply that names the group, in a thread the phone never followed, counts
-  // as a mention in a muted channel: the read of the group's mentions judges
-  // threads as the catch-up does. (An unmuted channel is not read: what it
-  // keeps is judged again when the groups arrive.)
-  testWidgets('a reply naming a group, in a thread the phone never followed '
-      'in a muted channel, counts once a slow read of the groups answers', (
-    tester,
-  ) async {
-    final run = await coldStartHeld(
-      tester,
-      muted: true,
-      seed: (app, avery) {
-        final root = app.relay.sign(
-          kind: EventKind.streamMessage,
-          content: 'release checklist',
-          createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 10,
-          author: avery,
-          tags: [
-            ['h', _random],
-          ],
-        );
-        return [
-          root,
-          app.relay.sign(
+  // as a mention: the read of the group's mentions judges threads as the
+  // catch-up does. With no saved word of the groups the catch-up was blind to
+  // them everywhere, so the first gain reads every channel, not only a muted
+  // one.
+  for (final muted in [true, false]) {
+    testWidgets('a reply naming a group, in a thread the phone never followed '
+        'in ${muted ? 'a muted' : 'an unmuted'} channel, counts once a slow read '
+        'of the groups answers', (tester) async {
+      final run = await coldStartHeld(
+        tester,
+        muted: muted,
+        seed: (app, avery) {
+          final root = app.relay.sign(
             kind: EventKind.streamMessage,
-            content: '@eng can someone sign off?',
-            createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 20,
+            content: 'release checklist',
+            createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 10,
             author: avery,
             tags: [
               ['h', _random],
-              ['e', root.id, '', 'root'],
-              ['e', root.id, '', 'reply'],
-              ['g', _eng],
             ],
-          ),
-        ];
-      },
-    );
-    // Judged without the group, a muted channel counts nothing.
-    expect(run.random(), isNull);
-    run.release.complete();
-    await run.app.settle(const Duration(seconds: 3));
-    expect(run.random(), 'Needs your attention');
-    await run.app.quit();
-  });
+          );
+          return [
+            root,
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: '@eng can someone sign off?',
+              createdAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 20,
+              author: avery,
+              tags: [
+                ['h', _random],
+                ['e', root.id, '', 'root'],
+                ['e', root.id, '', 'reply'],
+                ['g', _eng],
+              ],
+            ),
+          ];
+        },
+      );
+      // Judged without the group: a muted channel counts nothing, and the root
+      // is ordinary unread elsewhere.
+      expect(run.random(), muted ? isNull : 'Unread');
+      run.release.complete();
+      await run.app.settle(const Duration(seconds: 3));
+      expect(run.random(), 'Needs your attention');
+      await run.app.quit();
+    });
+  }
 
   // More newer posts than a catch-up window (1,000) cannot hide an older post
   // that names the group: the read asks for posts by their `g` tag.
@@ -3601,6 +3609,103 @@ void main() {
     expect(mentionReads(app.relay), greaterThan(4));
     await app.quit();
   });
+
+  // While the relay's document is unread, whether it routes groups is not
+  // known: the groups saved with the list stand (the catch-up judges with them,
+  // and the saved list is not rewritten without them), and the document, read
+  // at last, finds nothing gained.
+  // Only a document read that says the relay routes no groups clears them.
+  for (final supported in [true, false]) {
+    testWidgets(
+      'a launch with the groups saved and the relay’s document unread '
+      'keeps them until it says ${supported ? 'they are on' : 'they are off'}',
+      (tester) async {
+        final relayKeys = nostr.Keys.generate();
+        final avery = nostr.Keys.generate();
+        final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        var document = Completer<void>()..complete();
+        var routesGroups = true;
+        final app = await AppJourney.start(
+          tester,
+          channels: {_general: 'general', _random: 'random'},
+          overrides: [
+            channelMutesProvider.overrideWith(() => _Muted({_random})),
+            relayDocumentOverride(
+              () => document.future.then(
+                (_) => RelayInformation(
+                  self: relayKeys.public,
+                  extensions: routesGroups
+                      ? const {'buzz-mentionable-groups'}
+                      : const {},
+                ),
+              ),
+            ),
+          ],
+          beforeLaunch: (app) {
+            app.relay.seed([
+              app.relay.sign(
+                kind: 39000,
+                author: relayKeys,
+                createdAt: at - 1000,
+                tags: [
+                  ['d', _eng],
+                  ['name', 'eng'],
+                  ['t', 'group'],
+                  ['t', 'mentionable'],
+                  ['handle', 'eng'],
+                  ['mentionable'],
+                ],
+              ),
+            ]);
+            _setRoster(app.relay, relayKeys, _eng, [
+              app.relay.pubkey,
+              avery.public,
+            ], at: at);
+          },
+        );
+        await app.openTab('Messages');
+        await app.settle(const Duration(seconds: 5));
+        await app.quit();
+        Future<List<dynamic>?> saved() async {
+          final prefs = await SharedPreferences.getInstance();
+          final key = prefs.getKeys().firstWhere(
+            (key) => key.startsWith('buzz.channel-list.v1'),
+          );
+          return (jsonDecode(prefs.getString(key)!)
+                  as Map<String, dynamic>)['group_ids']
+              as List<dynamic>?;
+        }
+
+        expect(await saved(), [_eng]);
+        // A group-only post in the muted channel, and a start with no document.
+        app.relay.seed([
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng standup moved',
+            createdAt: at + 5,
+            author: avery,
+            tags: [
+              ['h', _random],
+              ['g', _eng],
+            ],
+          ),
+        ]);
+        document = Completer<void>();
+        routesGroups = supported;
+        await app.launch();
+        await app.openTab('Messages');
+        await app.settle(const Duration(seconds: 6));
+        expect(app.badges['random'], 'Needs your attention');
+        expect(await saved(), [_eng]);
+        document.complete();
+        await app.settle(const Duration(seconds: 8));
+        expect(mentionReads(app.relay), 0);
+        // On: nothing gained, and kept. Off: confirmed, and the saved list goes.
+        expect(await saved(), supported ? [_eng] : isEmpty);
+        await app.quit();
+      },
+    );
+  }
 
   for (final (muted, live) in [(false, false), (true, false), (true, true)]) {
     testWidgets('a ${muted ? 'muted ' : ''}channel whose '
