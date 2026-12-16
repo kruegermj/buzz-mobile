@@ -135,14 +135,31 @@ final mentionableGroupsEnabledProvider = Provider<bool>(
 /// session reconnects so chips and the picker don't flicker away.
 class _GroupsMemo {
   Map<String, MentionableGroup>? groups;
-
-  /// Whether the latest full read of the community's groups has answered in
-  /// this community, as against a lookup of some groups by id (which also
-  /// writes [groups]): only the first says a group missing from them is gone.
-  /// Cleared when a full read is begun, so one that fails (after an earlier
-  /// that answered) leaves the list unknown, whatever lookups follow.
-  bool discovered = false;
 }
+
+/// Whether the latest full read of the community's groups has answered, whole,
+/// in this community, as against a lookup of some groups by id (which also
+/// writes the cache): only the first says a group missing from them is gone.
+/// Cleared when a full read is begun, so one that fails (after an earlier that
+/// answered) leaves the list unknown, whatever lookups follow. Not set by one
+/// that came back with [maxMentionableGroups] groups: it may be cut short, and
+/// a group it lacks may only be one past the cap. Its own state, so that its
+/// answering is heard even when the groups it brings are those already held.
+class _DiscoveryNotifier extends Notifier<bool> {
+  @override
+  bool build() {
+    ref.watch(relayConfigProvider);
+    return false;
+  }
+
+  void mark(bool discovered) {
+    if (state != discovered) state = discovered;
+  }
+}
+
+final _discoveryProvider = NotifierProvider<_DiscoveryNotifier, bool>(
+  _DiscoveryNotifier.new,
+);
 
 final _groupsMemoProvider = Provider<_GroupsMemo>((ref) {
   ref.watch(relayConfigProvider);
@@ -168,7 +185,11 @@ class CommunityGroupsNotifier
     if (author == null) return memo.groups ?? const {};
     var disposed = false;
     ref.onDispose(() => disposed = true);
-    memo.discovered = false;
+    // Not while this build is being set up: the provider it changes may not
+    // be changed from here, but a turn later.
+    scheduleMicrotask(() {
+      if (!disposed) ref.read(_discoveryProvider.notifier).mark(false);
+    });
     // The relay labels a mentionable group's metadata `["t", "mentionable"]`,
     // so one read lists them all, named-only groups included.
     final events = await ref
@@ -184,7 +205,11 @@ class CommunityGroupsNotifier
           ),
         );
     if (disposed) return memo.groups ?? const {};
-    memo.discovered = true;
+    // A read that filled the cap may have left groups out: only one that fell
+    // short has them all.
+    ref
+        .read(_discoveryProvider.notifier)
+        .mark(events.length < maxMentionableGroups);
     final groups = mentionableGroupsFromEvents(events, author);
     final previous = memo.groups;
     return memo.groups = previous != null && mapEquals(previous, groups)
@@ -404,7 +429,7 @@ final mentionableGroupsProvider =
 /// [mentionableGroupsProvider] known to be gone.
 final communityGroupsSettledProvider = Provider<bool>((ref) {
   final community = ref.watch(_communityGroupsProvider);
-  return ref.read(_groupsMemoProvider).discovered &&
+  return ref.watch(_discoveryProvider) &&
       community.hasValue &&
       !community.isLoading &&
       !community.hasError;

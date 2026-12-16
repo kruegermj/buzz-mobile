@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show min;
 
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
@@ -353,6 +354,62 @@ void main() {
         expect(container.read(communityGroupsSettledProvider), isFalse);
       });
     });
+
+    // A community with more groups than a read lists: the read is cut short,
+    // so a group it lacks may only be one past the cap, and its absence is not
+    // proof that it is gone.
+    for (final groups in [maxMentionableGroups + 1, 5]) {
+      test('a community read of $groups groups is '
+          '${groups > maxMentionableGroups ? 'not ' : ''}settled', () {
+        fakeAsync((async) {
+          final relay = FakeRelay();
+          final keys = nostr.Keys.generate();
+          String idOf(int i) =>
+              '77777777-7777-4777-8777-${i.toRadixString(16).padLeft(12, '0')}';
+          relay.seed([
+            for (var i = 0; i < groups; i++)
+              relay.sign(
+                kind: 39000,
+                author: keys,
+                createdAt: 1000 + i,
+                tags: [
+                  ['d', idOf(i)],
+                  ['name', 'g$i'],
+                  ['t', 'group'],
+                  ['t', 'mentionable'],
+                  ['handle', 'g$i'],
+                  ['mentionable'],
+                ],
+              ),
+          ]);
+          final container = ProviderContainer(
+            overrides: [
+              ...relay.overrides,
+              verifiedProfileDiscoveryFetchProvider.overrideWith(
+                (ref) =>
+                    () async => {
+                      'self': keys.public,
+                      'supported_extensions': ['buzz-mentionable-groups'],
+                    },
+              ),
+            ],
+          );
+          addTearDown(container.dispose);
+          container.listen(relaySessionProvider, (_, _) {});
+          container.listen(mentionableGroupsProvider, (_, _) {});
+          container.listen(communityGroupsSettledProvider, (_, _) {});
+          async.elapse(const Duration(seconds: 5));
+          expect(
+            container.read(mentionableGroupsProvider).value,
+            hasLength(min(groups, maxMentionableGroups)),
+          );
+          expect(
+            container.read(communityGroupsSettledProvider),
+            groups <= maxMentionableGroups,
+          );
+        });
+      });
+    }
 
     test('a send that names no group reads no group', () {
       fakeAsync((async) {
