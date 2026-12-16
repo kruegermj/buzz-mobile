@@ -222,7 +222,12 @@ class CommunityGroupsNotifier
             NostrFilter(
               kinds: const [39000],
               authors: [author],
-              tags: {'#d': ids.toList()..sort()},
+              // With the relay's marker, an empty answer means exactly "no
+              // longer mentionable", whatever the token's scope.
+              tags: {
+                '#d': ids.toList()..sort(),
+                '#t': const ['mentionable'],
+              },
               limit: ids.length,
             ),
           );
@@ -268,6 +273,9 @@ Future<void> refreshOutsideGroups(
   ReadProvider read,
   Iterable<String> groupIds,
 ) async {
+  // Offline the read would only wait out its timeout; the send's own
+  // checks decide then.
+  if (read(relaySessionProvider).status != SessionStatus.connected) return;
   try {
     final mine = read(channelGroupsProvider);
     final outside = {
