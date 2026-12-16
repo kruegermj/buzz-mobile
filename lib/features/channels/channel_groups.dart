@@ -22,6 +22,13 @@ class _GroupReads {
   int notices = 0;
   int noticesRead = 0;
 
+  /// The same for edits of a group's metadata, which no notice goes with
+  /// (an admin turning mentions on for a member already in): while the first
+  /// is ahead, every metadata read goes to the writer pool, a replica may
+  /// still show the group as off.
+  int editsHeard = 0;
+  int editsHeardRead = 0;
+
   /// The fence a read is queued under, which has not started, so another
   /// trigger under it needs none.
   _ChannelRefreshFence? queued;
@@ -156,6 +163,8 @@ class _GroupReads {
     noticesLiveAt = null;
     notices = 0;
     noticesRead = 0;
+    editsHeard = 0;
+    editsHeardRead = 0;
     joinTimesPending = false;
     editsRetry.cancel();
     queued = null;
@@ -174,16 +183,19 @@ typedef _GroupNotices = ({Map<String, int> joinedAt, Map<String, int> leftAt});
 
 /// The viewer's groups as one read saw them. [complete] is false when some
 /// part of the read failed, so the groups are read again later. [notices] is
-/// how many group notices had come in when the read began.
+/// how many group notices, and [edits] how many metadata edits, had come in
+/// when the read began.
 class _GroupsRead {
   final Map<String, MyGroup> groups;
   final bool complete;
   final int notices;
+  final int edits;
 
   const _GroupsRead(
     this.groups, {
     required this.complete,
     required this.notices,
+    required this.edits,
   });
 }
 
@@ -216,9 +228,12 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// as it is now: a refresh that starts before this runs reads them itself,
   /// so this then reads nothing. A read already queued under the same fence
   /// covers this one. It never reads the channel list. [strong] counts a
-  /// notice, which sends roster reads to the writer pool until one installs.
-  void _readGroupsSoon({bool strong = false}) {
+  /// notice, which sends roster reads to the writer pool until one installs;
+  /// [edited] counts an edit of a group's metadata, which does the same for
+  /// the metadata reads.
+  void _readGroupsSoon({bool strong = false, bool edited = false}) {
     if (strong) _groups.notices++;
+    if (edited) _groups.editsHeard++;
     final fence = _groups.fence;
     if (fence == null || identical(_groups.queued, fence)) return;
     _groups.queued = fence;
@@ -741,6 +756,8 @@ extension _ChannelGroupReads on ChannelsNotifier {
   ) async {
     final noticeCount = _groups.notices;
     final strong = noticeCount > _groups.noticesRead;
+    final editCount = _groups.editsHeard;
+    final strongMetadata = strong || editCount > _groups.editsHeardRead;
     try {
       // A group roster read opts in with `#t: ["group"]`: groups are
       // named-only, so an untagged read never lists them.
@@ -793,7 +810,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
         ids,
         relaySelf,
         fence,
-        strong: strong,
+        strong: strongMetadata,
       );
       final times = needTimes
           ? _readGroupJoinTimes(session, myPk, fence)
@@ -823,6 +840,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
         },
         complete: metadata != null && !_groups.joinTimesPending,
         notices: noticeCount,
+        edits: editCount,
       );
     } catch (error) {
       if (error is! StaleChannelRefresh) {
@@ -990,6 +1008,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
       // that failed, the retry still reads from the writer.
       if (read != null) {
         _groups.noticesRead = max(_groups.noticesRead, read.notices);
+        _groups.editsHeardRead = max(_groups.editsHeardRead, read.edits);
       }
       _groups.retry.cancel();
       _groups.retryDue = false;
@@ -1076,7 +1095,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
             tags: {'#h': chunk},
             limit: 0,
           ),
-          (_) => _readGroupsSoon(),
+          (_) => _readGroupsSoon(edited: true),
           onClosed: (message) {
             closed = true;
             if (identical(_groups.edits[key], stopped)) {
@@ -1090,12 +1109,12 @@ extension _ChannelGroupReads on ChannelsNotifier {
               interrupted = true;
             } else if (interrupted) {
               interrupted = false;
-              _readGroupsSoon();
+              _readGroupsSoon(edited: true);
             } else if (!registered) {
               // Registered after the wait ended: read the groups once more,
               // coalesced with the other chunks'.
               registered = true;
-              if (returned) _readGroupsSoon();
+              if (returned) _readGroupsSoon(edited: true);
             }
           },
         );
@@ -1120,7 +1139,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
     if (generation == _groups.editsGeneration) _groups.editsRetry.opened();
     // Edits sent while it was down are not replayed: a reopening reads the
     // groups, as the notice subscriptions' does.
-    if (reopening && opened) _readGroupsSoon();
+    if (reopening && opened) _readGroupsSoon(edited: true);
   }
 
   /// Reopens the edit follows the relay closed for capacity, on a backoff of

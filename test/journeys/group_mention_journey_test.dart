@@ -5156,6 +5156,7 @@ void main() {
     void Function(AppJourney app)? beforeLaunch,
     List<(String, String)> groups = const [(_eng, 'eng'), (_design, 'design')],
     int maxGroups = 32,
+    bool mentionable = true,
   }) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
@@ -5190,9 +5191,9 @@ void main() {
                 ['d', id],
                 ['name', name],
                 ['t', 'group'],
-                ['t', 'mentionable'],
+                if (mentionable) ['t', 'mentionable'],
                 ['handle', name],
-                ['mentionable'],
+                if (mentionable) ['mentionable'],
               ],
             ),
             app.relay.sign(
@@ -5331,6 +5332,66 @@ void main() {
     );
     await app.quit();
   });
+
+  // An admin turns mentions on for a group the phone is already in: no
+  // notice goes with it, and a replica may still show the group as off.
+  for (final failOnce in [false, true]) {
+    testWidgets('a group an admin turns mentionable, while a replica still '
+        'shows it off, installs as mentionable'
+        '${failOnce ? ', though the first read of its metadata fails' : ''}', (
+      tester,
+    ) async {
+      final run = await startFollowingGroups(
+        tester,
+        groups: const [(_eng, 'eng')],
+        mentionable: false,
+      );
+      final app = run.app;
+      await app.settle(_listReads);
+      expect(run.container.read(channelGroupsProvider), contains(_eng));
+      expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
+      var clock = run.clock + 10;
+      final turnedOn = app.relay.sign(
+        kind: 39000,
+        author: run.relayKeys,
+        createdAt: ++clock,
+        tags: [
+          ['d', _eng],
+          ['name', 'eng'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'eng'],
+          ['mentionable'],
+        ],
+      );
+      app.relay.seed([turnedOn]);
+      app.relay.lagReplicas([turnedOn]);
+      if (failOnce) {
+        app.relay.failQuery(
+          (filter) =>
+              (filter['kinds'] as List?)?.contains(39000) == true &&
+              filter['#d'] != null &&
+              filter['consistency'] == 'strong',
+        );
+      }
+      app.relay.deliver(
+        app.relay.sign(
+          kind: EventKind.nip29EditMetadata,
+          author: run.avery,
+          content: 'mentionable=true',
+          tags: [
+            ['h', _eng],
+          ],
+        ),
+      );
+      await app.settle(_listReads);
+      expect(
+        run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+        'eng',
+      );
+      await app.quit();
+    });
+  }
 
   testWidgets('a refused subscription for the phone’s mentions leaves its '
       'groups’ alone', (tester) async {
