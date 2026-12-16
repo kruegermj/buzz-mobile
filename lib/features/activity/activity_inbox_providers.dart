@@ -64,13 +64,24 @@ final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
 
   final byId = <String, FeedItem>{
     for (final item in ref.watch(observedActivityItemsProvider)) item.id: item,
-    // The addressed feed owns category precedence for overlapping events.
-    // The channel list applies live deletions; the feed does not see them.
-    for (final item in feed?.all ?? const <FeedItem>[])
-      if (!quieted(item) &&
-          !channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId))
-        item.id: item,
   };
+  // The channel list applies live deletions; the feed does not see them.
+  for (final item in feed?.all ?? const <FeedItem>[]) {
+    if (quieted(item) ||
+        channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId)) {
+      continue;
+    }
+    // Where both read an event, the higher category stands: the channel list
+    // judges a mention by the viewer's groups too, which the feed's DM history
+    // does not, so the feed may not lower it. On a tie the feed's item stands,
+    // and its fields with it.
+    final observed = byId[item.id];
+    if (observed != null &&
+        categoryPriority(observed.category) < categoryPriority(item.category)) {
+      continue;
+    }
+    byId[item.id] = item;
+  }
   return _inboxRows(ref, byId.values);
 });
 
