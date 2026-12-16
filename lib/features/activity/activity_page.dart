@@ -45,6 +45,7 @@ import '../../shared/widgets/use_scroll_to_top_on.dart';
 import '../channels/channel.dart';
 import '../channels/open_conversation.dart';
 import '../channels/channel_identity_names_provider.dart';
+import '../channels/channel_link_navigation.dart' show resolveChannelToOpen;
 import '../channels/channel_management_provider.dart';
 import '../channels/channels_provider.dart';
 import '../channels/me/me_page.dart';
@@ -621,14 +622,14 @@ class ActivityPage extends HookConsumerWidget {
           return;
         }
       }
+      // An open channel outside the list (a group mention reaches Activity
+      // from channels the viewer is not in) is read from its own metadata, as
+      // a link to it is; the resolver says why when it cannot be opened.
       if (channel == null) {
         if (!context.mounted) return;
-        ScaffoldMessenger.maybeOf(context)?.showFeedbackSnackBar(
-          const SnackBar(content: Text('Conversation not found here')),
-          kind: ToastKind.error,
-        );
-        return;
+        channel = await resolveChannelToOpen(context, ref, channelId);
       }
+      if (channel == null) return;
       final resolvedChannel = channel;
 
       if (!context.mounted) return;

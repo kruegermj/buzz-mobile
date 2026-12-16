@@ -197,6 +197,16 @@ void main() {
           group(_eng, 'eng'),
           group(_staff, 'staff'),
           group(_ops, 'ops'),
+          // An open channel the phone is not in, whose group mention reaches
+          // Activity before the directory is loaded.
+          app.relay.sign(
+            kind: 39000,
+            createdAt: launchedAt - 1000,
+            tags: [
+              ['d', _launch],
+              ['name', 'launch'],
+            ],
+          ),
           // 33 more groups than a message may mention, for the limit.
           for (var i = 0; i < 33; i++) group(_manyGroup(i), 'many$i'),
           // The phone has been in eng and staff since before the launch.
@@ -354,6 +364,22 @@ void main() {
     await app.settle();
     await app.tapText('All Activity');
     app.expectSees(['the beta ships friday']);
+    // Tapping it, before Browse has loaded the directory, opens the channel
+    // from its own metadata, not "Conversation not found here".
+    await tester.tap(
+      find.textContaining('the beta ships friday', findRichText: true).first,
+    );
+    await app.settle(const Duration(seconds: 1));
+    expect(
+      app.sees('Conversation not found here'),
+      isFalse,
+      reason: app.screen.join(' | '),
+    );
+    expect(app.sees('All Activity'), isFalse, reason: app.screen.join(' | '));
+    expect(app.sees('the beta ships friday'), isTrue);
+    await app.back();
+    await app.settle();
+    app.expectSees(['All Activity']);
     // It came live through a live-mentions REQ (NIP-LM): the opt-in marker,
     // and the group-mention kinds, forum posts included, not the
     // descriptor's `#p` kinds.
