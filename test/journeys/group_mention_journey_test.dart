@@ -3641,19 +3641,35 @@ void main() {
         roster = app.relay.delayQuery(readsGroupRoster);
       },
     );
-    await app.openTab('Messages');
     // The list is saved, with no word of the groups, before they are read.
-    await app.settle(const Duration(seconds: 3));
-    roster.complete();
-    await app.settle(const Duration(seconds: 3));
+    // Pumps until [condition] holds, up to twenty seconds (a held request
+    // waits eight for its answer, so the hold is let go as soon as it is out).
+    Future<void> until(bool Function() condition) async {
+      for (var i = 0; i < 200 && !condition(); i++) {
+        await app.settle(const Duration(milliseconds: 100));
+      }
+    }
+
     final prefs = await SharedPreferences.getInstance();
-    final key = prefs.getKeys().firstWhere(
-      (key) => key.startsWith('buzz.channel-list.v1'),
+    Object? savedGroups() {
+      final key = prefs.getKeys().where(
+        (key) => key.startsWith('buzz.channel-list.v1'),
+      );
+      if (key.isEmpty) return 'no list saved';
+      return (jsonDecode(prefs.getString(key.single)!)
+          as Map<String, dynamic>)['group_ids'];
+    }
+
+    await until(
+      () => [
+        for (final query in app.relay.queries) ...query,
+      ].any(readsGroupRoster),
     );
-    expect(
-      (jsonDecode(prefs.getString(key)!) as Map<String, dynamic>)['group_ids'],
-      isEmpty,
-    );
+    await until(() => savedGroups() != 'no list saved');
+    expect(savedGroups(), isNull);
+    roster.complete();
+    await until(() => savedGroups() != null);
+    expect(savedGroups(), isEmpty);
     await app.quit();
   });
 
