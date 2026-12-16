@@ -133,18 +133,22 @@ class _GroupSupportUnknown implements Exception {
 }
 
 /// Retry for a send that waits on the relay's document: the document is read
-/// again at once (or the read already out is joined), then the send is.
+/// again at once (or the read already out is joined), then the send is, if the
+/// draft is still the one Retry was tapped on: a send reads the editor afresh,
+/// so an edit made meanwhile would go out unsubmitted.
 Future<void> _readRelayDocumentThen(
   BuildContext context,
   WidgetRef ref,
   VoidCallback send,
+  int Function() draftRevision,
 ) async {
+  final tappedOn = draftRevision();
   try {
     await ref.read(verifiedProfilesProvider.notifier).refreshRelayDocument();
   } catch (error) {
     debugPrint('[CommunityGroups] relay document read failed: $error');
   }
-  if (context.mounted) send();
+  if (context.mounted && draftRevision() == tappedOn) send();
 }
 
 /// A mentioned group whose members can't be read offline.
@@ -577,6 +581,7 @@ _scanAndChooseMentions(
   required List<ChannelMember>? draftMembers,
   required bool queuesOffline,
   required VoidCallback retrySend,
+  required int Function() draftRevision,
 }) async {
   final _NonMemberMentionScan scan;
   try {
@@ -598,7 +603,9 @@ _scanAndChooseMentions(
         onRetry: error is MentionTagException
             ? null
             : error is _GroupSupportUnknown
-            ? () => unawaited(_readRelayDocumentThen(context, ref, retrySend))
+            ? () => unawaited(
+                _readRelayDocumentThen(context, ref, retrySend, draftRevision),
+              )
             : retrySend,
       );
     }

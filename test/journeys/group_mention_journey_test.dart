@@ -2325,100 +2325,130 @@ void main() {
 
   // When the first read of the relay's document failed, Retry reads it again
   // at once instead of waiting for the next scheduled read (five minutes).
-  testWidgets('Retry of a send that waits on a relay document that failed to '
-      'load reads it again, and the send carries its group', (tester) async {
-    final relayKeys = nostr.Keys.generate();
-    final avery = nostr.Keys.generate();
-    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    var answers = true;
-    var reads = 0;
-    final app = await AppJourney.start(
-      tester,
-      channels: {_general: 'general'},
-      overrides: [
-        verifiedProfileDiscoveryFetchProvider.overrideWith(
-          (ref) => () async {
-            reads++;
-            if (!answers) throw Exception('NIP-11 status 503');
-            return {
-              'self': relayKeys.public,
-              'supported_extensions': ['buzz-mentionable-groups'],
-            };
+  // A draft edited while that read is out is not what Retry was tapped on: it
+  // is not sent, and the edit stays in the editor.
+  for (final edited in [false, true]) {
+    testWidgets(
+      'Retry of a send that waits on a relay document that failed to '
+      'load reads it again, '
+      '${edited ? 'and sends nothing if the draft is edited meanwhile' : 'and the send carries its group'}',
+      (tester) async {
+        final relayKeys = nostr.Keys.generate();
+        final avery = nostr.Keys.generate();
+        final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        var answers = true;
+        var reads = 0;
+        Completer<void>? hold;
+        final app = await AppJourney.start(
+          tester,
+          channels: {_general: 'general'},
+          overrides: [
+            verifiedProfileDiscoveryFetchProvider.overrideWith(
+              (ref) => () async {
+                reads++;
+                if (!answers) throw Exception('NIP-11 status 503');
+                await hold?.future;
+                return {
+                  'self': relayKeys.public,
+                  'supported_extensions': ['buzz-mentionable-groups'],
+                };
+              },
+            ),
+          ],
+          beforeLaunch: (app) {
+            app.relay.seed([
+              app.relay.sign(
+                kind: 39000,
+                author: relayKeys,
+                createdAt: clock - 1000,
+                tags: [
+                  ['d', _eng],
+                  ['name', 'eng'],
+                  ['t', 'group'],
+                  ['t', 'mentionable'],
+                  ['handle', 'eng'],
+                  ['mentionable'],
+                ],
+              ),
+              app.relay.sign(
+                kind: EventKind.streamMessage,
+                content: 'morning',
+                createdAt: clock - 100,
+                author: avery,
+                tags: [
+                  ['h', _general],
+                ],
+              ),
+            ]);
+            _setRoster(app.relay, relayKeys, _eng, [
+              app.relay.pubkey,
+              avery.public,
+            ], at: clock);
           },
-        ),
-      ],
-      beforeLaunch: (app) {
-        app.relay.seed([
-          app.relay.sign(
-            kind: 39000,
-            author: relayKeys,
-            createdAt: clock - 1000,
-            tags: [
-              ['d', _eng],
-              ['name', 'eng'],
-              ['t', 'group'],
-              ['t', 'mentionable'],
-              ['handle', 'eng'],
-              ['mentionable'],
-            ],
-          ),
-          app.relay.sign(
-            kind: EventKind.streamMessage,
-            content: 'morning',
-            createdAt: clock - 100,
-            author: avery,
-            tags: [
-              ['h', _general],
-            ],
-          ),
+        );
+        await app.openTab('Messages');
+        await app.tapText('general');
+        await tester.tap(find.text('Message'));
+        await app.settle(const Duration(seconds: 1));
+        final composer = find.byType(TextField);
+        final popover = find.byKey(
+          const ValueKey('mention-suggestions-popover'),
+        );
+        await tester.enterText(composer, '@en');
+        await app.settle(const Duration(seconds: 1));
+        await tester.tap(
+          find.descendant(of: popover, matching: find.text('eng')),
+        );
+        await app.settle(const Duration(seconds: 1));
+        await tester.enterText(
+          composer,
+          '${tester.widget<TextField>(composer).controller!.text}hello',
+        );
+        await app.settle(const Duration(seconds: 2));
+        // The draft is saved, and the document fails on the next start.
+        await app.quit();
+        answers = false;
+        await app.launch();
+        await app.openTab('Messages');
+        await app.tapText('general');
+        await tester.tap(find.textContaining('hello', findRichText: true));
+        await app.settle(const Duration(seconds: 1));
+        await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+        await app.settle(const Duration(seconds: 2));
+        expect(app.sees('Couldn’t check members'), isTrue);
+        expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
+        // The endpoint is back; Retry reads the document now, not in five minutes.
+        answers = true;
+        final before = reads;
+        if (edited) hold = Completer<void>();
+        await app.tapText('Retry');
+        if (edited) {
+          await app.settle(const Duration(seconds: 1));
+          await tester.enterText(find.byType(TextField), 'something else');
+          await app.settle(const Duration(milliseconds: 500));
+          hold!.complete();
+          await app.settle(const Duration(seconds: 3));
+          expect(reads, greaterThan(before));
+          expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
+          expect(
+            tester.widget<TextField>(find.byType(TextField)).controller!.text,
+            'something else',
+          );
+          await app.quit();
+          return;
+        }
+        await app.settle(const Duration(seconds: 2));
+        expect(reads, greaterThan(before));
+        app.expectSees(['1 member of @eng is not in this conversation']);
+        await app.tapText('Do nothing');
+        final sent = app.sent(EventKind.streamMessage).single;
+        expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+          ['g', _eng],
         ]);
-        _setRoster(app.relay, relayKeys, _eng, [
-          app.relay.pubkey,
-          avery.public,
-        ], at: clock);
+        await app.quit();
       },
     );
-    await app.openTab('Messages');
-    await app.tapText('general');
-    await tester.tap(find.text('Message'));
-    await app.settle(const Duration(seconds: 1));
-    final composer = find.byType(TextField);
-    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
-    await tester.enterText(composer, '@en');
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
-    await app.settle(const Duration(seconds: 1));
-    await tester.enterText(
-      composer,
-      '${tester.widget<TextField>(composer).controller!.text}hello',
-    );
-    await app.settle(const Duration(seconds: 2));
-    // The draft is saved, and the document fails on the next start.
-    await app.quit();
-    answers = false;
-    await app.launch();
-    await app.openTab('Messages');
-    await app.tapText('general');
-    await tester.tap(find.textContaining('hello', findRichText: true));
-    await app.settle(const Duration(seconds: 1));
-    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
-    await app.settle(const Duration(seconds: 2));
-    expect(app.sees('Couldn’t check members'), isTrue);
-    expect(app.relay.published.where((e) => e.kind == 9), isEmpty);
-    // The endpoint is back; Retry reads the document now, not in five minutes.
-    answers = true;
-    final before = reads;
-    await app.tapText('Retry');
-    await app.settle(const Duration(seconds: 2));
-    expect(reads, greaterThan(before));
-    app.expectSees(['1 member of @eng is not in this conversation']);
-    await app.tapText('Do nothing');
-    final sent = app.sent(EventKind.streamMessage).single;
-    expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
-      ['g', _eng],
-    ]);
-    await app.quit();
-  });
+  }
 
   // The check a send makes of its groups runs once for two taps.
   testWidgets('a second tap on Send, while the groups are being read for the '
