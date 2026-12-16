@@ -289,11 +289,53 @@ void main() {
     expect(joinTimeReads(), atStart.times + notices);
     expect(openEditSubscriptions(), 1);
 
+    // A reconnect, with the phone in a group: the roster read and the
+    // join-time reads go to the writer pool, because notices may have been
+    // missed in the gap.
+    int strongReads() =>
+        queries().where((f) => f['consistency'] == 'strong').length;
+    final before = (
+      rosters: groupRosterReads(),
+      times: joinTimeReads(),
+      metadata: metadataReads(),
+      queries: app.relay.queries.length,
+      strong: strongReads(),
+    );
+    app.relay.drop();
+    await app.settle(const Duration(seconds: 12));
+    // One group roster read (a page and the empty page after it), one
+    // metadata read, and the join times (a page and an empty page for each of
+    // the two notice kinds): six queries to the writer pool in all.
+    expect(groupRosterReads() - before.rosters, 2);
+    expect(joinTimeReads() - before.times, 1);
+    expect(metadataReads() - before.metadata, 1);
+    expect(strongReads() - before.strong, 6);
+    final afterReconnect = (
+      rosters: groupRosterReads(),
+      times: joinTimeReads(),
+      metadata: metadataReads(),
+    );
+
     // Nothing runs on a timer: a long quiet stretch adds no group read.
     await app.settle(const Duration(minutes: 11));
-    expect(groupRosterReads(), atStart.list * (2 + notices));
-    expect(metadataReads(), atStart.metadata + notices + 1);
-    expect(joinTimeReads(), atStart.times + notices);
+    expect(groupRosterReads(), afterReconnect.rosters);
+    expect(metadataReads(), afterReconnect.metadata);
+    expect(joinTimeReads(), afterReconnect.times);
+
+    // Leaving the last group, a reconnect asks for no join times: there are
+    // none to date.
+    setRoster(app.relay, eng, [avery.public]);
+    app.relay.deliver(
+      notice(app.relay, eng, EventKind.memberRemovedNotification),
+    );
+    await app.settle(const Duration(seconds: 12));
+    final withNone = joinTimeReads();
+    final strongNone = strongReads();
+    app.relay.drop();
+    await app.settle(const Duration(seconds: 12));
+    expect(joinTimeReads(), withNone);
+    // The one writer-pool query left is the (empty) group roster.
+    expect(strongReads() - strongNone, 1);
     await app.quit();
   });
 

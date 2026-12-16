@@ -297,6 +297,45 @@ Future<bool> refreshOutsideGroups(
   }
 }
 
+/// The groups among [groupIds], the viewer's own and others, the relay still
+/// marks mentionable, read from its writer pool so neither a stale cache nor
+/// a lagging replica says otherwise. Null when the read could not be made
+/// (offline, no relay key, a failure): the caller fails closed. A group that
+/// is no longer mentionable is forgotten by the picker's list too.
+Future<Set<String>?> readMentionableNow(
+  ReadProvider read,
+  Iterable<String> groupIds,
+) async {
+  final ids = groupIds.toSet();
+  if (ids.isEmpty) return const {};
+  try {
+    final session = read(relaySessionProvider.notifier);
+    final author = read(mentionableGroupsRelayProvider).value?.self;
+    if (author == null ||
+        read(relaySessionProvider).status != SessionStatus.connected) {
+      return null;
+    }
+    final events = await session.queryRelay([
+      NostrFilter(
+        kinds: const [39000],
+        authors: [author],
+        tags: {
+          '#d': ids.toList()..sort(),
+          '#t': const ['mentionable'],
+        },
+        limit: ids.length,
+        extensions: const {'consistency': 'strong'},
+      ),
+    ]);
+    final live = mentionableGroupsFromEvents(events, author).keys.toSet();
+    read(_communityGroupsProvider.notifier).forget(ids.difference(live));
+    return live;
+  } catch (error) {
+    debugPrint('[CommunityGroups] group check failed: $error');
+    return null;
+  }
+}
+
 /// What the relay says when a `g` tag names a group that is not mentionable.
 const groupTagRefusal = 'invalid: g tag must name a mentionable group';
 

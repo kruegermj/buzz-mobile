@@ -521,6 +521,44 @@ void main() {
     await tester.enterText(find.byType(TextField), '');
     await app.settle(const Duration(seconds: 1));
 
+    // The phone is in eng, whose member Avery is outside this channel. With
+    // the prompt open an admin turns eng off, and the phone hears nothing of
+    // it: its own list still says mentionable, and a replica has not caught
+    // up either. Inviting reads eng from the writer, so the group goes as
+    // text and nobody is added for it.
+    await openComposer();
+    await tester.enterText(find.byType(TextField), '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      find.byType(TextField),
+      '${tester.widget<TextField>(find.byType(TextField)).controller!.text}'
+      'while you were deciding',
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    app.expectSees(['1 member of @eng is not in this conversation']);
+    final engOn = app.relay.stored.lastWhere(
+      (event) => event.kind == 39000 && event.getTagValue('d') == _eng,
+    );
+    final engOff = engMetadata(mentionable: false);
+    _replaceMetadata(app.relay, engOff);
+    // The replicas still hold it as it was, and have not seen it off.
+    app.relay.lagReplicas([engOff]);
+    app.relay.staleOnReplicas([engOn]);
+    await app.tapText('Invite');
+    await app.settle(const Duration(seconds: 2));
+    final disabled = app.sent(EventKind.streamMessage).last;
+    expect(disabled.content, '@eng while you were deciding');
+    expect(disabled.tags.where((tag) => tag[0] == 'g'), isEmpty);
+    expect(app.relay.published.where((event) => event.kind == 9000), isEmpty);
+    // Back as it was for what follows.
+    app.relay.catchUpReplicas();
+    _replaceMetadata(app.relay, engOn);
+    await app.settle(const Duration(seconds: 10));
+
     // A reply mentions the group in a thread the phone isn't in: only the
     // group makes it a mention.
     await app.openTab('Messages');
@@ -670,8 +708,8 @@ void main() {
     await tester.tap(find.byIcon(BuzzIcons.arrowUp));
     await app.settle();
     app.expectSees(['1 member of @ops is not in this conversation']);
-    final slowMetadata = app.relay.holdReq(
-      match: (filter) =>
+    final slowMetadata = app.relay.delayQuery(
+      (filter) =>
           (filter['kinds'] as List?)?.contains(39000) == true &&
           filter['#d'] != null &&
           (filter['#t'] as List?)?.contains('mentionable') == true,
@@ -1428,6 +1466,35 @@ void main() {
     );
     await app.settle();
     expect(app.badges['random'], 'Unread');
+
+    // Added back to eng, then removed while the connection is down, with the
+    // replicas still listing the phone: after the reconnect the group is
+    // gone, not installed with no join time.
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: ++clock);
+    app.relay.deliver(
+      notice(app.relay, _eng, EventKind.memberAddedNotification),
+    );
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider), contains(_eng));
+    final listing = app.relay.stored.lastWhere(
+      (event) => event.kind == 39002 && event.getTagValue('d') == _eng,
+    );
+    _setRoster(app.relay, relayKeys, _eng, [avery.public], at: ++clock);
+    app.relay.lagReplicas([
+      app.relay.stored.lastWhere(
+        (event) => event.kind == 39002 && event.getTagValue('d') == _eng,
+      ),
+    ]);
+    app.relay.staleOnReplicas([listing]);
+    app.relay.seed([
+      notice(app.relay, _eng, EventKind.memberRemovedNotification),
+    ]);
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider), isNot(contains(_eng)));
     await app.quit();
   });
 
@@ -1490,6 +1557,30 @@ void main() {
       128,
       128,
     ]);
+
+    // Every batch of edit subscriptions is open before the metadata is
+    // read, so an edit made after that read is not missed.
+    bool editsOfGroups(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) == true &&
+        ((f['#h'] as List?) ?? const []).any(ids.contains);
+    bool metadataOfGroups(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.contains(39000) == true &&
+        ((f['#d'] as List?) ?? const []).any(ids.contains);
+    int indexOf(
+      bool Function(Map<dynamic, dynamic>) match, {
+      bool last = false,
+    }) {
+      final at = [
+        for (final (i, req) in app.relay.reqs.indexed)
+          if (req.skip(2).whereType<Map>().any(match)) i,
+      ];
+      return last ? at.last : at.first;
+    }
+
+    expect(
+      indexOf(editsOfGroups, last: true),
+      lessThan(indexOf(metadataOfGroups)),
+    );
 
     // Ten groups drop the phone, which re-chunks the rest; the new chunks'
     // REQs are slow to be admitted. Before the first is, 135 more drop it:

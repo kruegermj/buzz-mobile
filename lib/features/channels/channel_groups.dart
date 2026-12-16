@@ -39,6 +39,10 @@ class _GroupReads {
   final editsRetry = _Backoff();
 }
 
+/// What the viewer's membership notices say: when it joined each group it is
+/// in, and the groups whose latest notice is a leave.
+typedef _GroupNotices = ({Map<String, int> joinedAt, Set<String> left});
+
 /// The viewer's groups as one refresh read them. [complete] is false when
 /// some part of the read failed, so the list reads again later.
 class _GroupsRead {
@@ -119,43 +123,53 @@ extension _ChannelGroupReads on ChannelsNotifier {
               '#t': const ['group'],
             },
             operation: 'Group memberships',
-            strong: strong,
+            // After a gap the notices may have been missed, and a replica
+            // can still list a group the viewer has left.
+            strong: strong || stale,
           ),
         ),
         kind: 39002,
       );
       final ids = {for (final roster in rosters) ?roster.getTagValue('d')};
-      // The edits of these groups are followed before their metadata is
-      // read, so one made after that read is not missed.
+      // The edits of these groups are followed, every batch of them, before
+      // their metadata is read, so one made after that read is not missed. A
+      // batch that fails to open is retried, and its reopening reads the
+      // list again.
       if (_lifecycleRef.read(relaySessionProvider).status ==
               SessionStatus.connected &&
           fence.isCurrent) {
-        unawaited(_syncGroupEdits(ids));
+        await _fenced(fence, _syncGroupEdits(ids));
       }
       final previous = _lifecycleRef.read(channelGroupsProvider);
       // Join times are read when the group set changes, and when notices
       // may have been missed: the rosters carry none.
+      // With no groups there is nothing to date, and nothing to read.
       final needTimes =
-          strong ||
-          stale ||
-          _groups.joinTimesPending ||
-          !setEquals(ids, previous.keys.toSet());
+          ids.isNotEmpty &&
+          (strong ||
+              stale ||
+              _groups.joinTimesPending ||
+              !setEquals(ids, previous.keys.toSet()));
       final metas = _readGroupMetadata(session, ids, relaySelf);
       final times = needTimes
           ? _readGroupJoinTimes(session, myPk)
-          : Future<Map<String, int>?>.value(null);
+          : Future<_GroupNotices?>.value(null);
       final metadata = await _fenced(fence, metas);
-      final joined = await _fenced(fence, times);
+      final noticed = await _fenced(fence, times);
+      final joined = noticed?.joinedAt;
       read = true;
       _groups.joinTimesPending = needTimes && joined == null;
       return _GroupsRead({
         for (final id in ids)
-          id: MyGroup(
-            group: metadata == null ? previous[id]?.group : metadata[id],
-            joinedAt: !needTimes || joined == null
-                ? previous[id]?.joinedAt
-                : joined[id],
-          ),
+          // A group whose latest notice from the writer is a leave is not
+          // one the viewer is in, whatever a roster says.
+          if (!(noticed?.left.contains(id) ?? false))
+            id: MyGroup(
+              group: metadata == null ? previous[id]?.group : metadata[id],
+              joinedAt: !needTimes || joined == null
+                  ? previous[id]?.joinedAt
+                  : joined[id],
+            ),
       }, complete: metadata != null && !_groups.joinTimesPending);
     } catch (error) {
       if (error is! StaleChannelRefresh) {
@@ -212,7 +226,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// when an admin re-adds someone already in the group, which must not move
   /// the time mentions count from. Read from the writer pool. Null when the
   /// read fails.
-  Future<Map<String, int>?> _readGroupJoinTimes(
+  Future<_GroupNotices?> _readGroupJoinTimes(
     RelaySessionNotifier session,
     String myPk,
   ) async {
@@ -240,6 +254,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
           ...page,
       ];
       final joinedAt = <String, int>{};
+      final left = <String>{};
       // Oldest first; at the same second a leave before a join.
       notices.sort((a, b) {
         final time = a.createdAt.compareTo(b.createdAt);
@@ -250,11 +265,13 @@ extension _ChannelGroupReads on ChannelsNotifier {
         if (id == null) continue;
         if (notice.kind == EventKind.memberRemovedNotification) {
           joinedAt.remove(id);
+          left.add(id);
         } else if (notice.kind == EventKind.memberAddedNotification) {
           joinedAt.putIfAbsent(id, () => notice.createdAt);
+          left.remove(id);
         }
       }
-      return joinedAt;
+      return (joinedAt: joinedAt, left: left);
     } catch (error) {
       debugPrint('[ChannelsNotifier] group join times failed: $error');
       return null;

@@ -68,6 +68,7 @@ class FakeRelay {
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
   final _replicaLag = <String>{};
+  final _replicaOnly = <String>{};
   bool Function(Map<String, dynamic> filter)? _reqHoldMatch;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
@@ -192,6 +193,22 @@ class FakeRelay {
   /// reads the writer pool, does.
   void lagReplicas(Iterable<NostrEvent> events) =>
       _replicaLag.addAll(events.map((event) => event.id));
+
+  /// The replicas have caught up with everything.
+  void catchUpReplicas() {
+    _replicaLag.clear();
+    _replicaOnly.clear();
+  }
+
+  /// [events] are what the replicas still hold of something the writer has
+  /// replaced or deleted: only reads that don't ask for strong consistency
+  /// see them.
+  void staleOnReplicas(Iterable<NostrEvent> events) {
+    for (final event in events) {
+      _replicaOnly.add(event.id);
+      if (!stored.contains(event)) stored.add(event);
+    }
+  }
 
   /// Withholds OK for accepted events until the completer completes.
   Completer<void> holdOk() => _okHold = Completer<void>();
@@ -371,7 +388,9 @@ class FakeRelay {
               .where(
                 (e) =>
                     _matches(filter, e) &&
-                    (strong || !_replicaLag.contains(e.id)),
+                    (strong
+                        ? !_replicaOnly.contains(e.id)
+                        : !_replicaLag.contains(e.id)),
               )
               .toList()
             ..sort(_newestFirst);

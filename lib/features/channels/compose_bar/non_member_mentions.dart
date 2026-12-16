@@ -467,17 +467,21 @@ class _OutgoingMentions {
   }
 
   /// Drops each group the relay stopped offering since the scan, as a send
-  /// that waited on an upload may find: its `g` tag goes, and so do the
-  /// people invited only for it, so nobody is added for a mention the relay
-  /// would refuse. Run right before the first add, after reading the
-  /// invited groups' metadata afresh: a prompt or an upload can take a while.
-  /// When that read fails for a group whose members would be invited, nobody
-  /// is added: the send stops with the draft kept, rather than invite people
-  /// for a `g` tag the relay may refuse.
+  /// that waited on a prompt or an upload may find: its `g` tag goes, and so
+  /// do the people invited only for it, so nobody is added for a mention the
+  /// relay would refuse. Run right before the first add. Every group tied to
+  /// an invite, the viewer's own included, is read afresh from the relay's
+  /// writer pool for it: a cache can be stale, and a replica can lag. When
+  /// that read fails the send stops with the draft kept, rather than invite
+  /// people for a `g` tag the relay may refuse.
   Future<void> dropVanishedGroups(_Read read) async {
-    final checked = await refreshOutsideGroups(read, _invitedGroupMembers.keys);
-    if (!checked) throw StateError('Couldn’t check members.');
-    final gone = _vanishedGroups(read, groupIds);
+    final invited = _invitedGroupMembers.keys.toSet();
+    final live = await readMentionableNow(read, invited);
+    if (live == null) throw StateError('Couldn’t check members.');
+    final gone = {
+      ..._vanishedGroups(read, groupIds),
+      ...invited.difference(live),
+    };
     if (gone.isEmpty) return;
     referenceTags.removeWhere((tag) => tag[0] == 'g' && gone.contains(tag[1]));
     _invitedGroupMembers = {
