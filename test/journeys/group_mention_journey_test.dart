@@ -470,6 +470,7 @@ void main() {
     );
     // An admin edit: the relay stores fresh metadata and sends the edit to
     // the groups' members.
+    var edits = 0;
     Future<void> adminEditsEng({required bool mentionable}) async {
       _replaceMetadata(app.relay, engMetadata(mentionable: mentionable));
       app.relay.deliver(
@@ -477,7 +478,7 @@ void main() {
           kind: EventKind.nip29EditMetadata,
           author: avery,
           // Each edit is its own event, even within one second.
-          content: 'mentionable=$mentionable',
+          content: 'mentionable=$mentionable #${++edits}',
           tags: [
             ['h', _eng],
           ],
@@ -523,9 +524,10 @@ void main() {
 
     // The phone is in eng, whose member Avery is outside this channel. With
     // the prompt open an admin turns eng off, and the phone hears nothing of
-    // it: its own list still says mentionable, and a replica has not caught
-    // up either. Inviting reads eng from the writer, so the group goes as
-    // text and nobody is added for it.
+    // it. The sender confirmed Avery, so Avery is added as shown, with no
+    // second look at eng. The relay then refuses the message's `g` tag, which
+    // is said, and once the phone hears of the edit sending again goes as
+    // text and adds nobody more.
     await openComposer();
     await tester.enterText(find.byType(TextField), '@en');
     await app.settle(const Duration(seconds: 1));
@@ -540,23 +542,38 @@ void main() {
     await tester.tap(find.byIcon(BuzzIcons.arrowUp));
     await app.settle();
     app.expectSees(['1 member of @eng is not in this conversation']);
-    final engOn = app.relay.stored.lastWhere(
-      (event) => event.kind == 39000 && event.getTagValue('d') == _eng,
+    _replaceMetadata(app.relay, engMetadata(mentionable: false));
+    app.relay.rejectNext(
+      groupTagRefusal,
+      match: (event) =>
+          event.tags.any((tag) => tag[0] == 'g' && tag[1] == _eng),
     );
-    final engOff = engMetadata(mentionable: false);
-    _replaceMetadata(app.relay, engOff);
-    // The replicas still hold it as it was, and have not seen it off.
-    app.relay.lagReplicas([engOff]);
-    app.relay.staleOnReplicas([engOn]);
     await app.tapText('Invite');
-    await app.settle(const Duration(seconds: 2));
+    await app.settle(const Duration(milliseconds: 500));
+    expect(app.sees('g tag must name a mentionable group'), isTrue);
+    await app.settle(const Duration(milliseconds: 1500));
+    expect(
+      [
+        for (final event in app.relay.published)
+          if (event.kind == 9000) event.getTagValue('p'),
+      ],
+      [avery.public],
+    );
+    // The phone hears of the edit; the notice has gone before the send
+    // button can be reached.
+    await adminEditsEng(mentionable: false);
+    await app.settle(const Duration(seconds: 10));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
     final disabled = app.sent(EventKind.streamMessage).last;
     expect(disabled.content, '@eng while you were deciding');
     expect(disabled.tags.where((tag) => tag[0] == 'g'), isEmpty);
-    expect(app.relay.published.where((event) => event.kind == 9000), isEmpty);
+    expect(
+      app.relay.published.where((event) => event.kind == 9000),
+      hasLength(1),
+    );
     // Back as it was for what follows.
-    app.relay.catchUpReplicas();
-    _replaceMetadata(app.relay, engOn);
+    await adminEditsEng(mentionable: true);
     await app.settle(const Duration(seconds: 10));
 
     // A reply mentions the group in a thread the phone isn't in: only the
@@ -695,41 +712,37 @@ void main() {
       findsOneWidget,
     );
 
-    // Inviting a group's members first reads the group's metadata once more.
-    // That read times out: nobody is added, the send says it could not check,
-    // and the draft is kept.
+    // Two groups share Avery. Each group's entry counts its own members, and
+    // Avery is added once.
     await openComposer();
-    await tester.enterText(composer, '@ops');
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(composer, '${draft()}and @ops');
     await app.settle(const Duration(seconds: 1));
     await tester.tap(find.descendant(of: popover, matching: find.text('ops')));
     await app.settle(const Duration(seconds: 1));
-    await tester.enterText(composer, '${draft()}is closed');
+    await tester.enterText(composer, '${draft()}share the notes');
     await app.settle(const Duration(seconds: 1));
     await tester.tap(find.byIcon(BuzzIcons.arrowUp));
     await app.settle();
-    app.expectSees(['1 member of @ops is not in this conversation']);
-    final slowMetadata = app.relay.delayQuery(
-      (filter) =>
-          (filter['kinds'] as List?)?.contains(39000) == true &&
-          filter['#d'] != null &&
-          (filter['#t'] as List?)?.contains('mentionable') == true,
-    );
+    app.expectSees(['1 member of @eng', '1 member of @ops']);
     await app.tapText('Invite');
-    await app.settle(const Duration(seconds: 6));
+    await app.settle(const Duration(seconds: 2));
     expect(
-      app.sees('check members'),
-      isTrue,
-      reason: app.screen.join('|').replaceAll('\n', ' '),
+      [
+        for (final event in app.relay.published)
+          if (event.kind == 9000) event.getTagValue('p'),
+      ],
+      [avery.public, avery.public],
+      reason: 'one add for Avery from the step above, and one from this one',
     );
-    expect(app.relay.published.where((event) => event.kind == 9000), isEmpty);
-    // The draft is still there, collapsed once the notice has gone.
-    await app.settle(const Duration(seconds: 10));
-    await tester.tap(find.textContaining('is closed', findRichText: true));
-    await app.settle(const Duration(seconds: 1));
-    expect(draft(), '@ops is closed');
-    slowMetadata.complete();
-    await tester.enterText(composer, '');
-    await app.settle(const Duration(seconds: 10));
+    final shared = app.sent(EventKind.streamMessage).last;
+    expect(
+      shared.tags.where((tag) => tag[0] == 'g').map((tag) => tag[1]).toSet(),
+      {_eng, _ops},
+    );
 
     // The relay turns ops off after the picker listed it, and the phone is
     // not in it, so nothing tells the phone. The send reads the group again:
@@ -759,7 +772,10 @@ void main() {
     final closed = app.sent(EventKind.streamMessage).last;
     expect(closed.content, '@ops is closed');
     expect(closed.tags.where((tag) => tag[0] == 'g'), isEmpty);
-    expect(app.relay.published.where((event) => event.kind == 9000), isEmpty);
+    expect(
+      app.relay.published.where((event) => event.kind == 9000),
+      hasLength(2), // Avery, twice: from the steps above.
+    );
 
     // The relay can still refuse one: a group turned off between the read
     // and the send. The send says so, and sending again goes as text.
@@ -942,8 +958,8 @@ void main() {
 
     // The restored draft is sent while eng is on, and the prompt asks about
     // eng's member and Quinn. While it is open an admin turns eng off, and
-    // Invite adds Quinn, who is named, and nobody on eng's account; the
-    // message names no group.
+    // Invite still adds both, as shown: the message keeps its `g` tag, and
+    // the relay, which here takes it, decides what to do with it.
     await app.settle(_listReads);
     // The relay applies an add to the channel's roster, as it would.
     app.relay.onPublish = (event) {
@@ -975,11 +991,13 @@ void main() {
         for (final event in app.relay.published)
           if (event.kind == 9000) event.getTagValue('p'),
       ],
-      [quinn.public],
+      [quinn.public, avery.public],
     );
     final invited = app.sent(EventKind.streamMessage).last;
     expect(invited.content, '@eng and @Quinn tomorrow');
-    expect(invited.tags.where((tag) => tag[0] == 'g'), isEmpty);
+    expect(invited.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
     expect(invited.tags.where((tag) => tag[0] == 'p').toList(), [
       ['p', quinn.public],
     ]);
@@ -1495,6 +1513,18 @@ void main() {
     app.relay.drop();
     await app.settle(_listReads);
     expect(container.read(channelGroupsProvider), isNot(contains(_eng)));
+
+    // The phone joins eng again through a join request, which writes the
+    // roster and emits no member-added notice. The roster is newer than the
+    // leave, so after the next reconnect the group is installed again.
+    app.relay.catchUpReplicas();
+    _setRoster(app.relay, relayKeys, _eng, [
+      app.relay.pubkey,
+      avery.public,
+    ], at: ++clock);
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(container.read(channelGroupsProvider), contains(_eng));
     await app.quit();
   });
 
@@ -1741,6 +1771,71 @@ void main() {
     app.relay.closeLive(editsOfFive, 'restricted: not allowed');
     await app.settle(const Duration(minutes: 2));
     expect(askedFor(), asked);
+
+    // The phone is added to one more group while the relay is slow to admit
+    // its edit follow: the REQ waits past the half second a subscription is
+    // waited for, so the metadata is read first. An admin makes the group
+    // mentionable in that gap. The follow's EOSE then reads the list once
+    // more, and the edit shows without another trigger.
+    final late = _bulkGroup(700);
+    bool editsOfLate(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+            true &&
+        ((filter['#h'] as List?) ?? const []).contains(late);
+    bool readsLate(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39000) == true &&
+        ((filter['#d'] as List?) ?? const []).contains(late);
+    final slowFollow = app.relay.holdReq(match: editsOfLate);
+    final fromLate = app.relay.reqs.length;
+    app.relay.seed([roster(app.relay, late, phoneIn: true)]);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: ++clock,
+        author: relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', late],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    for (var i = 0; i < 300; i++) {
+      final readingMetadata = app.relay.reqs
+          .skip(fromLate)
+          .any(
+            (req) =>
+                req.skip(2).whereType<Map<String, dynamic>>().any(readsLate),
+          );
+      if (readingMetadata) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    await app.settle(const Duration(seconds: 2));
+    final scope = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    expect(scope.read(channelGroupsProvider), contains(late));
+    expect(scope.read(channelGroupsProvider)[late]?.group, isNull);
+    _replaceMetadata(
+      app.relay,
+      app.relay.sign(
+        kind: 39000,
+        author: relayKeys,
+        createdAt: ++clock,
+        tags: [
+          ['d', late],
+          ['name', 'late'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'late'],
+          ['mentionable'],
+        ],
+      ),
+    );
+    slowFollow.complete();
+    await app.settle(_listReads);
+    expect(scope.read(channelGroupsProvider)[late]?.group, isNotNull);
     await app.quit();
   });
 

@@ -41,7 +41,7 @@ class _GroupReads {
 
 /// What the viewer's membership notices say: when it joined each group it is
 /// in, and the groups whose latest notice is a leave.
-typedef _GroupNotices = ({Map<String, int> joinedAt, Set<String> left});
+typedef _GroupNotices = ({Map<String, int> joinedAt, Map<String, int> leftAt});
 
 /// The viewer's groups as one refresh read them. [complete] is false when
 /// some part of the read failed, so the list reads again later.
@@ -130,7 +130,11 @@ extension _ChannelGroupReads on ChannelsNotifier {
         ),
         kind: 39002,
       );
-      final ids = {for (final roster in rosters) ?roster.getTagValue('d')};
+      final rosterAt = <String, int>{
+        for (final roster in rosters)
+          ?roster.getTagValue('d'): roster.createdAt,
+      };
+      final ids = rosterAt.keys.toSet();
       // The edits of these groups are followed, every batch of them, before
       // their metadata is read, so one made after that read is not missed. A
       // batch that fails to open is retried, and its reopening reads the
@@ -161,9 +165,10 @@ extension _ChannelGroupReads on ChannelsNotifier {
       _groups.joinTimesPending = needTimes && joined == null;
       return _GroupsRead({
         for (final id in ids)
-          // A group whose latest notice from the writer is a leave is not
-          // one the viewer is in, whatever a roster says.
-          if (!(noticed?.left.contains(id) ?? false))
+          // A roster older than the viewer's latest leave (a replica that
+          // hasn't caught up) doesn't count; one written since does, even if
+          // no join notice came with it.
+          if ((noticed?.leftAt[id] ?? -1) <= rosterAt[id]!)
             id: MyGroup(
               group: metadata == null ? previous[id]?.group : metadata[id],
               joinedAt: !needTimes || joined == null
@@ -254,7 +259,7 @@ extension _ChannelGroupReads on ChannelsNotifier {
           ...page,
       ];
       final joinedAt = <String, int>{};
-      final left = <String>{};
+      final leftAt = <String, int>{};
       // Oldest first; at the same second a leave before a join.
       notices.sort((a, b) {
         final time = a.createdAt.compareTo(b.createdAt);
@@ -265,13 +270,13 @@ extension _ChannelGroupReads on ChannelsNotifier {
         if (id == null) continue;
         if (notice.kind == EventKind.memberRemovedNotification) {
           joinedAt.remove(id);
-          left.add(id);
+          leftAt[id] = notice.createdAt;
         } else if (notice.kind == EventKind.memberAddedNotification) {
           joinedAt.putIfAbsent(id, () => notice.createdAt);
-          left.remove(id);
+          leftAt.remove(id);
         }
       }
-      return (joinedAt: joinedAt, left: left);
+      return (joinedAt: joinedAt, leftAt: leftAt);
     } catch (error) {
       debugPrint('[ChannelsNotifier] group join times failed: $error');
       return null;
@@ -332,6 +337,13 @@ extension _ChannelGroupReads on ChannelsNotifier {
       _groups.edits[key] = stopped;
       var interrupted = false;
       var closed = false;
+      // Whether the subscription is registered: its first EOSE came, or the
+      // wait for it ended. [subscribeWithStatus] gives up after half a
+      // second, and a relay slow to admit the follow may read the group
+      // metadata before it does, so an edit landing in that gap is in
+      // neither the read nor the stream.
+      var registered = false;
+      var returned = false;
       try {
         stop = await session.subscribeWithStatus(
           NostrFilter(
@@ -354,9 +366,15 @@ extension _ChannelGroupReads on ChannelsNotifier {
             } else if (interrupted) {
               interrupted = false;
               _noteListChanged();
+            } else if (!registered) {
+              // Registered after the wait ended: read the list once more,
+              // coalesced with the other chunks' and the list's own.
+              registered = true;
+              if (returned) _noteListChanged();
             }
           },
         );
+        returned = true;
         opened = true;
         final current = identical(_groups.edits[key], stopped);
         if (!_lifecycleRef.mounted ||

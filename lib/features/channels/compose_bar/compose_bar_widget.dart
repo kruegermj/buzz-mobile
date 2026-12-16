@@ -660,17 +660,13 @@ class ComposeBar extends HookConsumerWidget {
       }
 
       // Read from the container, which outlives this widget while an upload
-      // runs: a group turned off meanwhile is dropped, with its invites,
-      // before anyone is added.
+      // runs: a send the relay refused for a group's `g` tag forgets it.
       final read = ProviderScope.containerOf(context, listen: false).read;
-      Future<void> addMentionedNonMembers() async {
-        await outgoing.dropVanishedGroups(read);
-        return outgoing.addNonMembers(
-          channelActions,
-          scan: scan,
-          messenger: messenger,
-        );
-      }
+      Future<void> addMentionedNonMembers() => outgoing.addNonMembers(
+        channelActions,
+        scan: scan,
+        messenger: messenger,
+      );
 
       // Another submission may have finished the same asynchronous checks.
       if (!context.mounted || isSending.value) return;

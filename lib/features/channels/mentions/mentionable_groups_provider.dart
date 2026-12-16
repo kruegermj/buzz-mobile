@@ -210,12 +210,10 @@ class CommunityGroupsNotifier
 
   /// Reads the metadata of [ids] afresh and replaces what the cache holds for
   /// them: a group the relay no longer marks mentionable (or no longer has)
-  /// goes. One read, for a few ids. A failed read changes nothing and says
-  /// so: false when the cache could not be checked.
-  Future<bool> refreshGroups(Set<String> ids) async {
-    if (ids.isEmpty) return true;
+  /// goes. One read, for a few ids. A failed read changes nothing.
+  Future<void> refreshGroups(Set<String> ids) async {
     final author = ref.read(mentionableGroupsRelayProvider).value?.self;
-    if (author == null) return false;
+    if (ids.isEmpty || author == null) return;
     final List<NostrEvent> events;
     try {
       events = await ref
@@ -235,15 +233,13 @@ class CommunityGroupsNotifier
           );
     } catch (error) {
       debugPrint('[CommunityGroups] group refresh failed: $error');
-      return false;
+      return;
     }
-    if (!ref.mounted) return false;
+    if (!ref.mounted) return;
     final found = mentionableGroupsFromEvents(events, author);
     forget(ids.where((id) => !found.containsKey(id)));
-    if (found.isNotEmpty) {
-      _install({...?(state.value ?? _memo.groups), ...found});
-    }
-    return true;
+    if (found.isEmpty) return;
+    _install({...?(state.value ?? _memo.groups), ...found});
   }
 
   /// Drops [ids] from the cache, for groups the relay turned off or refused.
@@ -272,67 +268,24 @@ typedef ReadProvider = T Function<T>(ProviderListenable<T> provider);
 /// Before a send relies on the picked [groupIds], reads the metadata of those
 /// the viewer is not in again: the picker's list is read once per
 /// connection, and the relay refuses a `g` tag for a group turned off since.
-/// The viewer's own groups are kept current by the channel list. False when
-/// the read could not be made (offline, or it failed): the cache stands
-/// unchecked.
-Future<bool> refreshOutsideGroups(
+/// The viewer's own groups are kept current by the channel list.
+Future<void> refreshOutsideGroups(
   ReadProvider read,
   Iterable<String> groupIds,
 ) async {
+  // Offline the read would only wait out its timeout; the send's own
+  // checks decide then.
+  if (read(relaySessionProvider).status != SessionStatus.connected) return;
   try {
     final mine = read(channelGroupsProvider);
     final outside = {
       for (final id in groupIds)
         if (!mine.containsKey(id)) id,
     };
-    if (outside.isEmpty) return true;
-    // Offline the read would only wait out its timeout.
-    if (read(relaySessionProvider).status != SessionStatus.connected) {
-      return false;
-    }
-    return await read(_communityGroupsProvider.notifier).refreshGroups(outside);
+    if (outside.isEmpty) return;
+    await read(_communityGroupsProvider.notifier).refreshGroups(outside);
   } catch (error) {
     debugPrint('[CommunityGroups] group refresh failed: $error');
-    return false;
-  }
-}
-
-/// The groups among [groupIds], the viewer's own and others, the relay still
-/// marks mentionable, read from its writer pool so neither a stale cache nor
-/// a lagging replica says otherwise. Null when the read could not be made
-/// (offline, no relay key, a failure): the caller fails closed. A group that
-/// is no longer mentionable is forgotten by the picker's list too.
-Future<Set<String>?> readMentionableNow(
-  ReadProvider read,
-  Iterable<String> groupIds,
-) async {
-  final ids = groupIds.toSet();
-  if (ids.isEmpty) return const {};
-  try {
-    final session = read(relaySessionProvider.notifier);
-    final author = read(mentionableGroupsRelayProvider).value?.self;
-    if (author == null ||
-        read(relaySessionProvider).status != SessionStatus.connected) {
-      return null;
-    }
-    final events = await session.queryRelay([
-      NostrFilter(
-        kinds: const [39000],
-        authors: [author],
-        tags: {
-          '#d': ids.toList()..sort(),
-          '#t': const ['mentionable'],
-        },
-        limit: ids.length,
-        extensions: const {'consistency': 'strong'},
-      ),
-    ]);
-    final live = mentionableGroupsFromEvents(events, author).keys.toSet();
-    read(_communityGroupsProvider.notifier).forget(ids.difference(live));
-    return live;
-  } catch (error) {
-    debugPrint('[CommunityGroups] group check failed: $error');
-    return null;
   }
 }
 

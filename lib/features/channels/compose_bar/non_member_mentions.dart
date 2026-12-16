@@ -81,7 +81,8 @@ class _NonMemberMentionScan {
   final List<MentionCandidate> mentions;
 
   /// Each mentioned group with members outside the channel, and who they
-  /// are. The group's `g` tag still goes out; inviting adds them.
+  /// are: the group's own, not those named directly. Someone in two groups is
+  /// listed under both, and invited once. The group's `g` tag still goes out.
   final List<({String id, String label, List<String> pubkeys})> groupsOutside;
 
   /// Each picked group's members, by group id, as read for the reach check
@@ -293,9 +294,10 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     if (memberPubkeys.contains(pubkey) || !seen.add(pubkey)) continue;
     outside.add(candidate);
   }
-  // A group's members outside the channel, each asked about once, never the
-  // sender or someone already named on their own.
+  // A group's own members outside the channel, never the sender or someone
+  // already named on their own.
   final self = currentPubkey?.toLowerCase();
+  final named = {...seen};
   final groupsOutside = <({String id, String label, List<String> pubkeys})>[];
   // Only groups still sent as groups: one turned off during the reads is
   // text, and nobody is invited for it.
@@ -304,8 +306,10 @@ Future<_NonMemberMentionScan> _scanNonMemberMentions(
     if (!stillGroups.contains(group.groupId)) continue;
     final missing = [
       for (final pubkey in rosters[i])
-        if (!memberPubkeys.contains(pubkey) && pubkey != self)
-          if (seen.add(pubkey)) pubkey,
+        if (!memberPubkeys.contains(pubkey) &&
+            pubkey != self &&
+            !named.contains(pubkey))
+          pubkey,
     ];
     if (missing.isNotEmpty) {
       groupsOutside.add((
@@ -447,10 +451,12 @@ class _OutgoingMentions {
     ]);
   }
 
-  /// Applies the mention prompt's outcome: invite everyone outside, or send
-  /// with them as references. Agents and people are treated the same. A
-  /// group's members outside are invited too, or left out: its `g` tag goes
-  /// either way and adds no reference per member.
+  /// Applies the mention prompt's outcome: invite everyone the prompt showed,
+  /// or send with them as references. Agents and people are treated the same.
+  /// A group's members outside are invited too, or left out: its `g` tag goes
+  /// either way and adds no reference per member. Whoever was confirmed is
+  /// invited as shown, even if a group was turned off since: the relay then
+  /// refuses or ignores that `g` tag and the message goes as text.
   void resolveOutsideChoice(
     _NonMemberMentionChoice choice,
     _NonMemberMentionScan scan,
@@ -466,30 +472,6 @@ class _OutgoingMentions {
     }
   }
 
-  /// Drops each group the relay stopped offering since the scan, as a send
-  /// that waited on a prompt or an upload may find: its `g` tag goes, and so
-  /// do the people invited only for it, so nobody is added for a mention the
-  /// relay would refuse. Run right before the first add. Every group tied to
-  /// an invite, the viewer's own included, is read afresh from the relay's
-  /// writer pool for it: a cache can be stale, and a replica can lag. When
-  /// that read fails the send stops with the draft kept, rather than invite
-  /// people for a `g` tag the relay may refuse.
-  Future<void> dropVanishedGroups(_Read read) async {
-    final invited = _invitedGroupMembers.keys.toSet();
-    final live = await readMentionableNow(read, invited);
-    if (live == null) throw StateError('Couldn’t check members.');
-    final gone = {
-      ..._vanishedGroups(read, groupIds),
-      ...invited.difference(live),
-    };
-    if (gone.isEmpty) return;
-    referenceTags.removeWhere((tag) => tag[0] == 'g' && gone.contains(tag[1]));
-    _invitedGroupMembers = {
-      for (final entry in _invitedGroupMembers.entries)
-        if (!gone.contains(entry.key)) entry.key: entry.value,
-    };
-  }
-
   /// Adds the scanned non-members, demoting and reporting whatever didn't land.
   Future<void> addNonMembers(
     ChannelActions channelActions, {
@@ -503,11 +485,12 @@ class _OutgoingMentions {
         for (final candidate in _invited)
           if (candidate.isAgent) candidate.pubkey.toLowerCase(),
       ],
-      humanPubkeys: [
+      // Each person once, however many of the groups (or mentions) name them.
+      humanPubkeys: {
         for (final candidate in _invited)
           if (!candidate.isAgent) candidate.pubkey.toLowerCase(),
         for (final members in _invitedGroupMembers.values) ...members,
-      ],
+      }.toList(),
       canAddMembers: scan.canAddMembers,
     );
     final groupMembers = {
