@@ -515,6 +515,26 @@ void main() {
     expect(h.fetches, 2);
   });
 
+  journey('a document whose profile discovery is malformed is read once at '
+      'connect, and again when a profile is tracked', (h) {
+    h.discovery = {'self': relayKeys.public, 'federated_identity': 'garbled'};
+    h.container.listen(verifiedProfilesProvider, (_, _) {});
+    h.settle();
+    final notifier = h.container.read(verifiedProfilesProvider.notifier);
+    notifier.requestRelayDocument();
+    h.settle();
+    expect(h.fetches, 1);
+    // The document arrived, so a later ask (the mentionable groups rebuilding
+    // on it) does not read it again.
+    notifier.requestRelayDocument();
+    h.settle();
+    expect(h.fetches, 1);
+    // Profile discovery is not fresh, so a tracked profile still retries.
+    notifier.track([subjectA]);
+    h.settle();
+    expect(h.fetches, 2);
+  });
+
   journey('a changed self key discards the cache', (h) {
     h.relay.seed([signedProjection(profileTags(subjectA))]);
     h.start([subjectA]);
