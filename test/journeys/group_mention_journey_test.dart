@@ -3469,25 +3469,61 @@ void main() {
     testWidgets('a launch ${saved ? 'with' : 'without'} the groups saved '
         '${saved ? 'reads no group’s mentions' : 'reads the gained group’s '
                   'mentions'}', (tester) async {
+      // Pumps until [condition] holds, up to [seconds], instead of for a time
+      // that merely ought to be enough.
+      Future<void> until(
+        AppJourney app,
+        bool Function() condition, {
+        int seconds = 20,
+      }) async {
+        for (var i = 0; i < seconds * 10 && !condition(); i++) {
+          await app.settle(const Duration(milliseconds: 100));
+        }
+      }
+
       final first = await startWithSlowGroups(
         tester,
         overrides: [
           channelMutesProvider.overrideWith(() => _Muted({_random})),
         ],
       );
-      first.slowRoster.complete();
-      await first.app.settle(const Duration(seconds: 3));
       final app = first.app;
+      first.slowRoster.complete();
+      await until(app, () => mentionReads(app.relay) > 0);
       // Gained on the first launch, after the list: one read.
+      expect(
+        first.container.read(channelGroupsProvider),
+        isNotEmpty,
+        reason: 'the groups were installed',
+      );
+      await app.settle(const Duration(seconds: 2));
       expect(mentionReads(app.relay), 1);
       await app.quit();
       if (!saved) await forgetSavedGroups();
+      // The read of the groups is held just long enough for the list to land
+      // first (a request waits eight seconds for its answer).
       final slowRoster = app.relay.delayQuery(readsGroupRoster);
       await app.launch();
       await app.openTab('Messages');
-      await app.settle(const Duration(seconds: 3));
+      await until(
+        app,
+        () => [
+          for (final query in app.relay.queries) ...query,
+        ].any(readsGroupRoster),
+      );
       slowRoster.complete();
-      await app.settle(const Duration(seconds: 5));
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(App)),
+        listen: false,
+      );
+      await until(app, () => container.read(channelGroupsProvider).isNotEmpty);
+      // Installed. A gain reads at once; give a read that is not coming time
+      // to show itself before counting none.
+      await until(
+        app,
+        () => mentionReads(app.relay) > 0,
+        seconds: saved ? 5 : 20,
+      );
       // (The relay's record of requests starts again with each launch.)
       expect(mentionReads(app.relay), saved ? 0 : 1);
       await app.quit();
