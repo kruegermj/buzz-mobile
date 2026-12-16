@@ -15,12 +15,14 @@ NostrEvent _meta(List<List<String>> tags) => NostrEvent(
   sig: 's' * 128,
 );
 
+const _engId = 'abcdef01-2222-4222-8222-abcdefabcdef';
+
 void main() {
   test(
     'a group is mentionable only with the flag, a handle and no archive',
     () {
       final base = [
-        ['d', 'g-eng'],
+        ['d', _engId],
         ['t', 'group'],
         ['name', 'Engineering'],
         ['handle', 'eng'],
@@ -32,7 +34,7 @@ void main() {
             ['mentionable'],
           ],
           const MentionableGroup(
-            id: 'g-eng',
+            id: _engId,
             handle: 'eng',
             name: 'Engineering',
           ),
@@ -58,7 +60,7 @@ void main() {
             ['mentionable'],
           ],
           const MentionableGroup(
-            id: 'g-eng',
+            id: _engId,
             handle: 'eng',
             name: 'Engineering',
           ),
@@ -86,6 +88,24 @@ void main() {
               for (final tag in base)
                 if (tag[0] != 'handle') tag,
               ['handle', handle],
+              ['mentionable'],
+            ],
+            null,
+          ),
+        // The relay takes a group id only as a lowercase hyphenated UUID:
+        // another spelling of one, or no UUID at all, is no group.
+        for (final id in [
+          _engId.toUpperCase(),
+          '${_engId.substring(0, 35)}F',
+          _engId.replaceAll('-', ''),
+          'g-eng',
+          '',
+        ])
+          (
+            [
+              for (final tag in base)
+                if (tag[0] != 'd') tag,
+              ['d', id],
               ['mentionable'],
             ],
             null,

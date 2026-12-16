@@ -291,6 +291,28 @@ extension _ChannelGroupReads on ChannelsNotifier {
     }
   }
 
+  /// Waits for a refresh's group read and installs it, if the refresh is
+  /// still the newest then: a read superseded meanwhile, or one for another
+  /// community or identity, writes nothing. A failed or partial read reads the
+  /// list again.
+  void _installGroupsWhenRead(
+    _ChannelRefreshFence fence,
+    (String?, Future<_GroupsRead?>) groupRead, {
+    required bool subscribeLive,
+  }) {
+    final (author, request) = groupRead;
+    unawaited(() async {
+      final read = await request;
+      if (!fence.isCurrent) return;
+      _installGroups(fence, read, author, subscribeLive: subscribeLive);
+      if (author == null) return;
+      if (read == null || !read.complete) {
+        _channelListChanges++;
+        _listReadRetry.schedule(_readListIfChanged);
+      }
+    }());
+  }
+
   /// Installs a refresh's groups, and follows their metadata edits. Called
   /// only after the refresh's last fence check, with no await in between, so
   /// what lands is the newest read's. [read] is null when the read failed

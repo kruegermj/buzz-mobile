@@ -3,6 +3,7 @@ import 'dart:math' show max;
 
 import 'package:buzz/app.dart';
 import 'package:buzz/features/activity/activity_provider.dart';
+import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/features/home/catch_up_feed.dart';
 import 'package:buzz/shared/relay/relay.dart';
@@ -2038,6 +2039,155 @@ void main() {
       app.relay.published.where((event) => event.kind == 9000),
       hasLength(1),
     );
+    await app.quit();
+  });
+
+  // A phone with the group eng and a relay slow to answer the first read of
+  // the phone's groups. Returns once that read is waiting: it belongs to the
+  // list's first read, so the channels listed meanwhile are that read's.
+  Future<
+    ({
+      AppJourney app,
+      ProviderContainer container,
+      Completer<void> slowRoster,
+      nostr.Keys relayKeys,
+      nostr.Keys avery,
+      int clock,
+    })
+  >
+  startWithSlowGroups(WidgetTester tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    var clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final launchedAt = clock;
+    bool readsRosters(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39002) == true &&
+        (filter['#t'] as List?)?.contains('group') == true;
+    late final Completer<void> slowRoster;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general', _random: 'random'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        NostrEvent metadata(String id, String handle) => app.relay.sign(
+          kind: 39000,
+          author: relayKeys,
+          createdAt: launchedAt - 1000,
+          tags: [
+            ['d', id],
+            ['name', handle],
+            ['t', 'group'],
+            ['t', 'mentionable'],
+            ['handle', handle],
+            ['mentionable'],
+          ],
+        );
+        app.relay.seed([
+          metadata(_eng, 'eng'),
+          metadata(_staff, 'staff'),
+          app.relay.sign(
+            kind: 39002,
+            author: relayKeys,
+            tags: [
+              ['d', _eng],
+              ['t', 'group'],
+              ['p', app.relay.pubkey],
+              ['p', avery.public],
+            ],
+          ),
+        ]);
+        slowRoster = app.relay.delayQuery(readsRosters);
+      },
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    for (var i = 0; i < 150; i++) {
+      final held = [
+        for (final query in app.relay.queries) ...query,
+      ].any(readsRosters);
+      if (held) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    await app.settle(const Duration(milliseconds: 200));
+    return (
+      app: app,
+      container: container,
+      slowRoster: slowRoster,
+      relayKeys: relayKeys,
+      avery: avery,
+      clock: clock,
+    );
+  }
+
+  bool listsRandom(ProviderContainer container) =>
+      container
+          .read(channelsProvider)
+          .value
+          ?.any((channel) => channel.name == 'random') ??
+      false;
+
+  testWidgets('a slow read of the phone’s groups does not hold back the '
+      'channel list, and installs them once it answers', (tester) async {
+    final run = await startWithSlowGroups(tester);
+    expect(listsRandom(run.container), isTrue);
+    expect(run.container.read(channelGroupsProvider), isEmpty);
+    run.slowRoster.complete();
+    await run.app.settle(const Duration(seconds: 3));
+    expect(
+      run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+      'eng',
+    );
+    await run.app.quit();
+  });
+
+  testWidgets('a slow read of the phone’s groups that a newer read has '
+      'replaced is dropped when it answers', (tester) async {
+    // The slow read must answer, not time out, for it to be a stale answer.
+    final logged = <String>[];
+    final printed = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logged.add(message ?? '');
+    final run = await startWithSlowGroups(tester);
+    final app = run.app;
+    var clock = run.clock + 10;
+    expect(listsRandom(run.container), isTrue);
+    expect(run.container.read(channelGroupsProvider), isEmpty);
+    // The phone leaves eng and joins staff, with no notice to read the list
+    // again for: the phone resumes instead, and that read is fast and
+    // installs staff.
+    _setRoster(app.relay, run.relayKeys, _eng, [run.avery.public], at: ++clock);
+    _setRoster(app.relay, run.relayKeys, _staff, [
+      app.relay.pubkey,
+      run.avery.public,
+    ], at: ++clock);
+    for (final state in [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+      AppLifecycleState.resumed,
+    ]) {
+      tester.binding.handleAppLifecycleStateChanged(state);
+    }
+    await app.settle(const Duration(seconds: 1));
+    expect(run.container.read(channelGroupsProvider).keys, [_staff]);
+    // The slow answer, which lists eng, arrives late and writes nothing.
+    run.slowRoster.complete();
+    await app.settle(const Duration(milliseconds: 500));
+    expect(run.container.read(channelGroupsProvider).keys, [_staff]);
+    debugPrint = printed;
+    expect(logged.where((line) => line.contains('group read failed')), isEmpty);
     await app.quit();
   });
 

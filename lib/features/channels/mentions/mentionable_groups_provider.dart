@@ -55,8 +55,15 @@ class MentionableGroup {
 
 final _handle = RegExp(r'^[a-z0-9-]{1,64}$');
 
+/// The relay's canonical form of a group id in a `g` tag: a lowercase,
+/// hyphenated UUID. Any other spelling is no group the relay would accept.
+final _groupId = RegExp(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+);
+
 /// [event] as a mentionable group, or null when it is not one: not a
-/// relay-signed group, archived, without the flag or with no valid handle.
+/// relay-signed group, archived, without the flag, with no valid handle or
+/// with an id that is not a canonical lowercase UUID.
 MentionableGroup? mentionableGroupFromEvent(NostrEvent event) {
   String? id;
   String? handle;
@@ -83,7 +90,8 @@ MentionableGroup? mentionableGroupFromEvent(NostrEvent event) {
         return null;
     }
   }
-  if (type != 'group' || !mentionable || id == null || id.isEmpty) return null;
+  if (type != 'group' || !mentionable || id == null) return null;
+  if (!_groupId.hasMatch(id)) return null;
   if (handle == null || !_handle.hasMatch(handle)) return null;
   return MentionableGroup(id: id, handle: handle, name: name ?? handle);
 }

@@ -407,7 +407,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
 
     // Notices from here on arrive live, so this read covers everything before.
     unawaited(_subscribeChannelListNotices(myPk));
-    final (groupsAuthor, groupsRequest) = _beginGroupRead(fence, session, myPk);
+    final groupRead = _beginGroupRead(fence, session, myPk);
     // Live changes from here on may not be in this read.
     final listChanges = _channelListChanges;
 
@@ -539,7 +539,6 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
       ]);
       return (await displayNamesRequest, await latestEventsRequest);
     }());
-    final groups = await groupsRequest;
     // Name resolution may return without a fenced read; check before writing.
     fence.ensureCurrent();
     _memberSnapshotsByChannelId = Map.unmodifiable(rosters.members);
@@ -662,7 +661,8 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     // Guard the provider-state write in `retryDirectory` and `build`: the
     // caller assigns whatever this returns, so the last check belongs here.
     fence.ensureCurrent();
-    _installGroups(fence, groups, groupsAuthor, subscribeLive: subscribeLive);
+    // The groups install once read, never holding the channel list back.
+    _installGroupsWhenRead(fence, groupRead, subscribeLive: subscribeLive);
     if (!fetchLastMessage) {
       // Background list reads retain live timestamps in the persisted
       // snapshot as well as the visible list.
@@ -680,8 +680,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         latestEvents == null ||
         (!fetchLastMessage && _needsSnapshotRevalidation);
     if (latestEvents == null) _listReadRetry.schedule(_readListIfChanged);
-    if (hiddenDmIds != null &&
-        (groupsAuthor == null || groups?.complete == true)) {
+    if (hiddenDmIds != null) {
       _channelListChangesRead = max(_channelListChangesRead, listChanges);
     } else {
       _channelListChanges++;
