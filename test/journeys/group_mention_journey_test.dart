@@ -2673,6 +2673,109 @@ void main() {
     await app.quit();
   });
 
+  // The community's groups failing to be read does not take the phone's own
+  // from the picker or from the pills.
+  testWidgets('the phone’s own group is offered, and its pill drawn, though '
+      'the read of the community’s groups failed', (tester) async {
+    final relayKeys = nostr.Keys.generate();
+    final avery = nostr.Keys.generate();
+    final clock = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final app = await AppJourney.start(
+      tester,
+      channels: {_general: 'general'},
+      overrides: [
+        relayDocumentOverride(
+          () => Future.value(
+            RelayInformation(
+              self: relayKeys.public,
+              extensions: const {'buzz-mentionable-groups'},
+            ),
+          ),
+        ),
+      ],
+      beforeLaunch: (app) {
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: clock - 1000,
+            tags: [
+              ['d', _eng],
+              ['name', 'eng'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'eng'],
+              ['mentionable'],
+            ],
+          ),
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'morning',
+            createdAt: clock - 100,
+            author: avery,
+            tags: [
+              ['h', _general],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _eng, [
+          app.relay.pubkey,
+          avery.public,
+        ], at: clock);
+        // The community's list of mentionable groups (no `#d`) is refused.
+        for (var i = 0; i < 5; i++) {
+          app.relay.refuseReq(
+            (filter) =>
+                (filter['kinds'] as List?)?.contains(39000) == true &&
+                (filter['#t'] as List?)?.contains('mentionable') == true &&
+                filter['#d'] == null,
+            'error: unavailable',
+          );
+        }
+      },
+    );
+    await app.settle(const Duration(seconds: 12));
+    await app.openTab('Messages');
+    await app.tapText('general');
+    await tester.tap(find.text('Message'));
+    await app.settle(const Duration(seconds: 1));
+    final composer = find.byType(TextField);
+    final popover = find.byKey(const ValueKey('mention-suggestions-popover'));
+    await tester.enterText(composer, '@en');
+    await app.settle(const Duration(seconds: 1));
+    // The own group, from the channel list, is offered.
+    expect(
+      find.descendant(of: popover, matching: find.text('eng')),
+      findsOneWidget,
+    );
+    await tester.tap(find.descendant(of: popover, matching: find.text('eng')));
+    await app.settle(const Duration(seconds: 1));
+    await tester.enterText(
+      composer,
+      '${tester.widget<TextField>(composer).controller!.text}hello',
+    );
+    await app.settle(const Duration(seconds: 1));
+    await tester.tap(find.byIcon(BuzzIcons.arrowUp));
+    await app.settle();
+    await app.tapText('Do nothing');
+    await app.settle(const Duration(seconds: 2));
+    final sent = app.sent(EventKind.streamMessage).single;
+    expect(sent.tags.where((tag) => tag[0] == 'g').toList(), [
+      ['g', _eng],
+    ]);
+    // The sent message draws the group as a pill.
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is MessageMentionPill &&
+            widget.pubkey == groupMentionKey(_eng) &&
+            widget.label == 'eng',
+      ),
+      findsOneWidget,
+    );
+    await app.quit();
+  });
+
   // The check a send makes of its groups runs once for two taps.
   testWidgets('a second tap on Send, while the groups are being read for the '
       'first, reads nothing more', (tester) async {

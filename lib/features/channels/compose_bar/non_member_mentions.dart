@@ -413,10 +413,9 @@ bool _groupSupportKnown(_Read read) {
 /// group list have been read, so a group missing from them is known gone.
 bool _groupMentionsSettled(_Read read) {
   final relay = read(mentionableGroupsRelayProvider);
-  final groups = read(mentionableGroupsProvider);
   return relay.hasValue &&
       !relay.isLoading &&
-      (relay.value == null || (groups.hasValue && !groups.isLoading));
+      (relay.value == null || read(communityGroupsSettledProvider));
 }
 
 /// The ids among [ids] of groups the relay no longer offers, once that is

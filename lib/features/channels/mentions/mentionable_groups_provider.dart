@@ -371,22 +371,31 @@ final channelGroupsProvider =
 /// The mentionable groups for the picker, chips and sends: the community's
 /// ([CommunityGroupsNotifier]) with the viewer's own groups as the channel
 /// list last read them, so one of them turned on or off, or renamed, shows
-/// as soon as the list reads it.
+/// as soon as the list reads it. The viewer's own groups are there while the
+/// community's are still being read, or when that read failed; whether the
+/// community's are known is [communityGroupsSettledProvider]'s to say.
 final mentionableGroupsProvider =
     Provider<AsyncValue<Map<String, MentionableGroup>>>((ref) {
       final mine = ref.watch(channelGroupsProvider);
-      return ref
-          .watch(_communityGroupsProvider)
-          .whenData(
-            (all) => mentionableGroupsById([
-              // A group of the viewer's the list knows nothing of yet is the
-              // community's.
-              for (final group in all.values)
-                if (mine[group.id]?.unknown ?? true) group,
-              for (final entry in mine.values) ?entry.group,
-            ]),
-          );
+      final community = ref.watch(_communityGroupsProvider);
+      final merged = mentionableGroupsById([
+        // A group of the viewer's the list knows nothing of yet is the
+        // community's.
+        for (final group
+            in community.value?.values ?? const <MentionableGroup>[])
+          if (mine[group.id]?.unknown ?? true) group,
+        for (final entry in mine.values) ?entry.group,
+      ]);
+      return AsyncData(merged);
     });
+
+/// Whether the community's mentionable groups have been read (not still being
+/// read, nor failed): only then is a group missing from
+/// [mentionableGroupsProvider] known to be gone.
+final communityGroupsSettledProvider = Provider<bool>((ref) {
+  final community = ref.watch(_communityGroupsProvider);
+  return community.hasValue && !community.isLoading && !community.hasError;
+});
 
 class _ScopeMemo {
   GroupMentionScope value = const {};
