@@ -366,8 +366,25 @@ void main() {
       final groupOnly = labelFor([
         ['g', group],
       ]);
-      expect(groupOnly.text, "Mentioned a group you're in");
+      // Read before the channel's name, as the card does.
+      expect(groupOnly.text, "Mentioned a group you're in, in");
       expect(groupOnly.channelLabel, 'general');
+      final unnamed = inboxTypeLabel(
+        rowOf(
+          item(
+            id: threadIdInboxA,
+            category: 'mention',
+            tags: [
+              ['g', group],
+            ],
+          ),
+        ),
+        channelName: null,
+        isDm: false,
+        senderLabel: 'Alice',
+        viewer: viewer,
+      );
+      expect(unnamed.text, "Mentioned a group you're in");
       // A direct mention says so even when it names a group too.
       expect(
         labelFor([

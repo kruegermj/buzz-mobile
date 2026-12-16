@@ -150,7 +150,12 @@ class InboxItem {
     // Only a group the viewer is in made it a mention: say so, as a person
     // reading "Mentioned" would look for their own name.
     if (viewer != null && !tagsAddress(item.item.tags, viewer)) {
-      return (text: "Mentioned a group you're in", channelLabel: channelName);
+      return (
+        text: channelName != null
+            ? "Mentioned a group you're in, in"
+            : "Mentioned a group you're in",
+        channelLabel: channelName,
+      );
     }
     return (
       text: channelName != null ? 'Mentioned in' : 'Mentioned',

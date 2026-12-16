@@ -96,15 +96,9 @@ final inboxItemsProvider = Provider<List<InboxItem>>((ref) {
         channelsNotifier.isUnreadDeleted(item.id, channelId: item.channelId)) {
       continue;
     }
-    // Where both read an event, the higher category stands: the channel list
-    // judges a mention by the viewer's groups too, which the feed's DM history
-    // does not, so the feed may not lower it. On a tie the feed's item stands,
-    // and its fields with it.
-    final observed = byId[item.id];
-    if (observed != null &&
-        categoryPriority(observed.category) < categoryPriority(item.category)) {
-      continue;
-    }
+    // Where both read an event the feed's item stands. It never lowers the
+    // channel list's: both judge a mention by the same groups, and the feed's
+    // is projected above, over the kinds the channel list observes.
     byId[item.id] = item;
   }
   return _inboxRows(ref, byId.values);
