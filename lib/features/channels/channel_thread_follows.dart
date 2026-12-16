@@ -109,7 +109,8 @@ extension _ChannelThreadFollows on ChannelsNotifier {
   GroupMentionScope _mentionGroups() {
     final installed = ref.read(myMentionableGroupsProvider);
     final cached = _groups.cachedGroupIds;
-    return cached.isEmpty ? installed : {...installed, ...cached};
+    if (cached.isEmpty) return installed;
+    return installed.isEmpty ? cached : _groups.union(installed, cached);
   }
 
   static String _mutedChannelKey(ChannelMutesState mutes) =>

@@ -65,6 +65,18 @@ class _GroupReads {
   /// community.
   int scopes = 0;
 
+  /// The installed and saved groups together, the same set until either
+  /// changes: it is asked for with every post judged.
+  Set<String>? _unionOf, _unionWith, _union;
+  Set<String> union(Set<String> installed, Set<String> cached) {
+    if (!identical(_unionOf, installed) || !identical(_unionWith, cached)) {
+      _unionOf = installed;
+      _unionWith = cached;
+      _union = {...installed, ...cached};
+    }
+    return _union!;
+  }
+
   /// The mentionable groups the saved channel list says the viewer was in,
   /// judged with until the first complete read of them replaces them, and
   /// whether the groups are known at all (from that snapshot or a read), so
@@ -77,6 +89,7 @@ class _GroupReads {
   void reset() {
     scopes++;
     cachedGroupIds = const {};
+    _unionOf = _unionWith = _union = null;
     groupsKnown = false;
     mentionPending.clear();
     mentionRetry.cancel();
@@ -670,9 +683,17 @@ extension _ChannelGroupReads on ChannelsNotifier {
       _groups.retryDue = false;
       // The groups are read: the saved list's are done with, and those beyond
       // what was judged with are gained. A group set that changed is saved.
+      final hadSaved = _groups.cachedGroupIds.isNotEmpty;
       _groups.cachedGroupIds = const {};
       _groups.groupsKnown = true;
       final installed = _mentionGroups();
+      // The installed groups may be none, as they were: nothing then tells the
+      // kept evidence that the saved groups it was judged with are gone, so
+      // it is judged again, and shown so, here.
+      if (hadSaved && !setEquals(before, installed)) {
+        _rejudgeGroupMentions();
+        state = state.whenData((channels) => List<Channel>.of(channels));
+      }
       _groupsGained(installed.difference(before), blind: blind);
       final channels = state.value;
       if (channels != null && !setEquals(before, installed)) {

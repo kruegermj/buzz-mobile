@@ -3564,6 +3564,42 @@ void main() {
     });
   }
 
+  // The saved groups judge a post until the groups are read. If that read finds
+  // the phone in none, nothing in the installed groups changes (they were
+  // none), yet what was judged by the saved ones is judged again.
+  testWidgets('a mention judged by the saved groups loses its attention when '
+      'the read finds the phone in none', (tester) async {
+    final first = await startWithSlowGroups(tester);
+    first.slowRoster.complete();
+    await first.app.settle(const Duration(seconds: 3));
+    final app = first.app;
+    await app.quit();
+    // Out of eng since, and a top-level post that names it.
+    final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    _setRoster(app.relay, first.relayKeys, _eng, [
+      first.avery.public,
+    ], at: at + 5);
+    app.relay.seed([engPost(app.relay, first.avery, _random, at + 10)]);
+    final slowRoster = app.relay.delayQuery(readsGroupRoster);
+    await app.launch();
+    await app.openTab('Messages');
+    String? random() => app.badges.entries
+        .where((entry) => entry.key.startsWith('random'))
+        .map((entry) => entry.value)
+        .firstOrNull;
+    for (var i = 0; i < 100 && random() != 'Needs your attention'; i++) {
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    // Judged by the saved groups, while the read of them is held.
+    expect(random(), 'Needs your attention');
+    slowRoster.complete();
+    for (var i = 0; i < 150 && random() != 'Unread'; i++) {
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    expect(random(), 'Unread');
+    await app.quit();
+  });
+
   // The app in the background, or offline, reads nothing: the read of a gained
   // group's mentions waits for the foreground.
   testWidgets('a group gained while the app is in the background is read for '
