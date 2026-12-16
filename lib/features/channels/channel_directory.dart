@@ -675,12 +675,7 @@ extension _ObservedUnreadRecording on ChannelsNotifier {
     final isHighPriority =
         channel.isDm ||
         (!countQuiet &&
-            (isHighPriorityEvent(
-                  event.tags,
-                  myPk,
-                  groups: _mentionGroups(),
-                  createdAt: event.createdAt,
-                ) ||
+            (isHighPriorityEvent(event.tags, myPk, groups: _mentionGroups()) ||
                 (isBroadcast &&
                     isInViewerThread(
                       thread.rootId,

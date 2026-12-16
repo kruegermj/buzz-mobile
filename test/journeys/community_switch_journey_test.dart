@@ -379,9 +379,7 @@ void main() {
           return () async {
             if (url.contains('second')) {
               await secondDocument.future;
-              return {
-                'supported_extensions': ['buzz-live-mentions'],
-              };
+              return {'supported_extensions': <String>[]};
             }
             return {
               'self': relayKeys.public,

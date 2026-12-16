@@ -299,83 +299,48 @@ void main() {
     }
   });
 
-  test(
-    'a group mention addresses the members of that group from when they joined',
-    () {
-      final me = 'a' * 64;
-      const groups = <String, int?>{'g-eng': 100, 'g-ops': null};
-      for (final (tags, createdAt, addressed) in [
-        (
-          [
-            ['g', 'g-eng'],
-          ],
-          150,
-          true,
-        ),
-        // Written at the moment the viewer joined.
-        (
-          [
-            ['g', 'g-eng'],
-          ],
-          100,
-          true,
-        ),
-        // Written before the viewer joined: like `p`, not addressed.
-        (
-          [
-            ['g', 'g-eng'],
-          ],
-          99,
-          false,
-        ),
-        // ...unless the viewer is tagged by key too.
-        (
-          [
-            ['g', 'g-eng'],
-            ['p', me],
-          ],
-          99,
-          true,
-        ),
-        // No known join time: every mention counts.
-        (
-          [
-            ['g', 'g-ops'],
-          ],
-          1,
-          true,
-        ),
-        // A group the viewer is not in, or not mentionable.
-        (
-          [
-            ['g', 'g-other'],
-          ],
-          150,
-          false,
-        ),
-        (
-          [
-            ['g'],
-          ],
-          150,
-          false,
-        ),
-      ]) {
-        expect(
-          tagsAddress(tags, me, groups: groups, createdAt: createdAt),
-          addressed,
-          reason: '$tags at $createdAt',
-        );
-      }
-      // Without the viewer's groups a `g` tag addresses no one.
-      expect(
-        tagsAddress([
+  test('a group mention addresses the members of that group', () {
+    final me = 'a' * 64;
+    const groups = {'g-eng'};
+    for (final (tags, addressed) in [
+      (
+        [
           ['g', 'g-eng'],
-        ], me),
-        isFalse,
-      );
-    },
-  );
+        ],
+        true,
+      ),
+      // ...also when the viewer is tagged by key too.
+      (
+        [
+          ['g', 'g-eng'],
+          ['p', me],
+        ],
+        true,
+      ),
+      // A group the viewer is not in, or not mentionable.
+      (
+        [
+          ['g', 'g-other'],
+        ],
+        false,
+      ),
+      (
+        [
+          ['g'],
+        ],
+        false,
+      ),
+    ]) {
+      expect(tagsAddress(tags, me, groups: groups), addressed, reason: '$tags');
+    }
+    // Without the viewer's groups a `g` tag addresses no one.
+    expect(
+      tagsAddress([
+        ['g', 'g-eng'],
+      ], me),
+      isFalse,
+    );
+  });
 
   test(
     'group mentions write one g tag each and count the people they reach',

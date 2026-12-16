@@ -20,52 +20,22 @@ class RelayInformation {
   /// NIP-11 `supported_extensions`.
   final Set<String> extensions;
 
-  /// NIP-11 `live_mentions.max_g_values`: the most group ids one live
-  /// mentions subscription may name, or null when not advertised.
-  final int? liveMentionsMaxGroups;
-
-  /// NIP-11 `live_mentions.max_subscriptions_per_connection`, or null.
-  final int? liveMentionsMaxSubscriptions;
-
-  const RelayInformation({
-    this.self,
-    this.extensions = const {},
-    this.liveMentionsMaxGroups,
-    this.liveMentionsMaxSubscriptions,
-  });
+  const RelayInformation({this.self, this.extensions = const {}});
 
   @override
   bool operator ==(Object other) =>
       other is RelayInformation &&
       other.self == self &&
-      setEquals(other.extensions, extensions) &&
-      other.liveMentionsMaxGroups == liveMentionsMaxGroups &&
-      other.liveMentionsMaxSubscriptions == liveMentionsMaxSubscriptions;
+      setEquals(other.extensions, extensions);
 
   @override
-  int get hashCode => Object.hash(
-    self,
-    Object.hashAllUnordered(extensions),
-    liveMentionsMaxGroups,
-    liveMentionsMaxSubscriptions,
-  );
+  int get hashCode => Object.hash(self, Object.hashAllUnordered(extensions));
 
   factory RelayInformation.fromJson(Object? info) {
     if (info is! Map) return const RelayInformation();
     final author = info['self'];
     final extensions = info['supported_extensions'];
-    final live = info['live_mentions'];
-    int? positive(String key) {
-      final value = live is Map ? live[key] : null;
-      return value is int && value > 0 ? value : null;
-    }
-
     return RelayInformation(
-      liveMentionsMaxGroups: positive('max_g_values'),
-      liveMentionsMaxSubscriptions: positive(
-        'max_subscriptions_per_connection',
-      ),
-
       self: author is String && RegExp(r'^[0-9a-f]{64}$').hasMatch(author)
           ? author
           : null,

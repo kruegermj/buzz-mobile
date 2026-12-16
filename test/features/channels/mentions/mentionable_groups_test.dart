@@ -2,7 +2,6 @@ import 'package:buzz/features/channels/mentions/mention_candidates_provider.dart
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/shared/mentions/mention_tags.dart';
 import 'package:buzz/shared/relay/nostr_models.dart';
-import 'package:buzz/shared/relay/relay_author_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 NostrEvent _meta(List<List<String>> tags) => NostrEvent(
@@ -188,23 +187,5 @@ void main() {
     expect(pick.groupId, '1');
     expect(groupIdOfMentionKey(pick.pubkey), '1');
     expect(isMentionKey(pick.pubkey), isFalse);
-  });
-
-  test('live group mentions read the relay\'s live_mentions limits', () {
-    final info = RelayInformation.fromJson({
-      'supported_extensions': ['buzz-live-mentions', 'buzz-mentionable-groups'],
-      'live_mentions': {
-        'kinds': [9, 40003, 40007, 46010],
-        'max_g_values': 32,
-        'max_subscriptions_per_connection': 4,
-      },
-    });
-    expect(info.liveMentionsMaxGroups, 32);
-    expect(info.liveMentionsMaxSubscriptions, 4);
-    // Absent or bad limits are no limits advertised.
-    final bare = RelayInformation.fromJson({
-      'live_mentions': {'max_g_values': 0},
-    });
-    expect(bare.liveMentionsMaxGroups, isNull);
   });
 }

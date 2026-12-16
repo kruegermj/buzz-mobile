@@ -130,35 +130,6 @@ final mentionableGroupsRelayProvider = Provider<AsyncValue<RelayInformation?>>((
   );
 });
 
-/// The NIP-11 extension a relay advertises when a live subscription can
-/// follow mentions from channels the viewer isn't in (NIP-LM).
-const liveMentionsExtension = 'buzz-live-mentions';
-
-/// The `#t` value that opts a REQ in to live mentions (NIP-LM).
-const liveMentionsMarker = 'buzz:mentions';
-
-/// How the relay follows group mentions live (NIP-LM with `#g`): how many
-/// group ids each subscription may name, and how many such subscriptions a
-/// connection may hold. A `#g` subscription lists the group-mention kinds,
-/// not the descriptor's `kinds`, which are for `#p`. Null when it doesn't: it must
-/// advertise both `buzz-live-mentions` and `buzz-mentionable-groups`, with a
-/// `max_g_values`.
-typedef LiveGroupMentions = ({int maxGroups, int maxSubscriptions});
-
-final liveGroupMentionsProvider = Provider<LiveGroupMentions?>((ref) {
-  final info = ref.watch(mentionableGroupsRelayProvider).value;
-  final maxGroups = info?.liveMentionsMaxGroups;
-  if (info == null ||
-      maxGroups == null ||
-      !info.extensions.contains(liveMentionsExtension)) {
-    return null;
-  }
-  return (
-    maxGroups: maxGroups,
-    maxSubscriptions: info.liveMentionsMaxSubscriptions ?? 1,
-  );
-});
-
 /// Whether the relay routes group mentions. Until its NIP-11 document says
 /// so, and when it can't be read, mobile offers no groups and sends no `g`.
 final mentionableGroupsEnabledProvider = Provider<bool>(
@@ -354,21 +325,18 @@ Map<String, MentionableGroup> mentionableGroupsFromEvents(
 }
 
 /// One group the viewer is in: its metadata when it is mentionable (null
-/// when it is not, or the metadata is unknown) and the time in Unix seconds
-/// the viewer joined it (null when no kind:44100 notice says).
+/// when it is not, or the metadata is unknown).
 @immutable
 class MyGroup {
   final MentionableGroup? group;
-  final int? joinedAt;
 
-  const MyGroup({this.group, this.joinedAt});
-
-  @override
-  bool operator ==(Object other) =>
-      other is MyGroup && other.group == group && other.joinedAt == joinedAt;
+  const MyGroup({this.group});
 
   @override
-  int get hashCode => Object.hash(group, joinedAt);
+  bool operator ==(Object other) => other is MyGroup && other.group == group;
+
+  @override
+  int get hashCode => group.hashCode;
 }
 
 /// The groups the viewer is in, by id. Written only by the channel list's
@@ -427,15 +395,15 @@ class _ScopeMemo {
 }
 
 /// The viewer's mentionable groups: the groups it is in whose `g` mentions
-/// address it, each with its join time. The same map until either changes.
+/// address it. The same set until it changes.
 final myMentionableGroupsProvider = Provider<GroupMentionScope>((ref) {
   final memo = ref.watch(_scopeMemoProvider);
-  final next = <String, int?>{
+  final next = <String>{
     for (final MapEntry(:key, :value)
         in ref.watch(channelGroupsProvider).entries)
-      if (value.group != null) key: value.joinedAt,
+      if (value.group != null) key,
   };
-  if (!mapEquals(memo.value, next)) memo.value = next;
+  if (!setEquals(memo.value, next)) memo.value = next;
   return memo.value;
 });
 

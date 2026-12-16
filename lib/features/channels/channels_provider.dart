@@ -299,7 +299,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
         _liveChunksRetry.cancel();
         _listNotices.onConnected();
         _groupNotices.onConnected();
-        _groups.timesStale = true;
+        _groups.noticed = true;
         // Live events sent while disconnected are not replayed, so the list
         // may have changed. Counting that lets a failed read be retried.
         _channelListChanges++;
@@ -662,7 +662,7 @@ class ChannelsNotifier extends AsyncNotifier<List<Channel>> {
     // caller assigns whatever this returns, so the last check belongs here.
     fence.ensureCurrent();
     // The groups install once read, never holding the channel list back.
-    _installGroupsWhenRead(fence, groupRead, subscribeLive: subscribeLive);
+    _installGroupsWhenRead(fence, groupRead);
     if (!fetchLastMessage) {
       // Background list reads retain live timestamps in the persisted
       // snapshot as well as the visible list.

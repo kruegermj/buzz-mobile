@@ -67,9 +67,6 @@ class FakeRelay {
   Completer<void>? _okHold;
   Completer<void>? _echoHold;
   Completer<void>? _reqHold;
-  final _replicaLag = <String>{};
-  final _replicaOnly = <String>{};
-  bool Function(Map<String, dynamic> filter)? _reqHoldMatch;
   Completer<void>? _authHold;
   Completer<void>? _queryHold;
   final _queryDelays =
@@ -188,28 +185,6 @@ class FakeRelay {
   void rejectNext(String message, {bool Function(NostrEvent)? match}) =>
       _rejections.add((match: match ?? (_) => true, message: message));
 
-  /// Replicas have not replayed [events] yet: a WebSocket REQ or an HTTP query
-  /// without `consistency: strong` does not see them; a strong query, which
-  /// reads the writer pool, does.
-  void lagReplicas(Iterable<NostrEvent> events) =>
-      _replicaLag.addAll(events.map((event) => event.id));
-
-  /// The replicas have caught up with everything.
-  void catchUpReplicas() {
-    _replicaLag.clear();
-    _replicaOnly.clear();
-  }
-
-  /// [events] are what the replicas still hold of something the writer has
-  /// replaced or deleted: only reads that don't ask for strong consistency
-  /// see them.
-  void staleOnReplicas(Iterable<NostrEvent> events) {
-    for (final event in events) {
-      _replicaOnly.add(event.id);
-      if (!stored.contains(event)) stored.add(event);
-    }
-  }
-
   /// Withholds OK for accepted events until the completer completes.
   Completer<void> holdOk() => _okHold = Completer<void>();
 
@@ -220,10 +195,7 @@ class FakeRelay {
   /// Holds new REQs until the completer completes, as a relay's access checks
   /// would: they read stored events, start live fan-out and reach EOSE only
   /// once admitted. Events committed meanwhile reach them only through replay.
-  Completer<void> holdReq({bool Function(Map<String, dynamic> filter)? match}) {
-    _reqHoldMatch = match;
-    return _reqHold = Completer<void>();
-  }
+  Completer<void> holdReq() => _reqHold = Completer<void>();
 
   /// Answers the next HTTP query a filter [match] accepts from the relay's
   /// state as of now, but delivers the answer only once the completer
@@ -315,10 +287,7 @@ class FakeRelay {
         }
 
         final hold = _reqHold;
-        final holdMatch = _reqHoldMatch;
-        hold == null || (holdMatch != null && !filters.any(holdMatch))
-            ? admit()
-            : hold.future.then((_) => admit());
+        hold == null ? admit() : hold.future.then((_) => admit());
       case 'CLOSE':
         closes.add(message[1] as String);
         socket._live.remove(message[1]);
@@ -382,18 +351,8 @@ class FakeRelay {
       final limit = filter['limit'] as int?;
       // Buzz offset pagination: `page` N (from 1) skips N-1 pages of `limit`.
       final page = filter['page'] as int?;
-      final strong = filter['consistency'] == 'strong';
-      final matches =
-          stored
-              .where(
-                (e) =>
-                    _matches(filter, e) &&
-                    (strong
-                        ? !_replicaOnly.contains(e.id)
-                        : !_replicaLag.contains(e.id)),
-              )
-              .toList()
-            ..sort(_newestFirst);
+      final matches = stored.where((e) => _matches(filter, e)).toList()
+        ..sort(_newestFirst);
       final skipped = page == null || limit == null
           ? matches
           : matches.skip((page - 1) * limit);
@@ -447,13 +406,7 @@ class FakeRelay {
     for (final MapEntry(:key, :value) in filter.entries) {
       if (!key.startsWith('#')) continue;
       final name = key.substring(1);
-      // The live-mentions opt-in (NIP-LM) is removed before matching:
-      // events don't carry it.
-      final wanted = [
-        for (final value in (value as List).cast<String>())
-          if (!(name == 't' && value == 'buzz:mentions')) value,
-      ];
-      if (wanted.isEmpty) continue;
+      final wanted = (value as List).cast<String>();
       if (!event.tags.any(
         (tag) => tag.length > 1 && tag[0] == name && wanted.contains(tag[1]),
       )) {
@@ -593,14 +546,7 @@ class FakeRelay {
         ? _threadPage(filters.single)
         : filters.length == 1 && filters.single['resolve_thread_roots'] == true
         ? _threadRoots(filters.single)
-        : _query([
-            // Only a WebSocket REQ understands the live-mentions marker
-            // (NIP-LM); over HTTP it is an ordinary `#t` that matches nothing.
-            for (final filter in filters)
-              if (!((filter['#t'] as List?)?.contains('buzz:mentions') ??
-                  false))
-                filter,
-          ]);
+        : _query(filters);
     if (events == null) return http.Response('unanswerable', 501);
     final response = http.Response(
       jsonEncode([for (final e in events) e.toJson()]),
@@ -819,8 +765,7 @@ const _filterKeys = {
   'limit',
   'before_id',
   'page',
-  // `strong` reads the writer pool; the fake has one store, and only events
-  // marked with [lagReplicas] are hidden from reads that don't ask for it.
+  // `strong` reads the writer pool; the fake has one store, so it is ignored.
   'consistency',
 };
 const _windowKeys = {

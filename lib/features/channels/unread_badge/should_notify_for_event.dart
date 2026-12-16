@@ -24,12 +24,7 @@ bool shouldNotifyForEvent(
     }
   }
 
-  if (tagsAddress(
-    event.tags,
-    myPubkey,
-    groups: groups,
-    createdAt: event.createdAt,
-  )) {
+  if (tagsAddress(event.tags, myPubkey, groups: groups)) {
     return true;
   }
 

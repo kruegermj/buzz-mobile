@@ -75,8 +75,7 @@ extension _ChannelListChanges on ChannelsNotifier {
               if (event.kind == EventKind.memberAddedNotification) {
                 _recheckRefusedChannel(event.channelId);
               }
-              // A group notice makes the next group read authoritative and
-              // reads the viewer's join times again.
+              // A group notice makes the next group read authoritative.
               if (identical(sub, _groupNotices)) _groups.noticed = true;
             },
             onClosed: (message) {

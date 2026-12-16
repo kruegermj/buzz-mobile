@@ -76,12 +76,7 @@ Map<String, int> readingMarks({
       isReply: message.parentId != null || _isBroadcast(message),
       highPriority:
           self == null ||
-          isHighPriorityEvent(
-            message.tags,
-            self,
-            groups: mentionGroups,
-            createdAt: message.createdAt,
-          ),
+          isHighPriorityEvent(message.tags, self, groups: mentionGroups),
     );
     final readAt = maxReadAt([
       markerOf(contextId),

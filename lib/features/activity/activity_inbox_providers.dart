@@ -23,14 +23,7 @@ final observedActivityItemsProvider = Provider<List<FeedItem>>((ref) {
         channelId: event.channelId,
         channelName: '',
         tags: event.tags,
-        category:
-            myPk != null &&
-                tagsAddress(
-                  event.tags,
-                  myPk,
-                  groups: groups,
-                  createdAt: event.createdAt,
-                )
+        category: myPk != null && tagsAddress(event.tags, myPk, groups: groups)
             ? 'mention'
             : 'activity',
       ),

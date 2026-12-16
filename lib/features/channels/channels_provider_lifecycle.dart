@@ -443,7 +443,7 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     for (final sub in [_listNotices, _groupNotices]) {
       if (sub.reopened && sub.unsubscribe != null && !sub.interrupted) {
         _channelListChanges++;
-        if (identical(sub, _groupNotices)) _groups.timesStale = true;
+        if (identical(sub, _groupNotices)) _groups.noticed = true;
       }
       sub.reopened = false;
     }
@@ -514,7 +514,6 @@ extension _ChannelsNotifierLiveSubscriptions on ChannelsNotifier {
     _liveFence = null;
     _clearRetainedLiveChunks();
     _clearChannelListNotices();
-    _clearGroupEdits();
     _subscriptionRelayBaseUrl = null;
     _cancelListRead();
   }
