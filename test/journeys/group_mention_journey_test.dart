@@ -1734,12 +1734,9 @@ void main() {
     await app.quit();
   });
 
-  // The reads of group mentions: those that ask for posts by `g` tag.
-  int mentionReads(FakeRelay relay) => [
-    for (final query in relay.queries)
-      for (final filter in query)
-        if (filter['#g'] != null) filter,
-  ].length;
+  // The reads of group mentions: requests that ask for posts by `g` tag.
+  int mentionReads(FakeRelay relay) =>
+      relay.queries.where((q) => q.any((f) => f['#g'] != null)).length;
 
   // The channels a catch-up reads, by the history reads asking for them.
   int channelHistoryReads(FakeRelay relay) => [
@@ -2851,9 +2848,9 @@ void main() {
     await run.app.quit();
   });
 
-  // The read goes on, below the last post of each full page, until a short
-  // page comes back: 600 posts at 500 a page are two reads, not one or three.
-  testWidgets('600 posts naming a group are read in two pages, newest first', (
+  // A channel's window is asked for in one request, whatever it holds: 600
+  // posts naming a group, with the channels' other windows, are one request.
+  testWidgets('600 posts naming a group are read in one request', (
     tester,
   ) async {
     final run = await coldStartHeld(
@@ -2880,7 +2877,48 @@ void main() {
     run.release.complete();
     await run.app.settle(const Duration(seconds: 3));
     expect(run.random(), 'Needs your attention');
-    expect(mentionReads(run.app.relay) - reads, 2);
+    expect(mentionReads(run.app.relay) - reads, 1);
+    await run.app.quit();
+  });
+
+  // A busy channel's posts naming the group cannot crowd out a quiet muted
+  // channel's older one: each channel has a window of its own.
+  testWidgets('a busy channel naming a group does not crowd out a quiet '
+      'muted one', (tester) async {
+    final run = await coldStartHeld(
+      tester,
+      muted: true,
+      seed: (app, avery) {
+        final at = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        return [
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: '@eng standup moved',
+            createdAt: at + 5,
+            author: avery,
+            tags: [
+              ['h', _random],
+              ['g', _eng],
+            ],
+          ),
+          for (var i = 0; i < 1100; i++)
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: '@eng busy $i',
+              createdAt: at + 10 + i,
+              author: avery,
+              tags: [
+                ['h', _general],
+                ['g', _eng],
+              ],
+            ),
+        ];
+      },
+    );
+    expect(run.random(), isNull);
+    run.release.complete();
+    await run.app.settle(const Duration(seconds: 3));
+    expect(run.random(), 'Needs your attention');
     await run.app.quit();
   });
 
@@ -2903,7 +2941,14 @@ void main() {
         ),
       ],
     );
+    // The request fails, and so does each channel's fallback read.
     run.app.relay.failQuery((filter) => filter['#g'] != null);
+    for (var i = 0; i < 2; i++) {
+      run.app.relay.refuseReq(
+        (filter) => filter['#g'] != null,
+        'error: unavailable',
+      );
+    }
     run.release.complete();
     await run.app.settle(const Duration(seconds: 2));
     expect(run.random(), isNull);

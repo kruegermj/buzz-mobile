@@ -198,11 +198,12 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// threads, mutes and read marks decide what counts. A post was judged
   /// with the groups known when it arrived: one that only a group made a
   /// mention was dropped, in a muted channel or an unfollowed thread, and no
-  /// later group can bring it back but this read. Ordinary traffic carries no
-  /// `g` tag, so it cannot fill a page. Pages run newest first, from the
-  /// oldest read mark among [channels], each below the last post of the page
-  /// before; only the posts recorded are kept. Returns whether every page was
-  /// read; false when one failed, or the read was retired by a newer refresh.
+  /// later group can bring it back but this read. Each channel is asked for
+  /// exactly the window the catch-up judges (everything after its read mark,
+  /// newest [_unreadCatchUpLimit]), by the `g` tag, so ordinary traffic cannot
+  /// crowd a quiet channel out; the filters go out batched as the catch-up's
+  /// do. Returns whether the whole read was answered: false when a request
+  /// failed, or the read was retired by a newer refresh.
   Future<bool> _readGroupMentions(
     Set<String> groupIds,
     List<Channel> channels,
@@ -218,79 +219,56 @@ extension _ChannelGroupReads on ChannelsNotifier {
             .read(readStateProvider)
             .effectiveTimestamp(channel.id, now: now),
     };
-    final since = readAt.values
-        .map((at) => (at ?? -1) + 1)
-        .reduce(min)
-        .clamp(0, now);
-    final session = _lifecycleRef.read(relaySessionProvider.notifier);
+    final gained = groupIds.toList()..sort();
+    final filters = [
+      for (var g = 0; g < gained.length; g += kMaxExplicitChannelValues)
+        for (final channel in channels)
+          NostrFilter(
+            kinds: EventKind.channelMessageEventKinds,
+            tags: {
+              '#g': gained.sublist(
+                g,
+                min(g + kMaxExplicitChannelValues, gained.length),
+              ),
+              '#h': [channel.id],
+            },
+            since: (readAt[channel.id] ?? -1) + 1,
+            limit: _unreadCatchUpLimit,
+          ),
+    ];
+    final failed = <String>{};
+    final List<NostrEvent>? events;
+    try {
+      events = await _fetchChannelHistoryBatch(
+        _lifecycleRef.read(relaySessionProvider.notifier),
+        filters,
+        operation: 'group mentions',
+        failedChannelIds: failed,
+      );
+    } catch (error) {
+      debugPrint('[ChannelsNotifier] group mentions failed: $error');
+      return false;
+    }
+    if (!fence.isCurrent || !_lifecycleRef.mounted) return false;
+    if (events == null || failed.isNotEmpty) return false;
     final mutedChannelIds = _mutedChannelIds();
     final follows = _lifecycleRef.read(threadFollowsProvider);
     final recordedAt = <String, int>{};
-    final ids = byId.keys.toList()..sort();
-    final gained = groupIds.toList()..sort();
-    for (var h = 0; h < ids.length; h += kMaxExplicitChannelValues) {
-      for (var g = 0; g < gained.length; g += kMaxExplicitChannelValues) {
-        int? until;
-        String? beforeId;
-        for (var page = 0; page < _maxChannelDirectoryPages; page++) {
-          if (!fence.isCurrent) return false;
-          final List<NostrEvent> events;
-          try {
-            events = await session.queryRelay([
-              NostrFilter(
-                kinds: EventKind.channelMessageEventKinds,
-                tags: {
-                  '#g': gained.sublist(
-                    g,
-                    min(g + kMaxExplicitChannelValues, gained.length),
-                  ),
-                  '#h': ids.sublist(
-                    h,
-                    min(h + kMaxExplicitChannelValues, ids.length),
-                  ),
-                },
-                since: since,
-                until: until,
-                limit: _channelDirectoryPageSize,
-                extensions: {'before_id': ?beforeId},
-              ),
-            ]);
-          } catch (error) {
-            debugPrint('[ChannelsNotifier] group mentions failed: $error');
-            return false;
-          }
-          if (!fence.isCurrent || !_lifecycleRef.mounted) return false;
-          for (final event in events) {
-            final channel = byId[event.channelId];
-            if (channel == null) continue;
-            if (_judgeHistoryEvent(
-              event,
-              channel,
-              myPk,
-              readAt[channel.id],
-              mutedChannelIds,
-              follows,
-            )) {
-              recordedAt[channel.id] = max(
-                recordedAt[channel.id] ?? 0,
-                event.createdAt,
-              );
-            }
-          }
-          if (events.length < _channelDirectoryPageSize) break;
-          // The cursor must move on, or the same page would come back.
-          final last = events.last;
-          if (until != null &&
-              (last.createdAt > until ||
-                  (last.createdAt == until &&
-                      beforeId != null &&
-                      last.id.compareTo(beforeId) <= 0))) {
-            break;
-          }
-          until = last.createdAt;
-          beforeId = last.id;
-          if (page == _maxChannelDirectoryPages - 1) return false;
-        }
+    for (final event in events) {
+      final channel = byId[event.channelId];
+      if (channel == null) continue;
+      if (_judgeHistoryEvent(
+        event,
+        channel,
+        myPk,
+        readAt[channel.id],
+        mutedChannelIds,
+        follows,
+      )) {
+        recordedAt[channel.id] = max(
+          recordedAt[channel.id] ?? 0,
+          event.createdAt,
+        );
       }
     }
     if (recordedAt.isNotEmpty) _publishUnreadCatchUp(recordedAt);

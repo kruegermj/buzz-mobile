@@ -173,8 +173,10 @@ void main() {
               has(f, 'authors', relayKeys.public),
         )
         .length;
-    // The read of the posts that name a group the phone has just gained.
-    int mentionReads() => queries().where((f) => f['#g'] != null).length;
+    // The requests for the posts that name a group the phone has just gained.
+    int mentionReads() => app.relay.queries
+        .where((query) => query.any((f) => f['#g'] != null))
+        .length;
     int strongReads() =>
         queries().where((f) => f['consistency'] == 'strong').length;
     // A roster read is a page and the empty page after it: two queries.
@@ -230,7 +232,8 @@ void main() {
       notices++;
       await app.settle(const Duration(seconds: 12));
     }
-    // One read of mentions for each of the five joins, none for a leave.
+    // One request for the mentions of each of the five joins, none for a
+    // leave: every channel's window goes in the same request.
     expect(mentionReads(), joined.length);
     expect(listReads(), atStart.list);
     expect(groupRosterReads(), atStart.rosters + notices * read);
