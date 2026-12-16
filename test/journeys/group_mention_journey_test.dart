@@ -4127,6 +4127,9 @@ void main() {
     );
   }
 
+  // A notice made now, as the relay makes one: the notices are asked for from
+  // when their subscription opened, and a test that took long to set up (513
+  // channels) would otherwise stamp it before that, and never hear it.
   NostrEvent groupNotice(
     FakeRelay relay,
     nostr.Keys relayKeys,
@@ -4135,7 +4138,7 @@ void main() {
     int at,
   ) => relay.sign(
     kind: kind,
-    createdAt: at,
+    createdAt: max(at, DateTime.now().millisecondsSinceEpoch ~/ 1000),
     author: relayKeys,
     tags: [
       ['p', relay.pubkey],
@@ -4195,7 +4198,13 @@ void main() {
         run.at + 11,
       ),
     );
-    await app.settle(const Duration(seconds: 3));
+    // The leave is installed before the first wave is let go (the held
+    // requests wait eight seconds for their answer).
+    for (var n = 0; n < 60; n++) {
+      if (!run.container.read(channelGroupsProvider).containsKey(_eng)) break;
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    expect(run.container.read(channelGroupsProvider), isNot(contains(_eng)));
     for (final request in held) {
       request.complete();
     }
