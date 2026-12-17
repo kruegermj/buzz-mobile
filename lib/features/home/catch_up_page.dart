@@ -543,7 +543,17 @@ class CatchUpPage extends HookConsumerWidget {
                                     style: heading,
                                   )
                                 : caughtUp
-                                ? Text(headline, style: heading)
+                                ? Text(
+                                    headline,
+                                    style: heading,
+                                    // The intro is clipped with no bottom
+                                    // padding here, and `height: 1` would
+                                    // cut the last line's descenders.
+                                    textHeightBehavior:
+                                        const TextHeightBehavior(
+                                          applyHeightToLastDescent: false,
+                                        ),
+                                  )
                                 : countInTabs || feedPending || total == null
                                 ? const SizedBox.shrink()
                                 : Wrap(
