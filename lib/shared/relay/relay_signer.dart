@@ -38,8 +38,8 @@ bool isRelayMemberList(NostrEvent event, String relay) =>
 /// Runs member-list signature checks off the UI isolate. Tests run them in
 /// place, since fake time never delivers another isolate's result.
 @visibleForTesting
-Future<Set<String>> Function(Set<String> Function() checks)
-debugRunMemberListChecks = (checks) => Isolate.run(checks);
+Future<Set<int>> Function(Set<int> Function() checks) debugRunMemberListChecks =
+    (checks) => Isolate.run(checks);
 
 /// The member lists among [events] that [relay] really signed: the right kind
 /// and author, and a valid event id and Schnorr signature. A list that only
@@ -54,19 +54,21 @@ Future<List<NostrEvent>> relayMemberLists(
       if (isRelayMemberList(event, relay)) event,
   ];
   if (candidates.isEmpty) return const [];
-  final authentic = await _authenticIds(candidates);
+  // By position, not id: a tampered copy can carry a genuine list's id, and
+  // only the object that verified may count.
+  final authentic = await _authenticIndices(candidates);
   return [
-    for (final event in candidates)
-      if (authentic.contains(event.id)) event,
+    for (var i = 0; i < candidates.length; i++)
+      if (authentic.contains(i)) candidates[i],
   ];
 }
 
 // Its own function, so the isolate's closure captures only [events].
-Future<Set<String>> _authenticIds(List<NostrEvent> events) =>
+Future<Set<int>> _authenticIndices(List<NostrEvent> events) =>
     debugRunMemberListChecks(
       () => {
-        for (final event in events)
-          if (_isAuthentic(event)) event.id,
+        for (var i = 0; i < events.length; i++)
+          if (_isAuthentic(events[i])) i,
       },
     );
 

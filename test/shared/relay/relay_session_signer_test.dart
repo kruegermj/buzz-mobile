@@ -155,6 +155,43 @@ void main() {
       },
     );
 
+    test(
+      'a document read begun before a reconnect neither publishes nor returns '
+      'its key',
+      () async {
+        final relay = FakeRelay();
+        final container = ProviderContainer(overrides: relay.overrides);
+        addTearDown(container.dispose);
+        final connected = Completer<void>();
+        container.listen(relaySessionProvider, (_, state) {
+          if (state.status == SessionStatus.connected &&
+              !connected.isCompleted) {
+            connected.complete();
+          }
+        }, fireImmediately: true);
+        await connected.future;
+        final session = container.read(relaySessionProvider.notifier);
+
+        // The first read's reply is held, still naming the old key.
+        final old = relay.relayKeys.public;
+        final release = Completer<void>();
+        relay.infoHold = release.future;
+        final stale = session.relaySigner();
+        await Future<void>.delayed(Duration.zero);
+        expect(relay.infoRequests, 1);
+
+        // The relay rotates its key and the socket reconnects.
+        relay.infoSelf = rotated;
+        await session.reconnect();
+        release.complete();
+
+        await expectLater(stale, throwsA(isA<RelaySignerSuperseded>()));
+        expect(container.read(relaySignerKeyProvider), isNot(old));
+        expect(await session.relaySigner(), rotated);
+        expect(container.read(relaySignerKeyProvider), rotated);
+      },
+    );
+
     test('a reconnect asks the relay for its document again', () async {
       final relay = FakeRelay();
       final container = ProviderContainer(overrides: relay.overrides);

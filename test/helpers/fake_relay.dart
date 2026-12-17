@@ -65,6 +65,11 @@ class FakeRelay {
   /// How many NIP-11 documents (GET `/`) clients asked this relay for.
   int infoRequests = 0;
 
+  /// Holds the NIP-11 document reply for the request it is set for, and
+  /// overrides the `self` it names, to model a slow reply and a rotated key.
+  Future<void>? infoHold;
+  String? infoSelf;
+
   /// The subscription ids clients closed, in order.
   final closes = <String>[];
   final unanswerable = <String>[];
@@ -429,10 +434,17 @@ class FakeRelay {
     const community = 'abcdabcd-eeee-abcd-abcd-abcdefabcdef';
     if (request.method == 'GET' && request.url.path == '/') {
       infoRequests++;
+      // Captured now: a reply held across a key rotation names the old key.
+      final self = infoSelf ?? relayKeys.public;
+      final hold = infoHold;
+      if (hold != null) {
+        infoHold = null;
+        await hold;
+      }
       return http.Response(
         jsonEncode({
           // NIP-11 `self`: the key this relay signs member lists with.
-          'self': relayKeys.public,
+          'self': self,
           'read_state_snapshot': {'version': 1, 'community_id': community},
         }),
         200,

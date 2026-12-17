@@ -99,6 +99,26 @@ void main() {
       expect(await relayMemberLists([edited], relay), isEmpty);
     });
 
+    test('a tampered copy sharing a genuine list\'s id is dropped, placed '
+        'first', () async {
+      final signed = list();
+      final copy = NostrEvent(
+        id: signed.id,
+        pubkey: signed.pubkey,
+        createdAt: signed.createdAt,
+        kind: signed.kind,
+        tags: [
+          ...signed.tags,
+          ['p', 'c' * 64, '', 'admin'],
+        ],
+        content: signed.content,
+        sig: signed.sig,
+      );
+      final kept = await relayMemberLists([copy, signed], relay);
+      expect(kept, hasLength(1));
+      expect(identical(kept.single, signed), isTrue);
+    });
+
     test('drops a validly signed list from any other key, or kind', () async {
       expect(
         await relayMemberLists([

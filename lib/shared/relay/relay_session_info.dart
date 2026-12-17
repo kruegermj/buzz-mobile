@@ -12,7 +12,12 @@ class _RelayInfo {
   ({int generation, Object run})? retry;
   Timer? retryTimer;
 
+  /// Changes on every reset (a reconnect or the end of a context), so a
+  /// document read begun before one can't publish or return its key after.
+  int epoch = 0;
+
   void reset() {
+    epoch++;
     fetch = null;
     retry = null;
     retryTimer?.cancel();
@@ -36,7 +41,7 @@ extension on RelaySessionNotifier {
   /// failure is not kept: the next ask fetches again. Everyone waiting shares
   /// one request, bounded by the first asker's [timeout].
   Future<Map<String, dynamic>> _relayDocument({required Duration timeout}) {
-    final generation = _contextGeneration;
+    final generation = _relayInfo.epoch;
     final config = _snapshotConfig;
     final held = _relayInfo.fetch;
     if (held != null &&
@@ -44,7 +49,12 @@ extension on RelaySessionNotifier {
         held.baseUrl == config.baseUrl) {
       return held.document;
     }
-    final document = _fetchRelayDocument(config, generation, timeout);
+    final document = _fetchRelayDocument(
+      config,
+      generation,
+      _contextGeneration,
+      timeout,
+    );
     final entry = (
       generation: generation,
       baseUrl: config.baseUrl,
@@ -54,7 +64,7 @@ extension on RelaySessionNotifier {
     document.then(
       (info) {
         final key = _relaySignerOf(info);
-        if (key != null && !_disposed && generation == _contextGeneration) {
+        if (key != null && !_disposed && generation == _relayInfo.epoch) {
           _publishRelaySigner(key);
         }
       },
@@ -68,12 +78,14 @@ extension on RelaySessionNotifier {
   Future<Map<String, dynamic>> _fetchRelayDocument(
     RelayConfig config,
     int generation,
+    int contextGeneration,
     Duration timeout,
   ) async {
     void checkContext() {
       if (_disposed ||
           _ageRestricted ||
-          generation != _contextGeneration ||
+          generation != _relayInfo.epoch ||
+          contextGeneration != _contextGeneration ||
           _snapshotConfig.baseUrl != config.baseUrl) {
         throw StateError('Relay information belongs to a retired session');
       }
@@ -87,7 +99,7 @@ extension on RelaySessionNotifier {
       _relayInfoMaxBytes,
       timeout: timeout,
       config: config,
-      generation: generation,
+      generation: contextGeneration,
       checkContext: checkContext,
     );
     final info = jsonDecode(
@@ -146,10 +158,12 @@ extension on RelaySessionNotifier {
   /// community switch or rebuild) while waiting.
   Future<String> _relaySigner({Duration? timeout}) async {
     final wait = timeout ?? _relayInfoDefaultTimeout;
-    final generation = _contextGeneration;
+    // The document's epoch: a reconnect or a new context changes it, so a key
+    // from a read begun before either is never returned.
+    final generation = _relayInfo.epoch;
     try {
       final info = await _relayDocument(timeout: wait).timeout(wait);
-      if (generation != _contextGeneration) throw const RelaySignerSuperseded();
+      if (generation != _relayInfo.epoch) throw const RelaySignerSuperseded();
       final key = _relaySignerOf(info);
       if (key != null) return key;
       // A reply without a key is not kept either: the relay may only be
@@ -158,7 +172,7 @@ extension on RelaySessionNotifier {
     } on RelaySignerSuperseded {
       rethrow;
     } catch (error) {
-      if (generation != _contextGeneration) throw const RelaySignerSuperseded();
+      if (generation != _relayInfo.epoch) throw const RelaySignerSuperseded();
       _retryRelayDocument(generation);
       throw RelaySignerUnavailable(cause: error);
     }
@@ -183,7 +197,7 @@ extension on RelaySessionNotifier {
     _relayInfo.retry = (generation: generation, run: run);
     bool current() =>
         !_disposed &&
-        generation == _contextGeneration &&
+        generation == _relayInfo.epoch &&
         identical(_relayInfo.retry?.run, run);
     var attempt = 0;
     void schedule() {
