@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:math' show max, min;
 
 import 'package:buzz/app.dart';
+import 'package:clock/clock.dart' as fake_time;
 import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
@@ -346,7 +347,10 @@ void main() {
     await app.settle(_listReads);
     expect(app.badges['general'], 'Needs your attention');
 
-    // A group mention in a channel the phone isn't in reaches Activity.
+    // A group mention in a channel the phone isn't in reaches Activity. The
+    // journey's own clock is behind the time its pumps have passed: a message
+    // is as new as the live subscriptions' replay, which starts from that.
+    clock = max(clock, fake_time.clock.now().millisecondsSinceEpoch ~/ 1000);
     app.relay.deliver(
       app.relay.sign(
         kind: EventKind.streamMessage,
@@ -5157,6 +5161,8 @@ void main() {
     List<(String, String)> groups = const [(_eng, 'eng'), (_design, 'design')],
     int maxGroups = 32,
     bool mentionable = true,
+    void Function(AppJourney app, nostr.Keys relayKeys, nostr.Keys avery)?
+    alsoBeforeLaunch,
   }) async {
     final relayKeys = nostr.Keys.generate();
     final avery = nostr.Keys.generate();
@@ -5181,6 +5187,7 @@ void main() {
       ],
       beforeLaunch: (app) {
         beforeLaunch?.call(app);
+        alsoBeforeLaunch?.call(app, relayKeys, avery);
         for (final (id, name) in groups) {
           app.relay.seed([
             app.relay.sign(
@@ -5505,6 +5512,161 @@ void main() {
     );
     expect(run.container.read(activityProvider).value!.complete, isTrue);
     expect(shows(), isFalse);
+    await app.quit();
+  });
+
+  // A rebuilt feed reads the groups' mentions again, and a full window of
+  // posts that do not all count sends it paging, slowly. The live
+  // subscriptions open when the history read ends; what arrives while it runs
+  // must come from their replay, which starts where the read did.
+  testWidgets('a direct mention that arrives while the history read of a '
+      'rebuilt feed is paging is not missed', (tester) async {
+    // One group to a REQ: the second group's REQ opens after the first's.
+    final run = await startFollowingGroups(
+      tester,
+      groups: const [(_eng, 'eng')],
+      maxGroups: 1,
+      alsoBeforeLaunch: (app, relayKeys, avery) {
+        final now = fake_time.clock.now().millisecondsSinceEpoch ~/ 1000;
+        // A second group, joined after its posts below were made.
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: now - 1000,
+            tags: [
+              ['d', _design],
+              ['name', 'design'],
+              ['t', 'group'],
+              ['t', 'mentionable'],
+              ['handle', 'design'],
+              ['mentionable'],
+            ],
+          ),
+          app.relay.sign(
+            kind: EventKind.memberAddedNotification,
+            createdAt: now - 100,
+            author: relayKeys,
+            tags: [
+              ['p', app.relay.pubkey],
+              ['h', _design],
+              ['t', 'group'],
+            ],
+          ),
+          // Forty-nine posts that count, and one from before the join of
+          // design: a full window of fifty, of which forty-nine count.
+          for (var i = 0; i < 49; i++)
+            app.relay.sign(
+              kind: EventKind.streamMessage,
+              content: 'eng post $i',
+              createdAt: now - 400 + i,
+              author: avery,
+              tags: [
+                ['h', _launch],
+                ['g', _eng],
+              ],
+            ),
+          app.relay.sign(
+            kind: EventKind.streamMessage,
+            content: 'early design post',
+            createdAt: now - 300,
+            author: avery,
+            tags: [
+              ['h', _launch],
+              ['g', _design],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _design, [
+          app.relay.pubkey,
+          avery.public,
+        ], at: now - 100);
+      },
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    bool pagesGroups(Map<String, dynamic> filter) =>
+        filter['#g'] != null &&
+        filter['until'] != null &&
+        (filter['#t'] as List?)?.contains('buzz:mentions') != true;
+    final reqsBefore = app.relay.reqs.length;
+    final paging = app.relay.delayQuery(pagesGroups);
+    // The relay is slow to admit the first group's REQ of the rebuilt feed,
+    // so the second's opens well after the read began.
+    final slowFirst = app.relay.holdReq(
+      (filter) =>
+          (filter['#t'] as List?)?.contains('buzz:mentions') == true &&
+          (filter['#g'] as List?)?.contains(_eng) == true,
+    );
+    // A new direct message changes the DM list, and the feed is read again.
+    final members = [
+      ['p', app.relay.pubkey],
+      ['p', run.avery.public],
+    ];
+    app.relay.seed([
+      app.relay.sign(
+        kind: 39000,
+        tags: [
+          ['d', _dmChat],
+          ['t', 'dm'],
+          ['name', 'Private chat'],
+          ['private'],
+          ...members,
+        ],
+      ),
+      app.relay.sign(
+        kind: 39002,
+        tags: [
+          ['d', _dmChat],
+          ...members,
+        ],
+      ),
+    ]);
+    await run.container.read(channelsProvider.notifier).refresh();
+    await app.settle(const Duration(seconds: 1));
+    // While the paging read is out, a teammate mentions the phone.
+    final ping = app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: 'ping during the read',
+      createdAt: fake_time.clock.now().millisecondsSinceEpoch ~/ 1000,
+      author: run.avery,
+      tags: [
+        ['h', _launch],
+        ['p', app.relay.pubkey],
+      ],
+    );
+    app.relay.deliver(ping);
+    final designPing = app.relay.sign(
+      kind: EventKind.streamMessage,
+      content: '@design ping during the read',
+      createdAt: fake_time.clock.now().millisecondsSinceEpoch ~/ 1000,
+      author: run.avery,
+      tags: [
+        ['h', _launch],
+        ['g', _design],
+      ],
+    );
+    app.relay.deliver(designPing);
+    // The read has been paging for longer than the replay window by now.
+    await app.settle(const Duration(seconds: 6));
+    paging.complete();
+    slowFirst.complete();
+    await app.settle(const Duration(seconds: 3));
+    final shown = {
+      for (final item in run.container.read(activityProvider).value!.mentions)
+        item.id,
+    };
+    expect(shown, contains(ping.id));
+    expect(shown, contains(designPing.id), reason: 'the second group REQ');
+    // Every group REQ of the rebuilt feed replays from before its read began,
+    // the second one too, which opened after the first was admitted.
+    final replays = [
+      for (final req in app.relay.reqs.skip(reqsBefore))
+        for (final filter in req.skip(2).whereType<Map>())
+          if (markedReq(filter) && filter['#g'] != null) filter['since'] as int,
+    ];
+    expect(replays, hasLength(2));
+    expect(replays, everyElement(lessThanOrEqualTo(designPing.createdAt)));
     await app.quit();
   });
 
