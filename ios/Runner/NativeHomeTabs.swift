@@ -49,6 +49,7 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
 
   private func update(_ arguments: Any?) {
     guard let values = arguments as? [String: Any] else { return }
+    host.tabs.overrideUserInterfaceStyle = interfaceStyle(values)
     applyTabColors(values, to: host.tabs.tabBar, images: tabImages)
     let name = values["selected"] as? String
     if let name, let index = names.firstIndex(of: name), host.tabs.selectedIndex != index {
@@ -63,6 +64,11 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
 
   func view() -> UIView { host }
   deinit { channel.setMethodCallHandler(nil) }
+}
+
+/// Matches the bar's glass to Flutter's theme, which can differ from the system's.
+private func interfaceStyle(_ values: [String: Any]) -> UIUserInterfaceStyle {
+  values["dark"] as? Bool == true ? .dark : .light
 }
 
 /// Colors the bar from Flutter's theme, which can differ from the system's.
@@ -210,6 +216,7 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
 
   private func update(_ arguments: Any?) {
     guard let values = arguments as? [String: Any] else { return }
+    host.bar.overrideUserInterfaceStyle = interfaceStyle(values)
     applyTabColors(values, to: host.bar, images: tabImages)
     if let name = values["selected"] as? String, let index = names.firstIndex(of: name) {
       if index != host.bar.selectedItem?.tag { host.bar.selectedItem = host.bar.items?[index] }

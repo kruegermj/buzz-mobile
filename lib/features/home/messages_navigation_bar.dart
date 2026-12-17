@@ -322,8 +322,10 @@ class _IosHomeTabs extends HookWidget {
     final active = navigationPrimaryForeground(context).toARGB32();
     final inactive = navigationSecondaryForeground(context).toARGB32();
     final dot = context.colors.primary.toARGB32();
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final appearance = {
       'selected': selected.name,
+      'dark': dark,
       'vertical': vertical,
       'search': showSearch,
       'active': active,
@@ -368,7 +370,16 @@ class _IosHomeTabs extends HookWidget {
         bridge.value?.invokeMethod<void>('update', appearance);
         return null;
       },
-      [bridge.value, selected, active, inactive, dot, activityUnread, dotScale],
+      [
+        bridge.value,
+        selected,
+        active,
+        inactive,
+        dot,
+        dark,
+        activityUnread,
+        dotScale,
+      ],
     );
     return UiKitView(
       key: ValueKey(showSearch),
