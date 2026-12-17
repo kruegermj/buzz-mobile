@@ -7,8 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:nostr/nostr.dart' as nostr;
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
+import '../../helpers/relay_roster.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -21,7 +20,6 @@ void main() {
         retry: (_, _) => null,
         overrides: [
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           myPubkeyProvider.overrideWithValue(keys.public),
         ],
       );
@@ -77,9 +75,7 @@ void main() {
       final keys = nostr.Keys.generate();
       final session = _SoloSession('another-owner')..exists = true;
       var valid = true;
-      final container = ProviderContainer(
-        overrides: [relaySignerProvider.overrideWith((ref) async => _relayKey)],
-      );
+      final container = ProviderContainer();
       addTearDown(container.dispose);
       final actions = container.read(
         Provider(
@@ -109,7 +105,7 @@ void main() {
   );
 }
 
-class _SoloSession extends RelaySessionNotifier {
+class _SoloSession extends RelaySessionNotifier with TestRelaySigner {
   _SoloSession(this.owner);
   final String owner;
   bool exists = false;
@@ -179,18 +175,7 @@ class _SoloSession extends RelaySessionNotifier {
         content: '',
         sig: '',
       ),
-      NostrEvent(
-        id: 'roster',
-        pubkey: _relayKey,
-        createdAt: 1,
-        kind: 39002,
-        tags: [
-          ['d', 'solo-id'],
-          ['p', owner, '', 'owner'],
-        ],
-        content: '',
-        sig: '',
-      ),
+      relayMemberList('solo-id', [(pubkey: owner, role: 'owner')]),
     ].where((e) => e.kind == kind).toList();
   }
 }

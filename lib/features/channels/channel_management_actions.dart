@@ -170,14 +170,21 @@ class ChannelActions {
           .firstOrNull;
     }
 
-    final relay = await readRelaySigner(_ref);
     _ensureCommunityValid();
+    // Neither read waits for the other: the relay's key, learned once per
+    // session context, is only needed to name the roster's author.
     final metadataRequest = latest(39000);
-    final rosterRequest = latest(39002, author: relay);
+    final rosterRequest = () async {
+      final relay = await _session.relaySigner();
+      return (relay: relay, event: await latest(39002, author: relay));
+    }();
     // Future.wait rethrows the first failure unchanged.
     await Future.wait(eagerError: true, [metadataRequest, rosterRequest]);
     final metadata = await metadataRequest;
-    final roster = await rosterRequest;
+    final (:relay, event: candidate) = await rosterRequest;
+    final roster = candidate == null
+        ? null
+        : (await relayMemberLists([candidate], relay)).firstOrNull;
     _ensureCommunityValid();
     if (metadata == null || roster == null) return null;
     final members = membersFromEvent(roster);
@@ -540,7 +547,7 @@ class ChannelActions {
     }
     final String relay;
     try {
-      relay = await readRelaySigner(_ref);
+      relay = await _session.relaySigner();
     } catch (error) {
       debugPrint('Join confirmation needs the relay key: $error');
       throw const ChannelJoinUnconfirmed();
@@ -567,11 +574,10 @@ class ChannelActions {
         debugPrint('Join confirmation read failed: $error');
         throw const ChannelJoinUnconfirmed();
       }
-      confirmed = rosters.any(
-        (event) =>
-            isRelayMemberList(event, relay) &&
-            event.getTagValue('d') == channelId,
-      );
+      confirmed = (await relayMemberLists(
+        rosters,
+        relay,
+      )).any((event) => event.getTagValue('d') == channelId);
       if (confirmed) break;
     }
     if (!confirmed) throw const ChannelJoinUnconfirmed();

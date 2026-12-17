@@ -62,6 +62,9 @@ class FakeRelay {
   final queries = <List<Map<String, dynamic>>>[];
   final sockets = <FakeRelaySocket>[];
 
+  /// How many NIP-11 documents (GET `/`) clients asked this relay for.
+  int infoRequests = 0;
+
   /// The subscription ids clients closed, in order.
   final closes = <String>[];
   final unanswerable = <String>[];
@@ -107,7 +110,6 @@ class FakeRelay {
     relaySessionProvider.overrideWith(() => session),
     relayConfigProvider.overrideWith(() => _FixedRelayConfig(keys.nsec)),
     authProvider.overrideWith(_SignedInAuth.new),
-    relaySignerProvider.overrideWith((ref) async => relayKeys.public),
   ];
 
   /// Answers the next REQ with a filter [match] accepts with CLOSED [message]
@@ -426,8 +428,11 @@ class FakeRelay {
   Future<http.Response> _handleHttp(http.Request request) async {
     const community = 'abcdabcd-eeee-abcd-abcd-abcdefabcdef';
     if (request.method == 'GET' && request.url.path == '/') {
+      infoRequests++;
       return http.Response(
         jsonEncode({
+          // NIP-11 `self`: the key this relay signs member lists with.
+          'self': relayKeys.public,
           'read_state_snapshot': {'version': 1, 'community_id': community},
         }),
         200,

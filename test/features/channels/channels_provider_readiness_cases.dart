@@ -157,7 +157,6 @@ void _unreadReadinessCases() {
       final container = ProviderContainer(
         retry: (_, _) => null,
         overrides: [
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           appLifecycleProvider.overrideWith(() => _FakeAppLifecycleNotifier()),
           relaySessionProvider.overrideWith(() => session),
           myPubkeyProvider.overrideWith(

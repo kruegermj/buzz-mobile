@@ -68,7 +68,7 @@ extension ChannelsNotifierJoins on ChannelsNotifier {
     }..removeAll(removedHere);
     // Without the relay's key, nothing here can tell a real list from a
     // forged one, so the read fails rather than purging on a guess.
-    final relay = await _fenced(fence, readRelaySigner(_lifecycleRef));
+    final relay = await _fenced(fence, session.relaySigner());
     Future<List<NostrEvent>> read(bool strong) async => _latestChannelEvents(
       await _fenced(
         fence,

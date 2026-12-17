@@ -711,7 +711,7 @@ class _EditRelayConfig extends RelayConfigNotifier {
   );
 }
 
-class _EditRelaySession extends RelaySessionNotifier {
+class _EditRelaySession extends RelaySessionNotifier with TestRelaySigner {
   _EditRelaySession({
     required this.profiles,
     required this.events,

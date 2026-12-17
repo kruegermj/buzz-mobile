@@ -23,6 +23,8 @@ import 'package:buzz/shared/theme/theme.dart';
 import 'package:buzz/shared/widgets/avatar_image.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../helpers/relay_roster.dart';
+
 part 'forum_reply_draft.dart';
 
 const _channelId = 'forum-channel';
@@ -183,7 +185,7 @@ Widget _buildThreadPage({
   );
 }
 
-class _CountingForumSession extends RelaySessionNotifier {
+class _CountingForumSession extends RelaySessionNotifier with TestRelaySigner {
   _CountingForumSession(this.error);
 
   Object? error;

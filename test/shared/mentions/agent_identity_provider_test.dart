@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:hooks_riverpod/misc.dart' show ProviderListenable;
@@ -9,6 +8,9 @@ import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/shared/mentions/agent_identity_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
+
 void main() {
   test('refreshes channel bot roles from live membership updates', () async {
     final relaySession = _MembershipRelaySessionNotifier([
@@ -16,10 +18,7 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -34,6 +33,9 @@ void main() {
     });
     await relaySession.subscribed;
     expect(relaySession.liveFilters.single.kinds, const [39002]);
+    // Any author's list re-reads the roster, which then keeps only the
+    // relay's own, so the subscription needs no key.
+    expect(relaySession.liveFilters.single.authors, isNull);
     expect(relaySession.liveFilters.single.tags['#d'], [_channelId]);
     expect(relaySession.liveFilters.single.tags['#h'], isNull);
 
@@ -51,10 +53,7 @@ void main() {
       _membershipEvent(role: 'bot'),
     ]);
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final members = container.listen(
@@ -88,10 +87,7 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -125,10 +121,7 @@ void main() {
       _membershipEvent(role: 'member'),
     ], subscribeError: StateError('subscription unavailable'));
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -145,53 +138,12 @@ void main() {
     expect(state.error, isA<StateError>());
   });
 
-  test('retries bot-role subscription setup after the relay key recovers', () {
-    fakeAsync((async) {
-      final relaySession = _MembershipRelaySessionNotifier([
-        _membershipEvent(role: 'member'),
-      ]);
-      var signerReads = 0;
-      final container = ProviderContainer(
-        overrides: [
-          relaySessionProvider.overrideWith(() => relaySession),
-          relaySignerProvider.overrideWith((ref) async {
-            // NIP-11 answers 503 once, then recovers.
-            if (signerReads++ == 0) throw const RelaySignerUnavailable();
-            return _relayKey;
-          }),
-        ],
-      );
-      addTearDown(container.dispose);
-      final keepAlive = container.listen(
-        channelMembershipUpdateProvider(_channelId),
-        (_, _) {},
-        fireImmediately: true,
-      );
-      addTearDown(keepAlive.close);
-
-      async.flushMicrotasks();
-      var state = container.read(channelMembershipUpdateProvider(_channelId));
-      expect(state.isReady, isFalse);
-      expect(state.error, isA<RelaySignerUnavailable>());
-
-      async.elapse(const Duration(seconds: 1));
-      async.flushMicrotasks();
-      state = container.read(channelMembershipUpdateProvider(_channelId));
-      expect(signerReads, 2);
-      expect(state.isReady, isTrue);
-      expect(state.error, isNull);
-    });
-  });
-
   test('surfaces terminal bot-role subscription closure', () async {
     final relaySession = _MembershipRelaySessionNotifier([
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -221,10 +173,7 @@ void main() {
       _membershipEvent(role: 'member'),
     ]);
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -262,10 +211,7 @@ void main() {
       _membershipEvent(role: 'bot'),
     ]);
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => relaySession),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => relaySession)],
     );
     addTearDown(container.dispose);
     final keepAlive = container.listen(
@@ -289,10 +235,7 @@ void main() {
         _membershipEvent(role: 'bot'),
       ]);
       final container = ProviderContainer(
-        overrides: [
-          relaySessionProvider.overrideWith(() => relaySession),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
-        ],
+        overrides: [relaySessionProvider.overrideWith(() => relaySession)],
       );
       addTearDown(container.dispose);
       final keepAlive = container.listen(
@@ -312,10 +255,7 @@ void main() {
   test('keeps the agent directory while the session reconnects', () async {
     final session = _DirectorySession();
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => session),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => session)],
     );
     addTearDown(container.dispose);
     final sub = container.listen(agentDirectoryProvider, (_, _) {});
@@ -363,10 +303,7 @@ void main() {
   test('a reconnect that rereads the same names does not notify', () async {
     final session = _DirectorySession();
     final container = ProviderContainer(
-      overrides: [
-        relaySessionProvider.overrideWith(() => session),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
-      ],
+      overrides: [relaySessionProvider.overrideWith(() => session)],
     );
     addTearDown(container.dispose);
     var notifications = 0;
@@ -412,10 +349,7 @@ void main() {
     () async {
       final session = _DirectorySession();
       final container = ProviderContainer(
-        overrides: [
-          relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
-        ],
+        overrides: [relaySessionProvider.overrideWith(() => session)],
       );
       addTearDown(container.dispose);
       final agent = 'a' * 64;
@@ -477,23 +411,24 @@ void main() {
 
 const _channelId = '11111111-1111-4111-8111-111111111111';
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 const _agentPubkey =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
-NostrEvent _membershipEvent({required String role}) => NostrEvent(
-  id: 'membership-$role',
-  pubkey: _relayKey,
-  createdAt: 1,
-  kind: 39002,
-  tags: [
-    ['d', _channelId],
-    ['h', _channelId],
-    ['p', _agentPubkey, 'wss://relay.example', role],
-  ],
-  content: '',
-  sig: 'sig',
+NostrEvent _membershipEvent({required String role}) => signedBy(
+  testRelayKeys,
+  NostrEvent(
+    id: '',
+    pubkey: testRelayKey,
+    createdAt: 1,
+    kind: 39002,
+    tags: [
+      ['d', _channelId],
+      ['h', _channelId],
+      ['p', _agentPubkey, 'wss://relay.example', role],
+    ],
+    content: '',
+    sig: '',
+  ),
 );
 
 Future<void> _pumpEventQueue() async {
@@ -501,7 +436,8 @@ Future<void> _pumpEventQueue() async {
   await Future<void>.delayed(Duration.zero);
 }
 
-class _MembershipRelaySessionNotifier extends RelaySessionNotifier {
+class _MembershipRelaySessionNotifier extends RelaySessionNotifier
+    with TestRelaySigner {
   final List<NostrEvent> _memberships;
   final Object? subscribeError;
   final List<NostrFilter> liveFilters = [];

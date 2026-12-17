@@ -1142,7 +1142,8 @@ void bubbleLayoutTests() {
   );
 }
 
-class _WindowSummaryRelaySession extends RelaySessionNotifier {
+class _WindowSummaryRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   _WindowSummaryRelaySession(this._windowEvents);
 
   final List<NostrEvent> _windowEvents;

@@ -31,6 +31,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../helpers/relay_roster.dart';
 import '../../helpers/widget_helpers.dart';
 
 void main() {
@@ -1646,7 +1647,8 @@ class _FakeProfileNotifier extends ProfileNotifier {
 }
 
 /// Answers kind:39000 lookups with [metas] and nothing else.
-class _ChannelMetadataRelaySession extends RelaySessionNotifier {
+class _ChannelMetadataRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   _ChannelMetadataRelaySession(this.metas);
 
   final Map<String, NostrEvent> metas;

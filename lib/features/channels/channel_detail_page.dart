@@ -338,6 +338,20 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         .toSet()
         .length;
     final isOneToOneDm = resolvedChannel.isDm && participantCount == 2;
+    // The preload reads the roster, which needs the relay's key. One that
+    // failed before the key was known runs again, once, when it arrives.
+    // Listened, not watched: the key clears and returns on every reconnect,
+    // and only a failed preload should rebuild the page for it.
+    final preloadFailedWithoutKey = useRef(false);
+    final retriedForKey = useState(false);
+    ref.listen(relaySignerKeyProvider, (previous, next) {
+      if (previous == null &&
+          next != null &&
+          preloadFailedWithoutKey.value &&
+          !retriedForKey.value) {
+        retriedForKey.value = true;
+      }
+    });
     final memberProfilesPreload = useMemoized(
       () => _preloadMembers(
         ref,
@@ -350,9 +364,14 @@ class _ResolvedChannelDetailPage extends HookConsumerWidget {
         sessionStatus,
         isOneToOneDm,
         Object.hashAll(resolvedChannel.participantPubkeys),
+        retriedForKey.value,
       ],
     );
     final memberProfilesPreloadState = useFuture(memberProfilesPreload);
+    preloadFailedWithoutKey.value =
+        memberProfilesPreloadState.hasData &&
+        memberProfilesPreloadState.data == false &&
+        ref.read(relaySignerKeyProvider) == null;
     final showsComposer =
         !resolvedChannel.isForum &&
         resolvedChannel.isMember &&

@@ -9,12 +9,11 @@ import 'package:buzz/shared/relay/relay.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../../helpers/relay_roster.dart';
+
 const _channelId = '11111111-1111-4111-8111-111111111111';
 final _human = 'c' * 64;
 final _bot = 'd' * 64;
-
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 
 void main() {
   late _MembershipRelaySession session;
@@ -26,7 +25,6 @@ void main() {
       retry: (_, _) => null,
       overrides: [
         relaySessionProvider.overrideWith(() => session),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
         relayConfigProvider.overrideWith(_TestRelayConfigNotifier.new),
         myPubkeyProvider.overrideWith((ref) => ref.watch(_accountProvider)),
         channelsProvider.overrideWith(_EmptyChannelsNotifier.new),
@@ -130,19 +128,10 @@ final _scopeResets = <String, void Function(ProviderContainer)>{
       container.read(_accountProvider.notifier).set('e' * 64),
 };
 
-NostrEvent _membersEvent() => NostrEvent(
-  id: 'members',
-  pubkey: _relayKey,
-  createdAt: 1,
-  kind: 39002,
-  tags: [
-    const ['d', _channelId],
-    ['p', _human, '', 'member'],
-    ['p', _bot, '', 'bot'],
-  ],
-  content: '',
-  sig: 'sig',
-);
+NostrEvent _membersEvent() => relayMemberList(_channelId, [
+  (pubkey: _human, role: 'member'),
+  (pubkey: _bot, role: 'bot'),
+]);
 
 final _accountProvider = NotifierProvider<_AccountNotifier, String?>(
   _AccountNotifier.new,
@@ -185,7 +174,8 @@ class _FixedUserCacheNotifier extends UserCacheNotifier {
 
 /// Serves the channel's kind:39002 roster, can hold member fetches open, and
 /// exposes the live membership subscription's event callback.
-class _MembershipRelaySession extends RelaySessionNotifier {
+class _MembershipRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   void Function(NostrEvent)? membershipEvents;
   Completer<void>? _hold;
   int heldMemberFetches = 0;

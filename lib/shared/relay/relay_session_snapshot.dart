@@ -24,58 +24,12 @@ extension on RelaySessionNotifier {
       }
     }
 
-    // Only the `/query` POST is a [RelayCall.query]; the discovery GET is not.
-    Future<http.Response> send(
-      http.Request request,
-      int maxBytes, {
-      bool query = false,
-    }) async {
-      final response = await _httpQueryClient.sendBounded(
-        request,
-        maxBytes: maxBytes,
-        timeout: timeout,
-        call: query ? RelayCall.query : null,
-        decorate: (client, active) => HostedRelayHttpClient(
-          _snapshotAuth,
-          config,
-          inner: client,
-          canSend: () =>
-              active() && !_disposed && generation == _contextGeneration,
-        ),
-      );
-      checkContext();
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        final text = relayResponseText(
-          response.bodyBytes,
-          response.headers['content-type'],
-          maxInflatedBytes: maxBytes,
-        );
-        _activateRateLimitGateFromHttpError(text);
-        throw query
-            ? RelayQueryException(response.statusCode, text)
-            : RelayException(response.statusCode, text);
-      }
-      return response;
-    }
-
     final origin = Uri.parse(config.baseUrl);
-    final discovery = http.Request('GET', origin.resolve('/'))
-      ..headers['Accept'] = 'application/nostr+json';
-    // The relay's CDN gzips both responses. The inflated size is capped too:
-    // where the query transport leaves gzip bodies compressed (see
-    // RelayHttpQueryClient), the transport cap only sees the compressed
-    // bytes.
-    final discovered = await send(discovery, 64 * 1024);
-    final info = jsonDecode(
-      relayResponseText(
-        discovered.bodyBytes,
-        discovered.headers['content-type'],
-        maxInflatedBytes: 64 * 1024,
-      ),
-    );
-    final descriptor = info is Map<String, dynamic>
-        ? info['read_state_snapshot']
-        : null;
+    // The relay's document is shared with its signing key's lookup: one
+    // request per session context, however many read it.
+    final info = await _relayDocument(timeout: timeout);
+    checkContext();
+    final descriptor = info['read_state_snapshot'];
     final community = readStateSnapshotCommunity(descriptor);
     final url = origin.resolve('/query');
     final body = utf8.encode(
@@ -99,9 +53,13 @@ extension on RelaySessionNotifier {
           nsec: nsec,
         ),
       });
-    final response = await send(
+    final response = await _sendRelayHttp(
       request,
       readStateSnapshotMaxEnvelopeBytes,
+      timeout: timeout,
+      config: config,
+      generation: generation,
+      checkContext: checkContext,
       query: true,
     );
     // Inflating, parsing and Schnorr verification must not block Flutter's

@@ -16,10 +16,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../../helpers/relay_roster.dart';
 import '../../helpers/widget_helpers.dart';
-
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 
 // Channel search must find open channels the user has not joined, rank names
 // like desktop, and stop its spinner once every lookup is done, whichever
@@ -37,7 +35,6 @@ void main() {
         overrides: [
           relayConfigProvider.overrideWith(_Community.new),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelActionsProvider.overrideWith((ref) => actions),
           channelsProvider.overrideWith(() => channels),
           recentSearchesProvider.overrideWith(_NoRecentSearches.new),
@@ -158,7 +155,6 @@ void main() {
         overrides: [
           relayConfigProvider.overrideWith(_Community.new),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelActionsProvider.overrideWith((ref) => actions),
           channelsProvider.overrideWith(() => channels),
           recentSearchesProvider.overrideWith(_NoRecentSearches.new),
@@ -263,7 +259,6 @@ void main() {
         overrides: [
           relayConfigProvider.overrideWith(_Community.new),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelActionsProvider.overrideWith((ref) => actions),
           channelsProvider.overrideWith(() => channels),
           recentSearchesProvider.overrideWith(_NoRecentSearches.new),
@@ -499,7 +494,6 @@ void main() {
           relayConfigProvider.overrideWith(_Community.new),
           myPubkeyProvider.overrideWith((ref) => 'test'),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelActionsProvider.overrideWith((ref) => actions),
           channelsProvider.overrideWith(_NoMemberChannels.new),
           recentSearchesProvider.overrideWith(_NoRecentSearches.new),
@@ -584,7 +578,6 @@ void main() {
             relayConfigProvider.overrideWith(_Community.new),
             myPubkeyProvider.overrideWith((ref) => 'test'),
             relaySessionProvider.overrideWith(() => session),
-            relaySignerProvider.overrideWith((ref) async => _relayKey),
             channelActionsProvider.overrideWith((ref) => actions),
             channelsProvider.overrideWith(_NoMemberChannels.new),
             recentSearchesProvider.overrideWith(_NoRecentSearches.new),
@@ -631,7 +624,6 @@ void main() {
           relayConfigProvider.overrideWith(_Community.new),
           myPubkeyProvider.overrideWith((ref) => 'test'),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelActionsProvider.overrideWith((ref) => actions),
           channelsProvider.overrideWith(_NoMemberChannels.new),
           openChannelDirectoryStorageProvider.overrideWithValue(saved),
@@ -686,7 +678,6 @@ void main() {
         overrides: [
           relayConfigProvider.overrideWith(_Community.new),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelActionsProvider.overrideWith((ref) => actions),
           channelsProvider.overrideWith(_NoMemberChannels.new),
           recentSearchesProvider.overrideWith(_NoRecentSearches.new),
@@ -738,7 +729,7 @@ class _Community extends RelayConfigNotifier {
 }
 
 /// Holds every message search open until the test answers it.
-class _HeldSession extends RelaySessionNotifier {
+class _HeldSession extends RelaySessionNotifier with TestRelaySigner {
   final searches = <Completer<List<NostrEvent>>>[];
 
   @override

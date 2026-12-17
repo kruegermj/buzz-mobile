@@ -1,6 +1,8 @@
 import 'dart:math' as math;
 
 import 'package:buzz/features/home/catch_up_page.dart';
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
 import '../../helpers/widget_helpers.dart';
 
 import 'package:buzz/shared/widgets/navigation_backdrop.dart';
@@ -133,9 +135,6 @@ part 'channels_page_test/messages_chip_tests.dart';
 part 'channels_page_test/messages_row_unread_tests.dart';
 part 'channels_page_test/live_list_work.dart';
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
-
 Future<void> _chooseSectionOption(
   WidgetTester tester,
   String row,
@@ -218,7 +217,6 @@ void main() {
         }),
         appLifecycleProvider.overrideWith(() => _CommunitySettingsLifecycle()),
         savedPrefsProvider.overrideWithValue(prefs ?? emptyPrefs),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
         ...overrides,
       ],
       child: MaterialApp(
@@ -6726,7 +6724,8 @@ class _LoadingNotifier extends ChannelsNotifier {
   Future<List<Channel>> build() => Completer<List<Channel>>().future;
 }
 
-class _ReconnectingRelaySession extends RelaySessionNotifier {
+class _ReconnectingRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   final SessionStatus initialStatus;
 
   _ReconnectingRelaySession({this.initialStatus = SessionStatus.reconnecting});

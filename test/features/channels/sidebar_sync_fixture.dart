@@ -12,6 +12,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../helpers/relay_roster.dart';
+
 /// A scripted relay behind the real [RelaySessionNotifier], so REQ/EOSE,
 /// CLOSED classification, event batching and OK all run production code.
 /// Retains replaceable heads the way the relay does: `created_at DESC, id ASC`.
@@ -209,6 +211,8 @@ class SidebarRelay {
     if (request.method == 'GET' && request.url.path == '/') {
       return http.Response(
         jsonEncode({
+          // NIP-11 `self`: the key this relay signs member lists with.
+          'self': testRelayKey,
           'read_state_snapshot': {'version': 1, 'community_id': community},
         }),
         200,

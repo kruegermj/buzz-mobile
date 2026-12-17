@@ -48,6 +48,9 @@ import 'package:buzz/features/activity/inbox_item.dart';
 import 'package:buzz/features/activity/inbox_read_state.dart';
 import 'package:nostr/nostr.dart' as nostr;
 
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
+
 part 'channels_provider_live_cases.dart';
 part 'channels_provider_huddle_cases.dart';
 part 'channels_provider_deletion_cases.dart';
@@ -4872,7 +4875,7 @@ String _generatedChannelId(int index) =>
     '${index.toString().padLeft(8, '0')}-0000-4000-8000-000000000000';
 
 /// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
+final _relayKey = testRelayKey;
 
 /// Build a kind:39002 membership event tagged with the channel id and member.
 NostrEvent _membership(
@@ -4882,20 +4885,26 @@ NostrEvent _membership(
   String? ownerPubkey,
   int createdAt = 1,
   String? eventId,
-}) => NostrEvent(
-  id: eventId ?? 'mem-$channelId',
-  pubkey: _relayKey,
-  createdAt: createdAt,
-  kind: 39002,
-  tags: [
-    ['d', channelId],
-    if (ownerPubkey != null) ['p', ownerPubkey, '', 'owner'],
-    if (ownerPubkey == null || ownerPubkey != pubkey) ['p', pubkey],
-    if (additionalPubkey != null) ['p', additionalPubkey],
-  ],
-  content: '',
-  sig: 'sig',
+}) => _relaySigned(
+  NostrEvent(
+    id: eventId ?? 'mem-$channelId',
+    pubkey: _relayKey,
+    createdAt: createdAt,
+    kind: 39002,
+    tags: [
+      ['d', channelId],
+      if (ownerPubkey != null) ['p', ownerPubkey, '', 'owner'],
+      if (ownerPubkey == null || ownerPubkey != pubkey) ['p', pubkey],
+      if (additionalPubkey != null) ['p', additionalPubkey],
+    ],
+    content: '',
+    sig: 'sig',
+  ),
 );
+
+/// [event] really signed by the relay, as the app verifies its member lists.
+/// Its id and signature are the signing's, whatever [event] carried.
+NostrEvent _relaySigned(NostrEvent event) => signedBy(testRelayKeys, event);
 
 NostrEvent _hiddenDms(List<String> channelIds, {required String pubkey}) =>
     NostrEvent(
@@ -4962,7 +4971,6 @@ ProviderContainer _buildContainer({
       if (follows != null) threadFollowsProvider.overrideWith(() => follows),
       appLifecycleProvider.overrideWith(() => _FakeAppLifecycleNotifier()),
       relaySessionProvider.overrideWith(() => session),
-      relaySignerProvider.overrideWith((ref) async => _relayKey),
       // Route the pubkey through a mutable notifier so tests can switch the
       // signing identity mid-flight the way an account change does at runtime.
       myPubkeyProvider.overrideWith((ref) => ref.watch(_testPubkeyProvider)),
@@ -5071,7 +5079,7 @@ int _explicitChannelValues(List<NostrFilter> filters) => filters.fold(
   (total, filter) => total + (filter.tags['#h']?.length ?? 0),
 );
 
-class _FakeRelaySession extends RelaySessionNotifier {
+class _FakeRelaySession extends RelaySessionNotifier with TestRelaySigner {
   _FakeRelaySession({
     required this.memberships,
     this.membershipPages,

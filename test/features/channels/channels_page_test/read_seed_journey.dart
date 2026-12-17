@@ -155,7 +155,7 @@ class _ReadSeedConfig extends RelayConfigNotifier {
       RelayConfig(baseUrl: 'https://seed.example', nsec: nsec);
 }
 
-class _ReadSeedSession extends RelaySessionNotifier {
+class _ReadSeedSession extends RelaySessionNotifier with TestRelaySigner {
   _ReadSeedSession(this.pubkey, this.now);
   final int now;
   final String pubkey;
@@ -164,20 +164,28 @@ class _ReadSeedSession extends RelaySessionNotifier {
   @override
   SessionState build() => const SessionState(status: SessionStatus.connected);
 
-  NostrEvent event(int kind, String channel, List<List<String>> tags) =>
-      NostrEvent(
-        id: '$kind-$channel-$now',
-        pubkey: switch (kind) {
-          9 => 'other-member',
-          39002 => _relayKey,
-          _ => pubkey,
-        },
-        createdAt: now,
-        kind: kind,
-        tags: tags,
-        content: '',
-        sig: '',
-      );
+  final _signed = <String, NostrEvent>{};
+
+  NostrEvent event(int kind, String channel, List<List<String>> tags) {
+    NostrEvent build() => NostrEvent(
+      id: '$kind-$channel-$now',
+      pubkey: switch (kind) {
+        9 => 'other-member',
+        39002 => testRelayKey,
+        _ => pubkey,
+      },
+      createdAt: now,
+      kind: kind,
+      tags: tags,
+      content: '',
+      sig: '',
+    );
+    // Member lists must really be signed by the relay; signing 400 of them
+    // on every read is slow, so each is signed once.
+    return kind == 39002
+        ? _signed.putIfAbsent(channel, () => signedBy(testRelayKeys, build()))
+        : build();
+  }
 
   @override
   Future<List<NostrEvent>> queryRelay(

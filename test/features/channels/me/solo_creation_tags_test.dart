@@ -54,9 +54,13 @@ class _Sections extends ChannelSectionsNotifier {
 class _Relay extends RelaySessionNotifier {
   final NostrEvent profile;
   final submitted = <NostrEvent>[];
-  _Relay(this.profile, this.existing);
+  _Relay(this.profile, this.existing, {required this.relayKey});
+  final String relayKey;
   final List<NostrEvent> existing;
   var groups = <NostrEvent>[];
+
+  @override
+  Future<String> relaySigner({Duration? timeout}) async => relayKey;
 
   @override
   Future<List<NostrEvent>> queryRelay(
@@ -150,7 +154,7 @@ void main() {
                   ],
                 ).toMap(),
               ),
-        ]);
+        ], relayKey: relayKeys.public);
         final config = RelayConfig(
           baseUrl: 'https://relay.test',
           nsec: owner.nsec,
@@ -235,7 +239,6 @@ void main() {
               customEmojiListProvider.overrideWithValue([]),
               meSyncProvider.overrideWithValue(sync),
               relaySessionProvider.overrideWith(() => relay),
-              relaySignerProvider.overrideWith((ref) async => relayKeys.public),
               // The relay's Solo record no longer holds this project.
               meGroupsProvider.overrideWith(
                 (ref) => Stream.value(

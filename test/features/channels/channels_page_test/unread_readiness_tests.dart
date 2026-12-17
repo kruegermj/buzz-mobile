@@ -83,7 +83,8 @@ void _communityUnreadLandingTests(
   });
 }
 
-class _UnreadDeadlineLandingSession extends RelaySessionNotifier {
+class _UnreadDeadlineLandingSession extends RelaySessionNotifier
+    with TestRelaySigner {
   _UnreadDeadlineLandingSession(this.communities);
   final _FakeCommunityListNotifier communities;
   int destinationUnreadRequests = 0;
@@ -91,15 +92,18 @@ class _UnreadDeadlineLandingSession extends RelaySessionNotifier {
   @override
   SessionState build() => const SessionState(status: SessionStatus.connected);
 
-  NostrEvent event(int kind, List<List<String>> tags) => NostrEvent(
-    id: '$kind-${communities.activeId}',
-    pubkey: kind == 39002 ? _relayKey : 'pk',
-    createdAt: 1,
-    kind: kind,
-    tags: tags,
-    content: '',
-    sig: 'sig',
-  );
+  NostrEvent event(int kind, List<List<String>> tags) {
+    final unsigned = NostrEvent(
+      id: '$kind-${communities.activeId}',
+      pubkey: kind == 39002 ? testRelayKey : 'pk',
+      createdAt: 1,
+      kind: kind,
+      tags: tags,
+      content: '',
+      sig: 'sig',
+    );
+    return kind == 39002 ? signedBy(testRelayKeys, unsigned) : unsigned;
+  }
 
   @override
   Future<List<NostrEvent>> queryRelay(

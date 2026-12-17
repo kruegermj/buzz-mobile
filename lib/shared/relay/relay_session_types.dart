@@ -57,3 +57,25 @@ class RelayAckLostError implements Exception {
       'Connection lost before the relay acknowledged the event'
       '${cause == null ? '' : ': $cause'}';
 }
+
+/// The active relay did not say which key signs its own events, or could not
+/// be asked in time. [cause] is why it could not be asked, if that is why.
+class RelaySignerUnavailable implements Exception {
+  const RelaySignerUnavailable({this.cause});
+
+  final Object? cause;
+
+  @override
+  String toString() => cause == null
+      ? 'The relay did not advertise its signing key'
+      : 'The relay\'s signing key could not be read: $cause';
+}
+
+/// A relay key read that outlived its session context: the session moved to
+/// another community, or was rebuilt, while the key loaded.
+class RelaySignerSuperseded implements Exception {
+  const RelaySignerSuperseded();
+
+  @override
+  String toString() => 'The relay changed while its signing key loaded';
+}

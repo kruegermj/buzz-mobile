@@ -97,6 +97,9 @@ class _Relay extends RelaySessionNotifier {
 
   void connect() => state = const SessionState(status: SessionStatus.connected);
 
+  @override
+  Future<String> relaySigner({Duration? timeout}) async => relayKeys.public;
+
   /// Background pauses started; the real session closes the socket after one.
   @override
   var pauses = 0;
@@ -245,9 +248,6 @@ void main() {
           savedPrefsProvider.overrideWithValue(prefs),
           communityStorageProvider.overrideWithValue(storage),
           relaySessionProvider.overrideWith(() => relay),
-          relaySignerProvider.overrideWith(
-            (ref) async => relay.relayKeys.public,
-          ),
           defaultAgentProvider.overrideWith(
             (ref) => Stream.value(chosenBestie),
           ),

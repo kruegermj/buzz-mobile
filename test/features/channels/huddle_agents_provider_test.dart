@@ -8,6 +8,9 @@ import 'package:buzz/features/channels/huddle_agents_provider.dart';
 import 'package:buzz/features/channels/mobile_huddle_controller.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
+
 void main() {
   test('role bot and trusted managed-agent records both make agents', () async {
     final relay = _HuddleRelaySession(
@@ -173,6 +176,20 @@ void main() {
     expect(await container.read(huddleHumanCountProvider)(_channelId), 3);
   });
 
+  test('last-human count fails when the roster is not the relay\'s', () async {
+    final relay = _HuddleRelaySession(
+      members: {_owner.public: 'owner', _viewer.public: 'member'},
+    )..forgedRoster = true;
+    final container = _container(relay);
+
+    // A list came back, but none can be trusted: the head count is unknown,
+    // not zero, so leave keeps the Huddle open instead of ending it.
+    await expectLater(
+      container.read(huddleHumanCountProvider)(_channelId),
+      throwsA(isA<StateError>()),
+    );
+  });
+
   test('last-human count skips the record read for a lone person', () async {
     final relay = _HuddleRelaySession(
       members: {_owner.public: 'owner', _botAgent: 'bot'},
@@ -259,7 +276,6 @@ ProviderContainer _container(_HuddleRelaySession relay) {
     retry: (_, _) => null,
     overrides: [
       relaySessionProvider.overrideWith(() => relay),
-      relaySignerProvider.overrideWith((ref) async => _relayKey),
       myPubkeyProvider.overrideWith((ref) => ref.watch(_viewerOverride)),
     ],
   );
@@ -299,10 +315,14 @@ Future<void> _pump() async {
 MemberEntry _member(String pubkey, String role) =>
     MemberEntry(pubkey: pubkey, role: role);
 
-class _HuddleRelaySession extends RelaySessionNotifier {
+class _HuddleRelaySession extends RelaySessionNotifier with TestRelaySigner {
   Map<String, String> members;
   List<NostrEvent> records;
   Object? recordError;
+
+  /// Answers the roster read with lists that claim the relay's key but were
+  /// not signed by it.
+  bool forgedRoster = false;
   Completer<void>? recordGate;
   final List<NostrFilter> recordFilters = [];
 
@@ -323,10 +343,11 @@ class _HuddleRelaySession extends RelaySessionNotifier {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     if (filter.kinds.contains(39002)) {
-      return [
+      final roster = signedBy(
+        testRelayKeys,
         NostrEvent(
-          id: 'membership',
-          pubkey: _relayKey,
+          id: '',
+          pubkey: testRelayKey,
           createdAt: 1,
           kind: 39002,
           tags: [
@@ -335,8 +356,22 @@ class _HuddleRelaySession extends RelaySessionNotifier {
               ['p', entry.key, 'wss://relay.example', entry.value],
           ],
           content: '',
-          sig: 'sig',
+          sig: '',
         ),
+      );
+      return [
+        if (forgedRoster)
+          NostrEvent(
+            id: roster.id,
+            pubkey: roster.pubkey,
+            createdAt: roster.createdAt,
+            kind: roster.kind,
+            tags: roster.tags,
+            content: roster.content,
+            sig: signedBy(_stranger, roster).sig,
+          )
+        else
+          roster,
       ];
     }
     if (filter.kinds.contains(managedAgentRecordKind)) {
@@ -384,8 +419,6 @@ NostrEvent _record(nostr.Keys author, String agent, {int kind = 30177}) {
 
 const _channelId = '22222222-2222-4222-8222-222222222222';
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 final _owner = nostr.Keys('1' * 64);
 final _viewer = nostr.Keys('2' * 64);
 final _stranger = nostr.Keys('3' * 64);

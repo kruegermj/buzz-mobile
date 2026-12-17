@@ -19,12 +19,14 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../../helpers/relay_roster.dart';
+
 class _Channels extends ChannelsNotifier {
   @override
   Future<List<Channel>> build() async => [];
 }
 
-class _Relay extends RelaySessionNotifier {
+class _Relay extends RelaySessionNotifier with TestRelaySigner {
   VoidCallback? beforeRead;
   int reads = 0;
   @override
@@ -67,7 +69,7 @@ void main() {
           ProviderScope(
             overrides: [
               savedPrefsProvider.overrideWithValue(prefs),
-              relaySignerProvider.overrideWith((ref) async => 'relay'),
+              relaySessionProvider.overrideWith(() => relay),
               agentDirectoryProvider.overrideWith((ref) async => []),
               agentOwnersProvider.overrideWith((ref) async => {}),
               customEmojiListProvider.overrideWithValue([]),

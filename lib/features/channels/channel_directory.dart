@@ -92,8 +92,8 @@ Future<List<NostrEvent>> _fetchChannelMemberships(
   required String relay,
   void Function()? ensureCurrent,
   bool strong = false,
-}) async => [
-  for (final event in await _fetchPaginatedChannelEvents(
+}) async => relayMemberLists(
+  await _fetchPaginatedChannelEvents(
     session,
     kind: 39002,
     authors: [relay],
@@ -103,9 +103,9 @@ Future<List<NostrEvent>> _fetchChannelMemberships(
     operation: 'Channel memberships',
     ensureCurrent: ensureCurrent,
     strong: strong,
-  ))
-    if (isRelayMemberList(event, relay)) event,
-];
+  ),
+  relay,
+);
 
 Future<List<NostrEvent>> _fetchChannelDirectoryMetas(
   RelaySessionNotifier session, {

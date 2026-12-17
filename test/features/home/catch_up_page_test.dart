@@ -54,6 +54,9 @@ import 'package:flutter/services.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
+
 part 'catch_up_page_review_cases.dart';
 part 'catch_up_page_fixtures.dart';
 part 'catch_up_wes_cases.dart';
@@ -186,7 +189,6 @@ Future<void> _openHome(
         if (reactions != null)
           channelActionsProvider.overrideWithValue(reactions),
         if (relay != null) relaySessionProvider.overrideWith(() => relay),
-        relaySignerProvider.overrideWith((ref) async => _relayKey),
         if (relay == null && liveReady != null)
           relaySessionProvider.overrideWith(_ConnectingRelay.new),
         if (relay != null)

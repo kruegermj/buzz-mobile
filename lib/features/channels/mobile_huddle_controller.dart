@@ -65,15 +65,19 @@ final huddleHumanCountProvider = Provider<HuddleHumanCountLoader>((ref) {
     // reconnects, but that cache can lag a leave event and must not decide
     // whether the room ends for everyone.
     final session = ref.read(relaySessionProvider.notifier);
-    final relay = await readRelaySignerFor(ref, session);
-    final events = [
-      for (final event in await session.fetchHistory(
-        NostrFilters.channelMembers(channelId, relay: relay),
-      ))
-        if (isRelayMemberList(event, relay)) event,
-    ];
+    final relay = await session.relaySigner();
+    final history = await session.fetchHistory(
+      NostrFilters.channelMembers(channelId, relay: relay),
+    );
+    final events = await relayMemberLists(history, relay);
     if (ref.read(relaySessionProvider).status != SessionStatus.connected) {
       throw StateError('Relay disconnected during Huddle member lookup.');
+    }
+    // A list came back but none could be trusted: the head count is unknown,
+    // not zero, so leave keeps the Huddle open rather than end it for anyone
+    // still in it.
+    if (events.isEmpty && history.any((event) => event.kind == 39002)) {
+      throw StateError('No trusted member list for the Huddle head count.');
     }
     if (events.isEmpty) return 0;
     final members = membersFromEvent(events.first);

@@ -25,9 +25,9 @@ class _HomeSnapshotWrites extends HomeFeedSnapshotStorage {
 }
 
 /// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
+final _relayKey = testRelayKey;
 
-class _ReactionRelay extends RelaySessionNotifier {
+class _ReactionRelay extends RelaySessionNotifier with TestRelaySigner {
   _ReactionRelay({
     this.serveThreadWindow = false,
     this.initialStatus = SessionStatus.connected,
@@ -174,25 +174,32 @@ class _SnapshotDeletionRelay extends _ReactionRelay {
     for (final id in ['mobile', 'Walkthrough prep'])
       for (final kind in [39000, 39002])
         if (filter.kinds.contains(kind))
-          NostrEvent(
-            id: '$kind:$id',
-            pubkey: kind == 39002 ? _relayKey : author,
-            kind: kind,
-            createdAt: 1,
-            tags: [
-              ['d', id],
-              if (kind == 39000) ...[
-                ['name', id],
-                ['t', 'stream'],
-                ['private'],
-              ] else
-                ['p', root],
-            ],
-            content: '',
-            sig: '',
+          _signedByRelayIfRoster(
+            NostrEvent(
+              id: '$kind:$id',
+              pubkey: kind == 39002 ? _relayKey : author,
+              kind: kind,
+              createdAt: 1,
+              tags: [
+                ['d', id],
+                if (kind == 39000) ...[
+                  ['name', id],
+                  ['t', 'stream'],
+                  ['private'],
+                ] else
+                  ['p', root],
+              ],
+              content: '',
+              sig: '',
+            ),
           ),
   ];
 }
+
+/// A member list as the relay signs it, which the app verifies; other kinds
+/// pass through.
+NostrEvent _signedByRelayIfRoster(NostrEvent event) =>
+    event.kind == 39002 ? signedBy(testRelayKeys, event) : event;
 
 class _Reactions extends Fake implements ChannelActions {
   String? target;

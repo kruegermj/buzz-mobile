@@ -16,6 +16,8 @@ import 'package:buzz/shared/verified_profiles/verified_profile.dart';
 
 import '../../shared/verified_profiles/verified_profile_fixture.dart';
 import '../../helpers/fake_relay.dart';
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
 
 /// Tests for [channelDetailsFromEvent].
 ///
@@ -785,10 +787,7 @@ void main() {
       });
       final container = ProviderContainer(
         retry: (_, _) => null,
-        overrides: [
-          relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
-        ],
+        overrides: [relaySessionProvider.overrideWith(() => session)],
       );
       addTearDown(container.dispose);
 
@@ -803,7 +802,7 @@ void main() {
       for (final filter in session.queryFilters) {
         expect(filter.toJson(), {
           'kinds': [39002],
-          'authors': [_relayKey],
+          'authors': [testRelayKey],
           'limit': 1,
           '#d': [_channelId],
           '#p': [keys.public],
@@ -830,7 +829,6 @@ void main() {
         retry: (_, _) => null,
         overrides: [
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           myPubkeyProvider.overrideWithValue(keys.public),
         ],
       );
@@ -911,7 +909,6 @@ void main() {
           retry: (_, _) => null,
           overrides: [
             relaySessionProvider.overrideWith(() => session),
-            relaySignerProvider.overrideWith((ref) async => _relayKey),
             myPubkeyProvider.overrideWithValue(keys.public),
           ],
         );
@@ -943,7 +940,6 @@ void main() {
         retry: (_, _) => null,
         overrides: [
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           channelMembersProvider(_channelId).overrideWith(
             (ref) async => [
               ChannelMember(
@@ -1093,7 +1089,6 @@ void main() {
         overrides: [
           relayConfigProvider.overrideWith(_FixedRelayConfigNotifier.new),
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
         ],
       );
       addTearDown(container.dispose);
@@ -1134,10 +1129,7 @@ void main() {
       final session = _ConnectionAwareRelaySession();
       final container = ProviderContainer(
         retry: (_, _) => null,
-        overrides: [
-          relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
-        ],
+        overrides: [relaySessionProvider.overrideWith(() => session)],
       );
       addTearDown(container.dispose);
       final subscription = container.listen(
@@ -1170,10 +1162,7 @@ void main() {
         final session = _ConnectionAwareRelaySession();
         final container = ProviderContainer(
           retry: (_, _) => null,
-          overrides: [
-            relaySessionProvider.overrideWith(() => session),
-            relaySignerProvider.overrideWith((ref) async => _relayKey),
-          ],
+          overrides: [relaySessionProvider.overrideWith(() => session)],
         );
         addTearDown(container.dispose);
         final subscription = container.listen(
@@ -1212,10 +1201,7 @@ void main() {
         final session = _HeldRosterRelaySession();
         final container = ProviderContainer(
           retry: (_, _) => null,
-          overrides: [
-            relaySessionProvider.overrideWith(() => session),
-            relaySignerProvider.overrideWith((ref) async => _relayKey),
-          ],
+          overrides: [relaySessionProvider.overrideWith(() => session)],
         );
         addTearDown(container.dispose);
         final subscription = container.listen(
@@ -1256,10 +1242,7 @@ void main() {
         final session = _HeldRosterRelaySession();
         final container = ProviderContainer(
           retry: (_, _) => null,
-          overrides: [
-            relaySessionProvider.overrideWith(() => session),
-            relaySignerProvider.overrideWith((ref) async => _relayKey),
-          ],
+          overrides: [relaySessionProvider.overrideWith(() => session)],
         );
         addTearDown(container.dispose);
         var subscription = container.listen(
@@ -1337,12 +1320,11 @@ void main() {
 
 const _channelId = '11111111-1111-4111-8111-111111111111';
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 const _memberPubkey =
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 
-class _RecordingPublishRelaySession extends RelaySessionNotifier {
+class _RecordingPublishRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   final publishedEvents = <NostrEvent>[];
   final queryFilters = <NostrFilter>[];
 
@@ -1399,7 +1381,8 @@ class _FixedRelayConfigNotifier extends RelayConfigNotifier {
   }
 }
 
-class _ConnectionAwareRelaySession extends RelaySessionNotifier {
+class _ConnectionAwareRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   int historyQueryCount = 0;
 
   @override
@@ -1417,17 +1400,20 @@ class _ConnectionAwareRelaySession extends RelaySessionNotifier {
   }) async {
     historyQueryCount++;
     return [
-      NostrEvent(
-        id: 'members',
-        pubkey: _relayKey,
-        createdAt: 1,
-        kind: 39002,
-        tags: const [
-          ['d', _channelId],
-          ['p', _memberPubkey, 'wss://relay.example', 'admin'],
-        ],
-        content: '',
-        sig: 'sig',
+      signedBy(
+        testRelayKeys,
+        NostrEvent(
+          id: '',
+          pubkey: testRelayKey,
+          createdAt: 1,
+          kind: 39002,
+          tags: const [
+            ['d', _channelId],
+            ['p', _memberPubkey, 'wss://relay.example', 'admin'],
+          ],
+          content: '',
+          sig: '',
+        ),
       ),
     ];
   }
@@ -1444,34 +1430,19 @@ class _ConnectionAwareRelaySession extends RelaySessionNotifier {
   }) async => () {};
 }
 
-NostrEvent _heldRoster(String role, int version) => NostrEvent(
-  id: 'members-$version',
-  pubkey: _relayKey,
+NostrEvent _heldRoster(String role, int version) => relayMemberList(
+  _channelId,
+  [(pubkey: _memberPubkey, role: role)],
   createdAt: 1800000000 + version,
-  kind: 39002,
-  tags: [
-    ['d', _channelId],
-    ['p', _memberPubkey, '', role],
-  ],
-  content: '',
-  sig: '',
 );
 
-NostrEvent _emptyHeldRoster(int version) => NostrEvent(
-  id: 'empty-members-$version',
-  pubkey: _relayKey,
-  createdAt: 1800000000 + version,
-  kind: 39002,
-  tags: [
-    ['d', _channelId],
-  ],
-  content: '',
-  sig: '',
-);
+NostrEvent _emptyHeldRoster(int version) =>
+    relayMemberList(_channelId, const [], createdAt: 1800000000 + version);
 
 /// Answers each roster read with [nextRead] and delivers live roster updates
 /// through [emit].
-class _HeldRosterRelaySession extends RelaySessionNotifier {
+class _HeldRosterRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   Future<List<NostrEvent>> nextRead = Future.value([_heldRoster('bot', 1)]);
   void Function(NostrEvent)? _listener;
 

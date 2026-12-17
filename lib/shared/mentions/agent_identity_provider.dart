@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 
@@ -287,8 +286,6 @@ class _ChannelBotRoleSubscription
   final String channelId;
   void Function()? _unsubscribe;
   int _subscriptionVersion = 0;
-  Timer? _signerRetry;
-  int _signerFailures = 0;
 
   _ChannelBotRoleSubscription(this.channelId);
 
@@ -303,7 +300,6 @@ class _ChannelBotRoleSubscription
     });
 
     if (sessionState.status != SessionStatus.connected) {
-      _signerFailures = 0;
       return const ChannelMembershipUpdateState();
     }
     Future.microtask(() => _subscribe(channelId, subscriptionVersion));
@@ -314,37 +310,9 @@ class _ChannelBotRoleSubscription
     final session = ref.read(relaySessionProvider.notifier);
     var subscriptionStatus = RelaySubscriptionStatus.retrying;
     try {
-      // Only the relay's own lists can change the membership, so only they
-      // should trigger a re-read.
-      final String relay;
-      try {
-        relay = await readRelaySignerFor(ref, session);
-      } on RelaySignerSuperseded {
-        rethrow;
-      } catch (error) {
-        // The relay's key couldn't be read (a 503, a dropped NIP-11 request):
-        // nothing else restarts this subscription while the socket stays up,
-        // so try again with capped backoff, staying not-ready meanwhile.
-        if (!_isCurrent(subscriptionVersion)) return;
-        state = ChannelMembershipUpdateState(
-          version: state.version,
-          error: error,
-        );
-        final delay = Duration(seconds: 1 << _signerFailures.clamp(0, 5));
-        _signerFailures++;
-        _signerRetry = Timer(delay, () {
-          if (_isCurrent(subscriptionVersion)) {
-            _subscribe(channelId, subscriptionVersion);
-          }
-        });
-        return;
-      }
-      _signerFailures = 0;
-      if (!_isCurrent(subscriptionVersion)) return;
       final unsubscribe = await session.subscribeWithStatus(
         NostrFilter(
           kinds: const [39002],
-          authors: [relay],
           tags: {
             '#d': [channelId],
           },
@@ -383,10 +351,6 @@ class _ChannelBotRoleSubscription
         version: state.version,
         isReady: subscriptionStatus == RelaySubscriptionStatus.ready,
       );
-    } on RelaySignerSuperseded {
-      // The session moved to another community while the key loaded; the
-      // rebuild that follows subscribes there with that community's channel.
-      return;
     } catch (error) {
       if (_isCurrent(subscriptionVersion)) {
         state = ChannelMembershipUpdateState(
@@ -404,8 +368,6 @@ class _ChannelBotRoleSubscription
       subscriptionVersion == _subscriptionVersion;
 
   void _clearSubscription() {
-    _signerRetry?.cancel();
-    _signerRetry = null;
     _unsubscribe?.call();
     _unsubscribe = null;
   }

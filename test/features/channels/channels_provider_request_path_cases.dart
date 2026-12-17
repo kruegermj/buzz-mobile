@@ -165,17 +165,19 @@ void _requestPathCases() {
       List<List<String>> tags, {
       int createdAt = 2,
       String? id,
-    }) => NostrEvent(
-      id: id ?? 'roster-$channel',
-      pubkey: 'relay',
-      createdAt: createdAt,
-      kind: 39002,
-      tags: [
-        ['d', channel],
-        ...tags,
-      ],
-      content: '',
-      sig: 'sig',
+    }) => _relaySigned(
+      NostrEvent(
+        id: id ?? 'roster-$channel',
+        pubkey: _relayKey,
+        createdAt: createdAt,
+        kind: 39002,
+        tags: [
+          ['d', channel],
+          ...tags,
+        ],
+        content: '',
+        sig: 'sig',
+      ),
     );
     _FakeRelaySession newSession() => _FakeRelaySession(
       memberships: [
@@ -436,19 +438,21 @@ void _requestPathCases() {
     );
     session.memberships = [
       for (final id in ids)
-        NostrEvent(
-          id: 'roster-$id',
-          pubkey: 'relay',
-          createdAt: now,
-          kind: 39002,
-          tags: [
-            ['d', id],
-            ['p', 'me'],
-            ['p', 'alice'],
-            ['p', 'bob'],
-          ],
-          content: '',
-          sig: 'sig',
+        _relaySigned(
+          NostrEvent(
+            id: 'roster-$id',
+            pubkey: _relayKey,
+            createdAt: now,
+            kind: 39002,
+            tags: [
+              ['d', id],
+              ['p', 'me'],
+              ['p', 'alice'],
+              ['p', 'bob'],
+            ],
+            content: '',
+            sig: 'sig',
+          ),
         ),
     ];
     debugRosterSlice = 1;
@@ -476,41 +480,23 @@ void _requestPathCases() {
     expect(recent().first, _channelA);
   });
 
-  // A snapshot whose date cannot be read fails the read it belongs to, and
-  // nothing else: an error left unobserved would fail this test from
-  // outside the read. The later read failing first must not hide that.
-  for (final failMetadata in [false, true]) {
-    test('a snapshot dated out of range fails the read once, when the later '
-        'read ${failMetadata ? 'fails' : 'succeeds'}', () async {
-      final session = _FakeRelaySession(
-        memberships: [_membership(_channelA, 'me')],
-        metadata: [_meta(id: _channelA, name: 'General')],
-      );
-      final container = _buildContainer(session: session);
-      addTearDown(container.dispose);
-      final notifier = container.read(channelsProvider.notifier);
-      final before = await container.read(channelsProvider.future);
-      session.memberships = [
-        _membership(_channelA, 'me', createdAt: 8640000000001),
-      ];
-      if (failMetadata) {
-        session
-          ..pauseNextMemberMetadataQuery()
-          ..failClaimedMemberMetadataQuery = true;
-      }
-      final failed = expectLater(
-        notifier.fetchFresh(),
-        throwsA(failMetadata ? isA<Exception>() : isA<RangeError>()),
-      );
-      if (failMetadata) {
-        await session.nextMemberMetadataQueryStarted;
-        session.resumePausedMemberMetadataQuery();
-      }
-      await failed;
-      await _settle();
-      expect(container.read(channelsProvider).requireValue, same(before));
-    });
-  }
+  // A member list dated beyond any valid Unix time can't be trusted, so it is
+  // dropped before anything reads its date: no unreadable date reaches the
+  // roster parser, and the list read neither throws nor keeps the channel.
+  test('a member list dated out of range is dropped as untrusted', () async {
+    final session = _FakeRelaySession(
+      memberships: [_membership(_channelA, 'me')],
+      metadata: [_meta(id: _channelA, name: 'General')],
+    );
+    final container = _buildContainer(session: session);
+    addTearDown(container.dispose);
+    final notifier = container.read(channelsProvider.notifier);
+    await container.read(channelsProvider.future);
+    session.memberships = [
+      _membership(_channelA, 'me', createdAt: 8640000000001),
+    ];
+    expect(await notifier.fetchFresh(), isEmpty);
+  });
 }
 
 NostrEvent _requestProfile(

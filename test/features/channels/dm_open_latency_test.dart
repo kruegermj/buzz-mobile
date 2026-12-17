@@ -8,6 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:nostr/nostr.dart' as nostr;
 
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
@@ -19,7 +22,6 @@ void main() {
         retry: (_, _) => null,
         overrides: [
           relaySessionProvider.overrideWith(() => session),
-          relaySignerProvider.overrideWith((ref) async => _relayKey),
           myPubkeyProvider.overrideWithValue(keys.public),
         ],
       );
@@ -149,12 +151,10 @@ void main() {
 
 const _dmId = 'dm-id';
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 const _peer =
     '1111111111111111111111111111111111111111111111111111111111111111';
 
-class _DmSession extends RelaySessionNotifier {
+class _DmSession extends RelaySessionNotifier with TestRelaySigner {
   _DmSession(this.self);
   final String self;
   bool member = true;
@@ -263,16 +263,18 @@ class _DmSession extends RelaySessionNotifier {
   }
 }
 
-NostrEvent _event(int kind, int createdAt, List<List<String>> tags) =>
-    NostrEvent(
-      id: '$kind-$createdAt',
-      pubkey: _relayKey,
-      createdAt: createdAt,
-      kind: kind,
-      tags: [
-        ['d', _dmId],
-        ...tags,
-      ],
-      content: '',
-      sig: '',
-    );
+NostrEvent _event(int kind, int createdAt, List<List<String>> tags) => signedBy(
+  testRelayKeys,
+  NostrEvent(
+    id: '',
+    pubkey: testRelayKey,
+    createdAt: createdAt,
+    kind: kind,
+    tags: [
+      ['d', _dmId],
+      ...tags,
+    ],
+    content: '',
+    sig: '',
+  ),
+);

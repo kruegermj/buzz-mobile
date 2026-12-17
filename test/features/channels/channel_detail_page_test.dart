@@ -160,6 +160,7 @@ import 'package:buzz/shared/widgets/skeleton.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../helpers/message_link_finders.dart';
+import '../../helpers/relay_roster.dart';
 import '../../helpers/thread_ids.dart';
 import '../../helpers/widget_helpers.dart';
 
@@ -182,8 +183,6 @@ part 'channel_detail_page_test/conversation_path_tests.dart';
 part 'channel_detail_page_test/conversation_path_work_tests.dart';
 part 'channel_detail_page_test/joined_typing_tests.dart';
 
-/// The relay's own key, which signs member lists.
-const _relayKey = 'relay';
 const _channelId = '11111111-2222-4333-8444-555555555555';
 const _huddleChannelId = '8d764100-fd8f-44cf-9c98-6d8fbd739b8c';
 const _otherChannelId = '22222222-3333-4444-8555-666666666666';
@@ -357,6 +356,10 @@ Widget _buildTestable({
   _FakeChannelsNotifier? channelsNotifier,
   List<NavigatorObserver> navigatorObservers = const [],
   Future<List<ChannelMember>> Function()? loadMembers,
+
+  /// The roster reads again when the session learns the relay's key, as the
+  /// real one does after a read that lacked it.
+  bool rosterRereadsWithRelayKey = false,
   List<UserProfile>? directoryPeople,
   ChannelActions Function(Ref ref)? createChannelActions,
   ReadStateNotifier? readStateNotifier,
@@ -518,9 +521,12 @@ Widget _buildTestable({
         ),
       ),
       if (!watchChannelMembershipUpdates)
-        channelMembersProvider(_channelId).overrideWith(
-          (ref) async => loadMembers != null ? loadMembers() : members,
-        ),
+        channelMembersProvider(_channelId).overrideWith((ref) async {
+          if (rosterRereadsWithRelayKey) {
+            ref.watch(relaySignerKeyProvider);
+          }
+          return loadMembers != null ? loadMembers() : members;
+        }),
       channelMembersProvider(_huddleChannelId).overrideWith(
         (ref) async => huddleMembersNotifier == null
             ? huddleMembers
@@ -628,7 +634,6 @@ Widget _buildTestable({
         ),
       if (huddleHumanCountLoader != null)
         huddleHumanCountProvider.overrideWithValue(huddleHumanCountLoader),
-      relaySignerProvider.overrideWith((ref) async => _relayKey),
       relayAuthorProvider.overrideWith(
         (ref, url) async =>
             loadRelayAuthor == null ? huddleRelayAuthor : loadRelayAuthor(url),
@@ -3335,36 +3340,16 @@ void main() {
       expect(find.byTooltip('Start Huddle'), findsNothing);
 
       relaySession.emitReplayedMembership(
-        NostrEvent(
-          id: 'membership-self',
-          pubkey: 'relay',
-          createdAt: 1,
-          kind: 39002,
-          tags: const [
-            ['d', _channelId],
-            ['p', 'self'],
-          ],
-          content: '',
-          sig: 'sig',
-        ),
+        relayMemberList(_channelId, [(pubkey: 'self', role: 'member')]),
       );
       await tester.pumpAndSettle();
       expect(find.byTooltip('Start Huddle'), findsNothing);
 
       relaySession.emitReplayedMembership(
-        NostrEvent(
-          id: 'membership-bot',
-          pubkey: 'relay',
-          createdAt: 2,
-          kind: 39002,
-          tags: const [
-            ['d', _channelId],
-            ['p', 'self'],
-            ['p', 'alice', '', 'bot'],
-          ],
-          content: '',
-          sig: 'sig',
-        ),
+        relayMemberList(_channelId, [
+          (pubkey: 'self', role: 'member'),
+          (pubkey: 'alice', role: 'bot'),
+        ], createdAt: 2),
       );
       await tester.pumpAndSettle();
       expect(find.byTooltip('Start Huddle'), findsNothing);
@@ -3432,6 +3417,62 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byTooltip('Start Huddle'), findsNothing);
+    });
+
+    testWidgets('a DM preload that failed for want of the relay key runs '
+        'again once the session learns it', (tester) async {
+      final userCache = _FakeUserCacheNotifier(const {});
+      final relaySession = _IdentityUpdateRelaySession();
+      var rosterReads = 0;
+      final dmChannel = Channel(
+        id: _channelId,
+        name: 'Agent DM',
+        channelType: 'dm',
+        visibility: 'private',
+        description: 'Direct message',
+        createdBy: 'self',
+        createdAt: DateTime(2025),
+        memberCount: 2,
+        participants: const ['Self', 'Agent'],
+        participantPubkeys: const ['self', 'agent'],
+        isMember: true,
+      );
+
+      await tester.pumpWidget(
+        _buildTestable(
+          messages: const [],
+          channel: dmChannel,
+          relaySessionNotifier: relaySession,
+          userCacheNotifier: userCache,
+          disableRetries: true,
+          rosterRereadsWithRelayKey: true,
+          loadMembers: () async {
+            rosterReads++;
+            if (relaySession.learnedKey == null) {
+              throw const RelaySignerUnavailable();
+            }
+            return [
+              ChannelMember(
+                pubkey: 'roster-member',
+                role: 'member',
+                joinedAt: DateTime(2025),
+              ),
+            ];
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(rosterReads, 1);
+      // The preload failed before it got as far as refreshing the DM's two.
+      expect(userCache.refreshes, isEmpty);
+
+      relaySession.learnRelayKey();
+      await tester.pumpAndSettle();
+
+      expect(rosterReads, 2);
+      expect(userCache.refreshes, [
+        ['self', 'agent'],
+      ]);
     });
 
     testWidgets('hides Huddle when a participant becomes an agent live', (
@@ -27134,7 +27175,7 @@ class _TestAppLifecycleNotifier extends AppLifecycleNotifier {
   void setLifecycle(AppLifecycleState value) => state = value;
 }
 
-class _TrackingRelaySession extends RelaySessionNotifier {
+class _TrackingRelaySession extends RelaySessionNotifier with TestRelaySigner {
   final visibleChannels = <String>[];
 
   @override
@@ -27190,7 +27231,8 @@ class _VoiceDmRelaySession extends _IdentityUpdateRelaySession {
   }
 }
 
-class _ReconnectingRelaySession extends RelaySessionNotifier {
+class _ReconnectingRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   final SessionStatus initialStatus;
   void setReconnecting() =>
       state = const SessionState(status: SessionStatus.reconnecting);
@@ -27294,11 +27336,19 @@ class _LinkedProfileConfig extends RelayConfigNotifier {
   );
 }
 
-class _IdentityUpdateRelaySession extends RelaySessionNotifier {
+class _IdentityUpdateRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   _IdentityUpdateRelaySession({this.profileRefresh});
 
   void setConnectionStatus(SessionStatus status) {
     state = SessionState(status: status);
+  }
+
+  /// The session finishes learning the relay's key.
+  String? learnedKey;
+  void learnRelayKey() {
+    learnedKey = testRelayKey;
+    ref.read(relaySignerKeyProvider.notifier).set(testRelayKey);
   }
 
   Object? huddleHistoryError;
@@ -27447,7 +27497,8 @@ class _IdentityUpdateRelaySession extends RelaySessionNotifier {
   }
 }
 
-class _ProfileSubscriptionRelaySession extends RelaySessionNotifier {
+class _ProfileSubscriptionRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   int profileSubscriptions = 0;
 
   @override
@@ -27510,7 +27561,8 @@ class _FlakyProfileRelaySession extends _ProfileSubscriptionRelaySession {
   }
 }
 
-class _HuddleReactionRelaySession extends RelaySessionNotifier {
+class _HuddleReactionRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   NostrFilter? reactionFilter;
   void Function(NostrEvent)? _reactionListener;
   var _nextEventId = 0;
@@ -27799,8 +27851,14 @@ class _FakeUserCacheNotifier extends UserCacheNotifier {
   Future<bool> preload(List<String> pubkeys) =>
       _preload?.call(pubkeys) ?? Future.value(true);
 
+  /// Each forced refresh, in order.
+  final refreshes = <List<String>>[];
+
   @override
-  Future<bool> refresh(List<String> pubkeys) => preload(pubkeys);
+  Future<bool> refresh(List<String> pubkeys) {
+    refreshes.add(pubkeys);
+    return preload(pubkeys);
+  }
 
   @override
   void requestLinked(Iterable<String> pubkeys) => preload(pubkeys.toList());
@@ -28384,7 +28442,8 @@ class _RecordingOrdinarySender implements SendMessage {
   }
 }
 
-class _SoloMetadataRelaySession extends RelaySessionNotifier {
+class _SoloMetadataRelaySession extends RelaySessionNotifier
+    with TestRelaySigner {
   final fixture =
       jsonDecode(File('test-fixtures/solo-creation.json').readAsStringSync())
           as Map<String, dynamic>;
@@ -28407,18 +28466,7 @@ class _SoloMetadataRelaySession extends RelaySessionNotifier {
   }) async {
     if (filter.kinds.contains(39002)) {
       return [
-        NostrEvent(
-          id: 'membership',
-          pubkey: 'relay',
-          createdAt: 1,
-          kind: 39002,
-          tags: [
-            ['d', _channelId],
-            ['p', creator],
-          ],
-          content: '',
-          sig: '',
-        ),
+        relayMemberList(_channelId, [(pubkey: creator, role: 'member')]),
       ];
     }
     if (filter.kinds.contains(39000)) {

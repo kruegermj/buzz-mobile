@@ -10,6 +10,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../helpers/relay_roster.dart';
+import '../../helpers/signed_event.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -434,7 +437,6 @@ ProviderContainer _container(
   overrides: [
     savedPrefsProvider.overrideWithValue(prefs),
     relaySessionProvider.overrideWith(() => session),
-    relaySignerProvider.overrideWith((ref) async => 'relay'),
     myPubkeyProvider.overrideWithValue(pubkey),
     relayConfigProvider.overrideWith(() => _Config(relay)),
   ],
@@ -447,7 +449,7 @@ class _Config extends RelayConfigNotifier {
   RelayConfig build() => RelayConfig(baseUrl: relay);
 }
 
-class _SnapshotSession extends RelaySessionNotifier {
+class _SnapshotSession extends RelaySessionNotifier with TestRelaySigner {
   _SnapshotSession(this.ids, {this.connected = true});
   List<String> ids;
   final bool connected;
@@ -471,15 +473,20 @@ class _SnapshotSession extends RelaySessionNotifier {
   void connect() => state = const SessionState(status: SessionStatus.connected);
   void disconnect() =>
       state = const SessionState(status: SessionStatus.disconnected);
-  NostrEvent event(int kind, List<List<String>> tags) => NostrEvent(
-    id: '$kind-${tags.first.last}',
-    pubkey: 'relay',
-    createdAt: 1,
-    kind: kind,
-    tags: tags,
-    content: '',
-    sig: 'sig',
-  );
+  NostrEvent event(int kind, List<List<String>> tags) {
+    final unsigned = NostrEvent(
+      id: '$kind-${tags.first.last}',
+      pubkey: testRelayKey,
+      createdAt: 1,
+      kind: kind,
+      tags: tags,
+      content: '',
+      sig: 'sig',
+    );
+    // Member lists are only trusted when the relay really signed them.
+    return kind == 39002 ? signedBy(testRelayKeys, unsigned) : unsigned;
+  }
+
   @override
   Future<List<NostrEvent>> queryRelay(
     List<NostrFilter> filters, {

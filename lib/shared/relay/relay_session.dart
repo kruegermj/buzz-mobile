@@ -30,6 +30,7 @@ import 'relay_reconnect_policy.dart';
 import 'read_state_snapshot.dart';
 import '../verified_profiles/verified_profile.dart';
 import 'relay_session_types.dart';
+import 'relay_signer.dart';
 import 'relay_socket.dart';
 import 'signed_event_relay.dart';
 import 'package:buzz/shared/crypto/event_signing.dart';
@@ -44,6 +45,8 @@ part 'relay_session_liveness.dart';
 part 'relay_session_test_hooks.dart';
 part 'relay_session_subscriptions.dart';
 part 'relay_session_snapshot.dart';
+part 'relay_session_info.dart';
+part 'relay_session_post.dart';
 
 class RelaySessionNotifier extends Notifier<SessionState> {
   RelaySessionNotifier({
@@ -128,6 +131,8 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   String? _connectedRelay;
   int _connectionGeneration = 0;
   int _contextGeneration = 0;
+  final _relayInfo = _RelayInfo();
+  RelaySignerKeyNotifier? _relaySignerKey;
   Object _liveSubscriptionOwner = Object();
   final Map<Object, String> _visibleChannelsByOwner = {};
   final Map<Object, Future<void> Function()> _beforePauseCallbacks = {};
@@ -154,6 +159,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   SessionState build() {
     final config = ref.watch(relayConfigProvider);
     _relayUrl = config.baseUrl;
+    _relaySignerKey = ref.read(relaySignerKeyProvider.notifier);
     // A switch names the next member before this session is rebuilt, so the
     // old community's in-flight replies must not be filed under it.
     _diagnostics = SignerDiagnosticReporter(
@@ -201,6 +207,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     List<NostrFilter> filters, {
     Duration timeout = const Duration(seconds: 8),
   }) => _postForEvents(
+    ref,
     '/query',
     filters.map((filter) => filter.toJson()).toList(),
     timeout: timeout,
@@ -214,6 +221,15 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   Future<List<NostrEvent>> fetchReadStateSnapshot({
     Duration timeout = const Duration(seconds: 8),
   }) => _fetchReadStateSnapshot(timeout: timeout);
+
+  /// The key the active relay signs its own events with (NIP-11 `self`), from
+  /// the document this session context fetches once. See [_relaySigner].
+  Future<String> relaySigner({Duration? timeout}) =>
+      _relaySigner(timeout: timeout);
+
+  /// Publishes the learned key, or clears it with null. No-op if unchanged.
+  /// Held from [build]: disposal may not use [ref].
+  void _publishRelaySigner(String? key) => _relaySignerKey?.set(key);
 
   /// Finds people by profile name, for typeahead surfaces.
   ///
@@ -245,7 +261,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
             fallback.relay != relay ||
             !_now().isBefore(fallback.until))) {
       try {
-        final events = await _postForEvents('/profiles/search', {
+        final events = await _postForEvents(ref, '/profiles/search', {
           'query': text,
           'limit': limit,
         }, timeout: timeout);
@@ -271,79 +287,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   static const _profileSearchQueryMax = 100;
   static const _profileSearchLimitMax = 100;
   ({String relay, DateTime until})? _profileSearchFallback;
-
-  /// POSTs [payload] as JSON to relay [path] with NIP-98 auth and decodes
-  /// the event array it answers.
-  Future<List<NostrEvent>> _postForEvents(
-    String path,
-    Object payload, {
-    required Duration timeout,
-  }) async {
-    if (_disposed || _ageRestricted) {
-      throw StateError('Relay session is unavailable');
-    }
-    final generation = _contextGeneration;
-    final config = ref.read(relayConfigProvider);
-    final url = Uri.parse(config.baseUrl).resolve(path).toString();
-    final bodyBytes = utf8.encode(jsonEncode(payload));
-    // Reuse the session transport on success. A timeout rotates immediately
-    // for new queries, then closes the retired client after its peers finish.
-    final response = await _httpQueryClient.post(
-      Uri.parse(url),
-      headers: {
-        'Authorization': buildNip98AuthHeader(
-          method: 'POST',
-          url: url,
-          bodyBytes: bodyBytes,
-          nsec: config.nsec,
-          pubkey: ref.read(myPubkeyProvider),
-        ),
-        'Content-Type': 'application/json',
-      },
-      body: bodyBytes,
-      timeout: timeout,
-      decorate: (client, active) => HostedRelayHttpClient(
-        ref.read(hostedRelayAuthProvider),
-        config,
-        inner: client,
-        canSend: () =>
-            active() && !_disposed && generation == _contextGeneration,
-      ),
-    );
-    bool retired() =>
-        _disposed || _ageRestricted || generation != _contextGeneration;
-    if (retired()) {
-      throw StateError('Relay query belongs to a retired session');
-    }
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      final body = relayResponseText(
-        response.bodyBytes,
-        response.headers['content-type'],
-      );
-      _activateRateLimitGateFromHttpError(body);
-      throw RelayQueryException(response.statusCode, body);
-    }
-    // Decoding runs off the UI isolate, so the session can retire meanwhile.
-    // A retired session reports that, not whatever its bytes decoded to.
-    final List<NostrEvent> events;
-    try {
-      events = await _queryDecoder(response);
-    } catch (error, stackTrace) {
-      if (retired()) {
-        throw StateError('Relay query belongs to a retired session');
-      }
-      _diagnostics.reportError(
-        error,
-        stackTrace,
-        operation: DiagnosticOperation.relayQuery,
-      );
-      rethrow;
-    }
-    if (retired()) {
-      throw StateError('Relay query belongs to a retired session');
-    }
-    return events;
-  }
 
   /// Fetch historical events matching [filter]. Sends REQ, collects events
   /// until EOSE, then resolves. One-shot subscription.
@@ -618,6 +561,9 @@ class RelaySessionNotifier extends Notifier<SessionState> {
         (_connectedRelay == config.baseUrl || state.reconnectAttempt > 0)) {
       _noteNetwork(NetworkEndpoint.relayReconnect);
     }
+    // A reconnect asks the relay for its document again: its key may have
+    // changed with the restart that dropped the connection.
+    if (_hasConnectedOnce) _resetRelayInfo();
     final generation = ++_connectionGeneration;
     // A replacement socket is unauthenticated until its AUTH completes.
     _socketConnected = false;
@@ -1211,6 +1157,10 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     _socket?.dispose();
     _socket = null;
     _httpQueryClient.close();
+    _relayInfo.reset();
+    // Riverpod forbids writing another provider while this one is disposed.
+    // The next context can't learn a key before this runs.
+    scheduleMicrotask(() => _publishRelaySigner(null));
   }
 }
 

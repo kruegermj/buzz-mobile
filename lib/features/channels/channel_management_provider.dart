@@ -400,6 +400,14 @@ final channelMembersProvider = FutureProvider.autoDispose
           ref.invalidateSelf();
         }
       });
+      // A read that couldn't learn the relay's key also re-reads once the
+      // session learns it, however it learns it.
+      var readFailed = false;
+      ref.listen(relaySignerKeyProvider, (previous, next) {
+        if (readFailed && previous == null && next != null) {
+          ref.invalidateSelf();
+        }
+      });
       final sessionState = ref.read(relaySessionProvider);
       if (sessionState.status != SessionStatus.connected) {
         final cachedMembers = snapshotCache.read(
@@ -424,13 +432,22 @@ final channelMembersProvider = FutureProvider.autoDispose
         return const [];
       }
       final session = ref.read(relaySessionProvider.notifier);
-      final relay = await readRelaySignerFor(ref, session);
-      final events = [
-        for (final event in await session.fetchHistory(
-          NostrFilters.channelMembers(channelId, relay: relay),
-        ))
-          if (isRelayMemberList(event, relay)) event,
-      ];
+      final List<NostrEvent> events;
+      try {
+        // The filter names the relay's key, so the history read can't start
+        // before it. The session shares one lookup of it, so only a first
+        // read in a session context waits for the relay's document.
+        final relay = await session.relaySigner();
+        events = await relayMemberLists(
+          await session.fetchHistory(
+            NostrFilters.channelMembers(channelId, relay: relay),
+          ),
+          relay,
+        );
+      } catch (_) {
+        readFailed = true;
+        rethrow;
+      }
       if (events.isEmpty) {
         snapshotCache.write(
           relayBaseUrl: relayBaseUrl,

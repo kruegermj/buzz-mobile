@@ -14,6 +14,7 @@ import 'package:buzz/shared/me/me_sync.dart';
 import 'package:buzz/shared/me/me_recovery.dart';
 import 'package:buzz/shared/relay/relay.dart';
 import 'package:buzz/shared/theme/theme_provider.dart';
+import '../../helpers/relay_roster.dart';
 
 class _Config extends RelayConfigNotifier {
   final RelayConfig config;
@@ -23,7 +24,7 @@ class _Config extends RelayConfigNotifier {
   void switchTo(RelayConfig next) => state = next;
 }
 
-class FakeRelay extends RelaySessionNotifier {
+class FakeRelay extends RelaySessionNotifier with TestRelaySigner {
   @override
   SessionState build() => const SessionState(status: SessionStatus.connected);
   void setStatus(SessionStatus status) => state = SessionState(status: status);
