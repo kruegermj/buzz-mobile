@@ -1656,6 +1656,12 @@ void main() {
             ['p', avery.public],
           ],
         );
+    bool metadataOfGroups(Map<dynamic, dynamic> f) =>
+        (f['kinds'] as List?)?.contains(39000) == true &&
+        ((f['#d'] as List?) ?? const []).any(ids.contains);
+    // The first read of the groups' metadata (from the writer, which an
+    // edit follow's registration asks for) is held, to see what is open then.
+    late final Completer<void> metadataHeld;
     final app = await AppJourney.start(
       tester,
       channels: {_general: 'general'},
@@ -1673,10 +1679,10 @@ void main() {
         app.relay.seed([
           for (final id in ids) roster(app.relay, id, phoneIn: true),
         ]);
+        metadataHeld = app.relay.delayQuery(metadataOfGroups);
       },
     );
     await app.openTab('Messages');
-    await app.settle(_listReads);
     Iterable<Set<String>> editReqs(int from) => [
       for (final req in app.relay.reqs.skip(from))
         for (final filter in req.skip(2).whereType<Map>())
@@ -1687,6 +1693,16 @@ void main() {
             if (((filter['#h'] as List?) ?? const []).any(ids.contains))
               {...?filter['#h'] as List?}.cast<String>(),
     ];
+    for (var i = 0; i < 50; i++) {
+      if ([
+        for (final query in app.relay.queries) ...query,
+      ].any(metadataOfGroups)) {
+        break;
+      }
+      await app.settle(const Duration(milliseconds: 100));
+    }
+    // Every batch of edit subscriptions is open before the metadata is read,
+    // so an edit made after that read is not missed.
     expect(editReqs(0).map((chunk) => chunk.length).toList()..sort(), [
       60,
       128,
@@ -1695,30 +1711,8 @@ void main() {
       128,
       128,
     ]);
-
-    // Every batch of edit subscriptions is open before the metadata is
-    // read, so an edit made after that read is not missed.
-    bool editsOfGroups(Map<dynamic, dynamic> f) =>
-        (f['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) == true &&
-        ((f['#h'] as List?) ?? const []).any(ids.contains);
-    bool metadataOfGroups(Map<dynamic, dynamic> f) =>
-        (f['kinds'] as List?)?.contains(39000) == true &&
-        ((f['#d'] as List?) ?? const []).any(ids.contains);
-    int indexOf(
-      bool Function(Map<dynamic, dynamic>) match, {
-      bool last = false,
-    }) {
-      final at = [
-        for (final (i, req) in app.relay.reqs.indexed)
-          if (req.skip(2).whereType<Map>().any(match)) i,
-      ];
-      return last ? at.last : at.first;
-    }
-
-    expect(
-      indexOf(editsOfGroups, last: true),
-      lessThan(indexOf(metadataOfGroups)),
-    );
+    metadataHeld.complete();
+    await app.settle(_listReads);
 
     // Ten groups drop the phone, which re-chunks the rest; the new chunks'
     // REQs are slow to be admitted. Before the first is, 135 more drop it:
@@ -2545,6 +2539,7 @@ void main() {
         release = app.relay.holdReq(readsOwnGroups);
         for (var i = 0; i < 20; i++) {
           app.relay.refuseReq(readsOwnGroups, 'error: unavailable');
+          app.relay.failQuery(readsOwnGroups);
         }
       },
     );
@@ -5396,9 +5391,79 @@ void main() {
         run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
         'eng',
       );
+      // A channel refresh before the replica has caught up reads the old
+      // version again: it must not take the group back to off.
+      await run.container.read(channelsProvider.notifier).refresh();
+      await app.settle(_listReads);
+      expect(
+        run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+        'eng',
+        reason: 'the older version replaced the edit',
+      );
+      // Once the replica has it too, nothing changes.
+      app.relay.catchUpReplicas();
+      await run.container.read(channelsProvider.notifier).refresh();
+      await app.settle(_listReads);
+      expect(
+        run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+        'eng',
+      );
       await app.quit();
     });
   }
+
+  // The follow of a group's edits is replayed on a new connection, and the
+  // relay may admit it after the refresh that connection brings has read the
+  // group's metadata. An admin turning mentions on in between is in neither
+  // the read nor the stream, which starts at registration.
+  testWidgets('a group turned mentionable between the reconnect refresh and '
+      'the relay admitting the edit follow starts receiving mentions', (
+    tester,
+  ) async {
+    final run = await startFollowingGroups(
+      tester,
+      groups: const [(_eng, 'eng')],
+      mentionable: false,
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
+    // The relay is slow to admit the replayed follow of edits.
+    final admit = app.relay.holdReq(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+          true,
+    );
+    app.relay.drop();
+    await app.settle(_listReads);
+    // The refresh of the new connection has read the groups: eng is off.
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
+    // An admin turns mentions on; the follow is not admitted yet.
+    app.relay.seed([
+      app.relay.sign(
+        kind: 39000,
+        author: run.relayKeys,
+        createdAt: run.clock + 10,
+        tags: [
+          ['d', _eng],
+          ['name', 'eng'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'eng'],
+          ['mentionable'],
+        ],
+      ),
+    ]);
+    await app.settle(const Duration(seconds: 1));
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
+    admit.complete();
+    await app.settle(_listReads);
+    expect(
+      run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+      'eng',
+    );
+    await app.quit();
+  });
 
   bool readsAddedNotices(Map<String, dynamic> filter) =>
       (filter['kinds'] as List?)?.contains(EventKind.memberAddedNotification) ==
@@ -5667,6 +5732,196 @@ void main() {
     ];
     expect(replays, hasLength(2));
     expect(replays, everyElement(lessThanOrEqualTo(designPing.createdAt)));
+    await app.quit();
+  });
+
+  // A group the phone joins gets its own follow of edits. While the relay is
+  // slow to admit it, another refresh reads the group's metadata (the first
+  // read is retired), an admin turns mentions on, and the follow is admitted
+  // within its first half second: the edit is in neither read nor stream.
+  testWidgets('a group turned mentionable after an overlapping refresh read '
+      'it, before the relay admits its first edit follow, starts receiving '
+      'mentions', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      groups: const [(_eng, 'eng')],
+      alsoBeforeLaunch: (app, relayKeys, avery) {
+        final now = fake_time.clock.now().millisecondsSinceEpoch ~/ 1000;
+        app.relay.seed([
+          app.relay.sign(
+            kind: 39000,
+            author: relayKeys,
+            createdAt: now - 1000,
+            tags: [
+              ['d', _design],
+              ['name', 'design'],
+              ['t', 'group'],
+              ['handle', 'design'],
+            ],
+          ),
+        ]);
+        _setRoster(app.relay, relayKeys, _design, [avery.public], at: now);
+      },
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    final admit = app.relay.holdReq(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+              true &&
+          (filter['#h'] as List?)?.contains(_design) == true,
+    );
+    // The phone joins design; its follow is held.
+    final now = fake_time.clock.now().millisecondsSinceEpoch ~/ 1000;
+    _setRoster(app.relay, run.relayKeys, _design, [
+      app.relay.pubkey,
+      run.avery.public,
+    ], at: now + 1);
+    app.relay.deliver(
+      app.relay.sign(
+        kind: EventKind.memberAddedNotification,
+        createdAt: now + 2,
+        author: run.relayKeys,
+        tags: [
+          ['p', app.relay.pubkey],
+          ['h', _design],
+          ['t', 'group'],
+        ],
+      ),
+    );
+    await app.settle(const Duration(milliseconds: 100));
+    // Another refresh reads the metadata, and the first read is retired.
+    unawaited(run.container.read(channelsProvider.notifier).refresh());
+    await app.settle(const Duration(milliseconds: 100));
+    expect(run.container.read(channelGroupsProvider)[_design]?.group, isNull);
+    // An admin turns mentions on, and the follow is admitted.
+    app.relay.seed([
+      app.relay.sign(
+        kind: 39000,
+        author: run.relayKeys,
+        createdAt: now + 20,
+        tags: [
+          ['d', _design],
+          ['name', 'design'],
+          ['t', 'group'],
+          ['t', 'mentionable'],
+          ['handle', 'design'],
+          ['mentionable'],
+        ],
+      ),
+    ]);
+    admit.complete();
+    await app.settle(_listReads);
+    expect(
+      run.container.read(channelGroupsProvider)[_design]?.group?.handle,
+      'design',
+    );
+    await app.quit();
+  });
+
+  // The follow of a group's edits registers while a refresh is reading the
+  // rosters, after a metadata read of the reconnect has found the group off
+  // and an admin has turned it on, with a replica still showing it off. The
+  // registration is what says there may be an edit no read has seen.
+  testWidgets('a group turned mentionable before its edit follow registers '
+      'during a later refresh’s roster read, with a replica still showing it '
+      'off, starts receiving mentions', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      groups: const [(_eng, 'eng')],
+      mentionable: false,
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    final admit = app.relay.holdReq(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+          true,
+    );
+    app.relay.drop();
+    await app.settle(_listReads);
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
+    // Another refresh, its roster read held.
+    final rosters = app.relay.delayQuery(readsGroupRoster);
+    unawaited(run.container.read(channelsProvider.notifier).refresh());
+    await app.settle(const Duration(milliseconds: 200));
+    // An admin turns mentions on: the writer has it, a replica does not.
+    final turnedOn = app.relay.sign(
+      kind: 39000,
+      author: run.relayKeys,
+      createdAt: run.clock + 10,
+      tags: [
+        ['d', _eng],
+        ['name', 'eng'],
+        ['t', 'group'],
+        ['t', 'mentionable'],
+        ['handle', 'eng'],
+        ['mentionable'],
+      ],
+    );
+    app.relay.seed([turnedOn]);
+    app.relay.lagReplicas([turnedOn]);
+    admit.complete();
+    await app.settle(const Duration(milliseconds: 200));
+    rosters.complete();
+    await app.settle(_listReads);
+    expect(
+      run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+      'eng',
+    );
+    await app.quit();
+  });
+
+  // A replica that lacks the record of a group held as enabled is not the
+  // relay saying it has none: only the writer can take the group away.
+  testWidgets('a replica missing the metadata of an enabled group does not '
+      'turn it off, and the writer still can', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      groups: const [(_eng, 'eng')],
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    String? handle() =>
+        run.container.read(channelGroupsProvider)[_eng]?.group?.handle;
+    expect(handle(), 'eng');
+    // The record is on the writer, and not yet on the replica.
+    final record = app.relay.stored.lastWhere(
+      (event) => event.kind == 39000 && event.getTagValue('d') == _eng,
+    );
+    app.relay.lagReplicas([record]);
+    await run.container.read(channelsProvider.notifier).refresh();
+    await app.settle(const Duration(seconds: 30));
+    expect(handle(), 'eng');
+    // The writer has none either: the group is off.
+    app.relay.stored.remove(record);
+    await run.container.read(channelsProvider.notifier).refresh();
+    await app.settle(const Duration(seconds: 30));
+    expect(run.container.read(channelGroupsProvider), contains(_eng));
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
+    await app.quit();
+  });
+
+  // The relay answered, and has no metadata for a group the phone is in: it
+  // is off, as it always was, not held at the version last read.
+  testWidgets('a group the relay’s answer lacks goes off', (tester) async {
+    final run = await startFollowingGroups(
+      tester,
+      groups: const [(_eng, 'eng')],
+    );
+    final app = run.app;
+    await app.settle(_listReads);
+    expect(
+      run.container.read(channelGroupsProvider)[_eng]?.group?.handle,
+      'eng',
+    );
+    app.relay.stored.removeWhere(
+      (event) => event.kind == 39000 && event.getTagValue('d') == _eng,
+    );
+    await run.container.read(channelsProvider.notifier).refresh();
+    await app.settle(_listReads);
+    expect(run.container.read(channelGroupsProvider), contains(_eng));
+    expect(run.container.read(channelGroupsProvider)[_eng]?.group, isNull);
     await app.quit();
   });
 

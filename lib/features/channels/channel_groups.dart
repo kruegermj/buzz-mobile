@@ -22,12 +22,19 @@ class _GroupReads {
   int notices = 0;
   int noticesRead = 0;
 
-  /// The same for edits of a group's metadata, which no notice goes with
-  /// (an admin turning mentions on for a member already in): while the first
-  /// is ahead, every metadata read goes to the writer pool, a replica may
-  /// still show the group as off.
+  /// The same for what may have changed a group's metadata with no notice
+  /// (an admin turning mentions on for a member already in): an edit heard on
+  /// the follow, or the follow registering (each registration on a
+  /// connection says edits before it may be in no read and not in the
+  /// stream), or a replica's answer that cannot be taken as it stands. While
+  /// the first is ahead, every metadata read goes to the writer pool, a
+  /// replica may still show the group as it was, and a complete read that
+  /// installs having begun after the last of them catches the second up.
   int editsHeard = 0;
   int editsHeardRead = 0;
+
+  /// How many group reads are running, from their start to their answer.
+  int readsInFlight = 0;
 
   /// The fence a read is queued under, which has not started, so another
   /// trigger under it needs none.
@@ -165,6 +172,7 @@ class _GroupReads {
     noticesRead = 0;
     editsHeard = 0;
     editsHeardRead = 0;
+    readsInFlight = 0;
     joinTimesPending = false;
     editsRetry.cancel();
     queued = null;
@@ -180,6 +188,14 @@ class _GroupReads {
 /// What the viewer's membership notices say: when it joined each group it is
 /// in, and the groups whose latest notice is a leave.
 typedef _GroupNotices = ({Map<String, int> joinedAt, Map<String, int> leftAt});
+
+/// The mentionable groups a metadata read found, and the `created_at` of the
+/// newest kind:39000 it saw of each group it answered for.
+typedef _GroupMetadata = ({
+  Map<String, MentionableGroup> groups,
+  Map<String, int> at,
+  bool strong,
+});
 
 /// The viewer's groups as one read saw them. [complete] is false when some
 /// part of the read failed, so the groups are read again later. [notices] is
@@ -754,10 +770,37 @@ extension _ChannelGroupReads on ChannelsNotifier {
     String myPk,
     String relaySelf,
   ) async {
+    // The count belongs to the community and identity the read began in: a
+    // switch resets it, and a read of the old one touches neither it nor the
+    // new one's reads.
+    final scope = _groups.scopes;
+    _groups.readsInFlight++;
+    try {
+      return await _readGroupsNow(fence, session, myPk, relaySelf);
+    } finally {
+      if (scope == _groups.scopes) {
+        assert(_groups.readsInFlight > 0);
+        _groups.readsInFlight--;
+        // A read that was retired installs nothing, so an edit it was to
+        // cover is read for once more, unless a newer read is running to do
+        // it.
+        if (!fence.isCurrent &&
+            _groups.readsInFlight == 0 &&
+            _groups.editsHeard > _groups.editsHeardRead) {
+          _readGroupsSoon();
+        }
+      }
+    }
+  }
+
+  Future<_GroupsRead?> _readGroupsNow(
+    _ChannelRefreshFence fence,
+    RelaySessionNotifier session,
+    String myPk,
+    String relaySelf,
+  ) async {
     final noticeCount = _groups.notices;
     final strong = noticeCount > _groups.noticesRead;
-    final editCount = _groups.editsHeard;
-    final strongMetadata = strong || editCount > _groups.editsHeardRead;
     try {
       // A group roster read opts in with `#t: ["group"]`: groups are
       // named-only, so an untagged read never lists them.
@@ -805,6 +848,11 @@ extension _ChannelGroupReads on ChannelsNotifier {
           (strong ||
               _groups.joinTimesPending ||
               !setEquals(ids, previous.keys.toSet()));
+      // Taken as the metadata is asked for, not when the read began: an edit
+      // follow that registered meanwhile counts, and this read goes to the
+      // writer for it. One that registers after this is for the read to come.
+      final editCount = _groups.editsHeard;
+      final strongMetadata = strong || editCount > _groups.editsHeardRead;
       final metas = _readGroupMetadata(
         session,
         ids,
@@ -820,6 +868,14 @@ extension _ChannelGroupReads on ChannelsNotifier {
       final (metadata, noticed) = await _fenced(fence, (metas, times).wait);
       final joined = noticed?.joinedAt;
       _groups.joinTimesPending = needTimes && joined == null;
+      // A replica's answer can add to what is held or advance it, not take a
+      // group away: one that omits an enabled group is not confirmed, and the
+      // read comes again from the writer, which can.
+      final unconfirmed = [
+        for (final id in ids)
+          if (_unconfirmed(previous[id], metadata, id)) id,
+      ];
+      if (unconfirmed.isNotEmpty) _groups.editsHeard++;
       // A group the relay's answer lacks is off. When there is no answer,
       // nothing is known: a group keeps what it had, and one never read
       // stays unknown rather than off.
@@ -834,12 +890,16 @@ extension _ChannelGroupReads on ChannelsNotifier {
                 previous[id],
                 metadata: metadata,
                 id: id,
+                unconfirmed: unconfirmed.contains(id),
                 joinedAt: !needTimes || joined == null
                     ? previous[id]?.joinedAt
                     : joined[id],
               ),
         },
-        complete: metadata != null && !_groups.joinTimesPending,
+        complete:
+            metadata != null &&
+            !_groups.joinTimesPending &&
+            unconfirmed.isEmpty,
         notices: noticeCount,
         edits: editCount,
       );
@@ -855,30 +915,56 @@ extension _ChannelGroupReads on ChannelsNotifier {
   /// there is none, as it was ([previous]) or unknown.
   static MyGroup _groupOf(
     MyGroup? previous, {
-    required Map<String, MentionableGroup>? metadata,
+    required _GroupMetadata? metadata,
     required String id,
+    required bool unconfirmed,
     required int? joinedAt,
-  }) => metadata == null
+  }) => metadata == null || unconfirmed
       ? MyGroup(
           group: previous?.group,
           unknown: previous?.unknown ?? true,
           joinedAt: joinedAt,
+          metaAt: previous?.metaAt,
         )
-      : MyGroup(group: metadata[id], joinedAt: joinedAt);
+      // A group the relay's answer lacks is off, as at least as new as what
+      // was held: the answer says it has no metadata for it.
+      : MyGroup(
+          group: metadata.groups[id],
+          joinedAt: joinedAt,
+          metaAt: metadata.at[id] ?? previous?.metaAt,
+        );
+
+  /// Whether [metadata], a replica's answer, omits [id], a group held as
+  /// enabled: a replica missing a record is not the relay having none.
+  static bool _unconfirmed(
+    MyGroup? previous,
+    _GroupMetadata? metadata,
+    String id,
+  ) =>
+      metadata != null &&
+      !metadata.strong &&
+      !metadata.at.containsKey(id) &&
+      previous?.group != null;
 
   /// The mentionable groups among [ids], by id, from the relay's own
   /// metadata. Null when the read fails. A [strong] read goes to the writer,
   /// over HTTP (a WebSocket REQ reads replicas), as the roster read it follows
   /// did: a group just created or turned on may not be on a replica yet, and
   /// would install as off.
-  Future<Map<String, MentionableGroup>?> _readGroupMetadata(
+  Future<_GroupMetadata?> _readGroupMetadata(
     RelaySessionNotifier session,
     Set<String> ids,
     String relaySelf,
     _ChannelRefreshFence fence, {
     bool strong = false,
   }) async {
-    if (ids.isEmpty) return const {};
+    if (ids.isEmpty) {
+      return (
+        groups: const <String, MentionableGroup>{},
+        at: const <String, int>{},
+        strong: strong,
+      );
+    }
     // This runs after the follow of the groups' edits opened, which can
     // outlast a community switch: no request is sent for a retired read.
     if (!fence.isCurrent) return null;
@@ -908,7 +994,22 @@ extension _ChannelGroupReads on ChannelsNotifier {
                 : session.fetchHistory(filter);
           }(),
       ]);
-      return mentionableGroupsFromEvents(events.expand((e) => e), relaySelf);
+      final all = events.expand((e) => e).toList();
+      final at = <String, int>{};
+      // The newest version of each group the relay answered with, whether or
+      // not it is mentionable.
+      for (final event in all) {
+        final id = event.getTagValue('d');
+        if (event.kind != 39000 || event.pubkey != relaySelf || id == null) {
+          continue;
+        }
+        at[id] = max(at[id] ?? event.createdAt, event.createdAt);
+      }
+      return (
+        groups: mentionableGroupsFromEvents(all, relaySelf),
+        at: at,
+        strong: strong,
+      );
     } catch (error) {
       debugPrint('[ChannelsNotifier] group metadata failed: $error');
       return null;
@@ -1010,6 +1111,9 @@ extension _ChannelGroupReads on ChannelsNotifier {
       if (read != null) {
         _groups.noticesRead = max(_groups.noticesRead, read.notices);
         _groups.editsHeardRead = max(_groups.editsHeardRead, read.edits);
+        // Something that may have changed a group arrived after this read
+        // asked for the metadata: another read, from the writer, follows.
+        if (_groups.editsHeard > _groups.editsHeardRead) _readGroupsSoon();
       }
       _groups.retry.cancel();
       _groups.retryDue = false;
@@ -1042,137 +1146,5 @@ extension _ChannelGroupReads on ChannelsNotifier {
     } catch (error) {
       debugPrint('[ChannelsNotifier] group install failed: $error');
     }
-  }
-
-  /// Keeps one metadata-edit subscription per chunk of [ids]: an admin edit
-  /// (kind:9002) on a group the viewer is in, which makes the relay send its
-  /// metadata again, reads the groups again. Cheap: it names only the viewer's
-  /// own groups, replays nothing, and follows the set as it changes. One the
-  /// relay closes for capacity is retried with backoff, as the notice
-  /// subscriptions are; one it refuses for another reason would be refused
-  /// again, so the next group read (each launch, resume, reconnect and change)
-  /// is what tries it afresh.
-  Future<void> _syncGroupEdits(
-    Set<String> ids, {
-    bool reopening = false,
-    _ChannelRefreshFence? fence,
-  }) async {
-    var opened = false;
-    final generation = ++_groups.editsGeneration;
-    _groups.wanted = ids;
-    final desired = {
-      for (final chunk in chunkChannelIdsForLiveSubscriptions(ids))
-        _liveChunkKey(chunk): chunk,
-    };
-    _groups.wantedKeys = desired.keys.toSet();
-    for (final key in _groups.edits.keys.toList()) {
-      if (!desired.containsKey(key)) _groups.edits.remove(key)?.call();
-    }
-    final session = _lifecycleRef.read(relaySessionProvider.notifier);
-    for (final MapEntry(key: key, value: chunk) in desired.entries) {
-      // A newer sync has replaced the groups: what is left of this one's
-      // chunks is its to open, not this one's.
-      if (generation != _groups.editsGeneration) return;
-      // A read that a community switch retired opens no more follows (the
-      // teardown has cleared the ones it had).
-      if (fence != null && !fence.isCurrent) return;
-      if (_groups.edits.containsKey(key)) continue;
-      void Function() stop = () {};
-      void stopped() => stop();
-      _groups.edits[key] = stopped;
-      var interrupted = false;
-      var closed = false;
-      // Whether the subscription is registered: its first EOSE came, or the
-      // wait for it ended. [subscribeWithStatus] gives up after half a
-      // second, and a relay slow to admit the follow may read the group
-      // metadata before it does, so an edit landing in that gap is in
-      // neither the read nor the stream.
-      var registered = false;
-      var returned = false;
-      try {
-        stop = await session.subscribeWithStatus(
-          NostrFilter(
-            kinds: const [EventKind.nip29EditMetadata],
-            tags: {'#h': chunk},
-            limit: 0,
-          ),
-          (_) => _readGroupsSoon(edited: true),
-          onClosed: (message) {
-            closed = true;
-            if (identical(_groups.edits[key], stopped)) {
-              _groups.edits.remove(key);
-              if (_isRelayCapacityClose(message)) _retryGroupEdits();
-            }
-          },
-          // Edits sent while it was down are not replayed.
-          onStatusChanged: (status) {
-            if (status == RelaySubscriptionStatus.retrying) {
-              interrupted = true;
-            } else if (interrupted) {
-              interrupted = false;
-              _readGroupsSoon(edited: true);
-            } else if (!registered) {
-              // Registered after the wait ended: read the groups once more,
-              // coalesced with the other chunks'.
-              registered = true;
-              if (returned) _readGroupsSoon(edited: true);
-            }
-          },
-        );
-        returned = true;
-        opened = true;
-        final current = identical(_groups.edits[key], stopped);
-        if (!_lifecycleRef.mounted ||
-            !current ||
-            !_groups.wantedKeys.contains(key)) {
-          stop();
-          if (current) _groups.edits.remove(key);
-        }
-      } catch (error) {
-        if (identical(_groups.edits[key], stopped)) {
-          _groups.edits.remove(key);
-          if (!closed) _retryGroupEdits();
-        }
-        debugPrint('[ChannelsNotifier] group edits failed: $error');
-      }
-      if (!_lifecycleRef.mounted) return;
-    }
-    if (generation == _groups.editsGeneration) _groups.editsRetry.opened();
-    // Edits sent while it was down are not replayed: a reopening reads the
-    // groups, as the notice subscriptions' does.
-    if (reopening && opened) _readGroupsSoon(edited: true);
-  }
-
-  /// Reopens the edit follows the relay closed for capacity, on a backoff of
-  /// their own. Come due in the background or offline it waits, as the group
-  /// reads' retries do ([_resumeGroupRetry]).
-  void _retryGroupEdits() {
-    _groups.editsRetry.schedule(_reopenGroupEdits);
-  }
-
-  void _reopenGroupEdits() {
-    if (!_lifecycleRef.mounted) return;
-    if (!_lifecycleRef.read(appForegroundProvider) ||
-        _lifecycleRef.read(relaySessionProvider).status !=
-            SessionStatus.connected) {
-      _groups.editsDue = true;
-      return;
-    }
-    _groups.editsDue = false;
-    unawaited(
-      _syncGroupEdits(_groups.wanted, reopening: true, fence: _groups.fence),
-    );
-  }
-
-  void _clearGroupEdits() {
-    _groups.editsGeneration++;
-    _groups.editsDue = false;
-    _groups.wanted = const {};
-    _groups.wantedKeys = const {};
-    _groups.editsRetry.cancel();
-    for (final stop in _groups.edits.values.toList()) {
-      stop();
-    }
-    _groups.edits.clear();
   }
 }

@@ -47,6 +47,7 @@ part 'channel_member_snapshots.dart';
 part 'channels_provider_lifecycle.dart';
 part 'channel_list_changes.dart';
 part 'channel_groups.dart';
+part 'channel_group_edits.dart';
 part 'channels_provider_joins.dart';
 part 'channel_thread_follows.dart';
 part 'channel_latest_activity.dart';

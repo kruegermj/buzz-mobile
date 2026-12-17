@@ -383,24 +383,29 @@ Map<String, MentionableGroup> mentionableGroupsFromEvents(
 /// with none is off (not mentionable, or archived) when the relay answered,
 /// and [unknown] when a read of it failed: nothing is known of it then, and it
 /// is never taken for off. [joinedAt] is the time in Unix seconds the viewer
-/// joined it (null when no kind:44100 notice says).
+/// joined it (null when no kind:44100 notice says). [metaAt] is the
+/// `created_at` of the kind:39000 metadata [group] (or its being off) was read
+/// from, null when none was: the version [ChannelGroupsNotifier.install]
+/// keeps a read from rolling back.
 @immutable
 class MyGroup {
   final MentionableGroup? group;
   final bool unknown;
   final int? joinedAt;
+  final int? metaAt;
 
-  const MyGroup({this.group, this.unknown = false, this.joinedAt});
+  const MyGroup({this.group, this.unknown = false, this.joinedAt, this.metaAt});
 
   @override
   bool operator ==(Object other) =>
       other is MyGroup &&
       other.group == group &&
       other.unknown == unknown &&
-      other.joinedAt == joinedAt;
+      other.joinedAt == joinedAt &&
+      other.metaAt == metaAt;
 
   @override
-  int get hashCode => Object.hash(group, unknown, joinedAt);
+  int get hashCode => Object.hash(group, unknown, joinedAt, metaAt);
 }
 
 /// The groups the viewer is in, by id. Written only by the channel list's
@@ -421,9 +426,31 @@ class ChannelGroupsNotifier extends Notifier<Map<String, MyGroup>> {
   }
 
   /// Installs [groups] read for [scope], unless the scope has changed since.
+  /// A group's metadata installs only if it is at least as new as the version
+  /// held (see [MyGroup.metaAt]), whichever read it came from, a replica's or
+  /// the writer's, a refresh's or a retry's: an older one keeps what is held
+  /// and takes only the join time the read found.
   void install(String scope, Map<String, MyGroup> groups) {
-    if (scope != _scope || mapEquals(state, groups)) return;
-    state = groups;
+    if (scope != _scope) return;
+    final next = {
+      for (final entry in groups.entries)
+        entry.key: _notOlder(state[entry.key], entry.value),
+    };
+    if (mapEquals(state, next)) return;
+    state = next;
+  }
+
+  static MyGroup _notOlder(MyGroup? held, MyGroup read) {
+    final heldAt = held?.metaAt;
+    final readAt = read.metaAt;
+    if (held == null || heldAt == null) return read;
+    if (readAt != null && readAt >= heldAt) return read;
+    return MyGroup(
+      group: held.group,
+      unknown: held.unknown,
+      joinedAt: read.joinedAt,
+      metaAt: heldAt,
+    );
   }
 }
 

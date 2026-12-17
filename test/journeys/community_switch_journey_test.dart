@@ -6,6 +6,7 @@ import 'package:buzz/features/activity/activity_provider.dart';
 import 'package:buzz/features/channels/channel_mutes/channel_mutes_provider.dart';
 import 'package:buzz/features/channels/channel_mutes/channel_mutes_storage.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
+import 'package:buzz/features/channels/mentions/mentionable_groups_provider.dart';
 import 'package:buzz/features/home/catch_up_page.dart';
 import 'package:buzz/features/channels/channels_page.dart';
 import 'package:buzz/shared/community/community.dart';
@@ -738,6 +739,107 @@ void main() {
     secondDocument.complete();
     await app.settle(const Duration(seconds: 14));
     expect(groupReads(other), isEmpty);
+    await app.quit();
+  });
+
+  // A read of the groups of the community left behind is still out when the
+  // phone switches. It ends in the new one, and must not leave that one's
+  // count of running reads wrong: a registration of the follow of a group's
+  // edits there, with an edit the read missed, still reads the group again.
+  testWidgets('a group read of the community left behind, ending after a '
+      'switch, does not stop an edit follow in the new one from reading', (
+    tester,
+  ) async {
+    final relayKeys = nostr.Keys.generate();
+    final teammate = nostr.Keys.generate();
+    const eng = '55555555-5555-4555-8555-555555555555';
+    const design = '66666666-6666-4666-8666-666666666666';
+    NostrEvent metadata(
+      FakeRelay relay,
+      String id,
+      String name,
+      int at, {
+      bool on = false,
+    }) => relay.sign(
+      kind: 39000,
+      author: relayKeys,
+      createdAt: at,
+      tags: [
+        ['d', id],
+        ['name', name],
+        ['t', 'group'],
+        if (on) ['t', 'mentionable'],
+        ['handle', name],
+        if (on) ['mentionable'],
+      ],
+    );
+    NostrEvent roster(FakeRelay relay, String id) => relay.sign(
+      kind: 39002,
+      author: relayKeys,
+      tags: [
+        ['d', id],
+        ['t', 'group'],
+        ['p', relay.pubkey],
+        ['p', teammate.public],
+      ],
+    );
+    bool readsRosters(Map<String, dynamic> filter) =>
+        (filter['kinds'] as List?)?.contains(39002) == true &&
+        (filter['#t'] as List?)?.contains('group') == true;
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    late final Completer<void> oldRoster;
+    final (app, other, _, second) = await _start(
+      tester,
+      overrides: [
+        verifiedProfileDiscoveryFetchProvider.overrideWith(
+          (ref) =>
+              () async => {
+                'self': relayKeys.public,
+                'supported_extensions': ['buzz-mentionable-groups'],
+              },
+        ),
+      ],
+      seed: (app) {
+        app.relay.seed([
+          metadata(app.relay, eng, 'eng', now - 1000, on: true),
+          roster(app.relay, eng),
+        ]);
+        oldRoster = app.relay.delayQuery(readsRosters);
+      },
+    );
+    // The new community has a group that is off, and its edit follow is slow
+    // to be admitted.
+    other.seed([
+      metadata(other, design, 'design', now - 1000),
+      roster(other, design),
+    ]);
+    final admit = other.holdReq(
+      (filter) =>
+          (filter['kinds'] as List?)?.contains(EventKind.nip29EditMetadata) ==
+          true,
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(App)),
+      listen: false,
+    );
+    await app.settle(const Duration(milliseconds: 500));
+    await container
+        .read(communityListProvider.notifier)
+        .switchCommunity(second.id);
+    await app.settle(const Duration(seconds: 3));
+    expect(container.read(activeCommunityProvider).value?.id, second.id);
+    expect(container.read(channelGroupsProvider)[design]?.group, isNull);
+    // The old community's read ends.
+    oldRoster.complete();
+    await app.settle(const Duration(seconds: 2));
+    // An admin turns the group on in the new one, and the follow is admitted.
+    other.seed([metadata(other, design, 'design', now + 20, on: true)]);
+    admit.complete();
+    await app.settle(const Duration(seconds: 10));
+    expect(
+      container.read(channelGroupsProvider)[design]?.group?.handle,
+      'design',
+    );
     await app.quit();
   });
 }
