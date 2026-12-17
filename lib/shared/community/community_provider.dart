@@ -113,7 +113,9 @@ typedef CommunitySnapshotWriter =
 final communitySnapshotWriterProvider = Provider<CommunitySnapshotWriter>((
   ref,
 ) {
-  return registerBuzzPushCommunitySnapshot;
+  final openStore = ref.read(shownMessageStoreOpenerProvider);
+  return (communities) =>
+      registerBuzzPushCommunitySnapshot(communities, openStore: openStore);
 });
 
 final _communitySnapshotSyncProvider = Provider<_CommunitySnapshotSync>((ref) {
@@ -839,7 +841,7 @@ class CommunityListNotifier extends AsyncNotifier<List<Community>> {
         // Before the switch is saved, so no publication can start from the
         // old record: the first wake would reach back into the time push was
         // off and notify for messages sent then.
-        await recordAndroidPushBaseline(
+        await recordPushBaseline(
           ref.read(shownMessageStoreOpenerProvider),
           id,
           restart: true,

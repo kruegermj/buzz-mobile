@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
@@ -49,7 +50,7 @@ const pushWakeMaxMessagePages = 5;
 /// How long the relay keeps a wake deliverable after its message was sent
 /// (`EVENT_USEFUL_SECS` in the relay's push runtime). No wake is caused by an
 /// older message.
-const pushWakeDeliveryWindow = Duration(hours: 1);
+const pushWakeDeliveryWindow = shownMessageRetention;
 
 /// How a notification is categorized, which is the Android channel the user
 /// may have silenced. A message in a direct-message channel is a
@@ -540,7 +541,8 @@ Future<void> _resolveCommunity(
           },
         );
 
-  // Reads [sources]' messages since [since], newest first, a page at a time.
+  // Reads [sources]' messages since [from] ([since] unless given), newest
+  // first, a page at a time.
   // A relay answers a filter's newest `limit` events, so when messages that
   // can't notify (already shown, muted, or my own) fill a page, an eligible
   // one may sit behind them: a source whose page came back full is read again
@@ -549,6 +551,7 @@ Future<void> _resolveCommunity(
   // leaves the read unfinished, and [busy] says the relay was busy (503).
   Future<({List<NostrEvent> events, bool complete, bool busy})> fetchMessages(
     List<_Source> sources, {
+    int? from,
     List<Map<String, dynamic>> firstPage = const [],
     required Duration Function() timeout,
   }) async {
@@ -569,7 +572,7 @@ Future<void> _resolveCommunity(
           for (final MapEntry(key: i, value: latest) in until.entries)
             {
               ...sources[i].query,
-              'since': since,
+              'since': from ?? since,
               'until': ?latest,
               'limit': limit,
               // A wake is for a message that has just arrived, which a lagging
@@ -692,7 +695,21 @@ Future<void> _resolveCommunity(
       );
       if (!groups.hasCandidates) return nothing;
       final joined = groups;
+      // Group mentions keep their own start, so an ordinary message shown
+      // first doesn't move it past one still waiting: a reorder window before
+      // the newest group mention shown, but never earlier than the relay
+      // keeps a wake deliverable, nor than the time push was last set up or
+      // turned back on, which no shown message moves.
+      final progress = await store.groupProgress(community.id);
+      int seconds(DateTime at) => at.millisecondsSinceEpoch ~/ 1000;
+      final groupSince = [
+        seconds(now.subtract(pushWakeDeliveryWindow)),
+        if (progress.floor case final floor?) seconds(floor),
+        if (progress.newestGroupMention case final shown?)
+          seconds(shown) - shownMessageReorderWindow.inSeconds,
+      ].reduce(max);
       final fetched = await fetchMessages(
+        from: groupSince,
         [
           for (final lease in leases)
             (
@@ -717,7 +734,8 @@ Future<void> _resolveCommunity(
             if (pushWakeGroupMatches(lease, event, groups)) lease,
         ];
         if (matching.isEmpty || !_hasValidIdAndSignature(event)) continue;
-        // A message already shown needs no rosters read again.
+        // A message already shown, as a group mention or otherwise, needs no
+        // rosters read again.
         final shown = await store
             .isShown(
               community.id,
@@ -778,10 +796,17 @@ Future<void> _resolveCommunity(
     // wakes see messages they have already shown.
     final claimed = run.claimed[community.id] = <PushWakeNotification>[];
     final senders = <String, String>{};
-    // Claims [messages] oldest first, and says whether it got through them.
+    // Claims [messages] oldest first, as [groupMention]s when they are, and
+    // says whether it got through them.
     Future<bool> claimAll(
-      List<({NostrEvent event, PushWakeCategory category})> messages,
-    ) async {
+      List<({NostrEvent event, PushWakeCategory category})> messages, {
+      bool groupMention = false,
+    }) async {
+      // Whether an ordinary read can return [event]: some lease's filter
+      // selects it, as the relay answers that filter.
+      bool ordinary(NostrEvent event) => subscriptions.any(
+        (subscription) => pushFilterMatches(subscription.filter, event),
+      );
       for (final (:event, :category) in messages) {
         // Stop at the deadline. Messages not yet claimed stay unclaimed, so
         // the next wake gets them, and the ones already claimed are still
@@ -797,7 +822,13 @@ Future<void> _resolveCommunity(
         final bool won;
         run.claiming[community.id] = event;
         try {
-          won = await store.claim(community.id, event.id, createdAt);
+          won = await store.claim(
+            community.id,
+            event.id,
+            createdAt,
+            groupMention: groupMention,
+            groupOnly: groupMention && !ordinary(event),
+          );
         } on Object {
           return false;
         } finally {
@@ -849,6 +880,7 @@ Future<void> _resolveCommunity(
               for (final event in groups.events)
                 (event: event, category: PushWakeCategory.mention),
             ]),
+            groupMention: true,
           ) &&
           complete &&
           groups.complete;

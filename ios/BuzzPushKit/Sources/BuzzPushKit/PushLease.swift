@@ -18,6 +18,10 @@ public struct PushLeaseCommunity: Codable, Equatable, Sendable {
   /// `buzz-mentionable-groups`). A wake looks for group mentions only then;
   /// nil, as in a snapshot that predates it, is no.
   public let relayMentionableGroups: Bool?
+  /// When the app last turned push on for the community (Unix seconds), the
+  /// floor group mention reads never reach back before. Nil from an app that
+  /// predates it: the extension then uses its own first push.
+  public let pushEnabledAt: Int?
   public let pubkey: String?
   /// Identity of this local sign-in, renewed after account removal.
   public var notificationSessionID: String?
@@ -29,6 +33,7 @@ public struct PushLeaseCommunity: Codable, Equatable, Sendable {
     relayUrl: String,
     relayMetadataPubkey: String? = nil,
     relayMentionableGroups: Bool? = nil,
+    pushEnabledAt: Int? = nil,
     pubkey: String?,
     policies: [PushResolutionPolicy],
     notificationSessionID: String? = nil
@@ -38,6 +43,7 @@ public struct PushLeaseCommunity: Codable, Equatable, Sendable {
     self.relayUrl = relayUrl
     self.relayMetadataPubkey = relayMetadataPubkey
     self.relayMentionableGroups = relayMentionableGroups
+    self.pushEnabledAt = pushEnabledAt
     self.pubkey = pubkey
     self.policies = policies
     self.notificationSessionID = notificationSessionID

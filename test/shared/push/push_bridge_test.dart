@@ -1,3 +1,5 @@
+import 'package:buzz/shared/push/shown_message_store.dart';
+import 'dart:io';
 import 'dart:async';
 
 import 'package:buzz/shared/community/community.dart';
@@ -189,6 +191,94 @@ void main() {
       expect(pushEndpointGrants.value.single.endpointGrant, 'new-grant');
     },
   );
+
+  test('the snapshot tells the extension when push was turned on', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    debugReadPushFloors = true;
+    addTearDown(() => debugReadPushFloors = false);
+    final snapshots = <Object?>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_channel, (call) async {
+          expect(call.method, 'syncPushSnapshot');
+          snapshots.add(call.arguments);
+          return null;
+        });
+    final directory = Directory.systemTemp.createTempSync('floor-');
+    addTearDown(() => directory.deleteSync(recursive: true));
+    final enabledAt = DateTime.utc(2026, 11, 15, 11);
+    final store = DirectoryShownMessageStore(
+      directory,
+      now: () => enabledAt.add(const Duration(hours: 1)),
+    );
+    Community community(String id) => Community(
+      id: id,
+      name: 'Community',
+      relayUrl: 'wss://relay.example/',
+      pubkey: 'd' * 64,
+      pushNotificationsEnabled: true,
+      addedAt: DateTime.fromMillisecondsSinceEpoch(0),
+    );
+    // As enrollment records it; the second community predates it.
+    await store.recordBaseline('on', enabledAt);
+
+    await registerBuzzPushCommunitySnapshot([
+      community('on'),
+      community('older'),
+    ], openStore: () async => store);
+
+    final exported = {
+      for (final c in (snapshots.single! as Map)['communities'] as List)
+        (c as Map)['id']: c['pushEnabledAt'],
+    };
+    expect(exported, {
+      'on': enabledAt.millisecondsSinceEpoch ~/ 1000,
+      'older': null,
+    });
+  });
+
+  test('a stalled push floor lookup neither holds up enrollment nor the '
+      'snapshot', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    debugReadPushFloors = true;
+    addTearDown(() => debugReadPushFloors = false);
+    final snapshots = <Object?>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(_channel, (call) async {
+          switch (call.method) {
+            case 'enrollPush':
+              return _grantMap('new-grant');
+            case 'endpointGrants':
+              return [_grantMap('new-grant')];
+            case 'syncPushSnapshot':
+              snapshots.add(call.arguments);
+              return null;
+          }
+          fail('Unexpected method ${call.method}');
+        });
+
+    final grant = await enrollBuzzPush(
+      'wss://relay.example/',
+      'https://gateway.example/',
+      communitiesForSnapshotRefresh: [
+        Community(
+          id: 'community-id',
+          name: 'Community',
+          relayUrl: 'wss://relay.example/',
+          pubkey: 'd' * 64,
+          pushNotificationsEnabled: true,
+          addedAt: DateTime.fromMillisecondsSinceEpoch(0),
+        ),
+      ],
+      // A record that never opens.
+      openShownStore: () => Completer<ShownMessageStore>().future,
+    );
+
+    expect(grant!.endpointGrant, 'new-grant');
+    final community =
+        ((snapshots.single! as Map)['communities'] as List).single as Map;
+    expect(community['id'], 'community-id');
+    expect(community.containsKey('pushEnabledAt'), isFalse);
+  });
 
   test('a community that opted out enrolls nothing', () async {
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;

@@ -507,15 +507,26 @@ class SlowShownMessageStore implements ShownMessageStore {
   Future<bool> claim(
     String community,
     String eventId,
-    DateTime createdAt,
-  ) async {
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  }) async {
     await Future<void>.delayed(delay);
-    return _inner.claim(community, eventId, createdAt);
+    return _inner.claim(
+      community,
+      eventId,
+      createdAt,
+      groupMention: groupMention,
+    );
   }
 
   @override
   Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
       _inner.isShown(community, eventId, createdAt);
+
+  @override
+  Future<ShownGroupProgress> groupProgress(String community) =>
+      _inner.groupProgress(community);
 
   @override
   Future<void> recordShown(
@@ -556,14 +567,26 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
   Future<bool> claim(
     String community,
     String eventId,
-    DateTime createdAt,
-  ) async {
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  }) async {
     if (eventId != this.eventId) {
-      return _inner.claim(community, eventId, createdAt);
+      return _inner.claim(
+        community,
+        eventId,
+        createdAt,
+        groupMention: groupMention,
+      );
     }
     entered = true;
     await release;
-    final won = await _inner.claim(community, eventId, createdAt);
+    final won = await _inner.claim(
+      community,
+      eventId,
+      createdAt,
+      groupMention: groupMention,
+    );
     _recorded.complete(won);
     return won;
   }
@@ -571,6 +594,10 @@ class HeldClaimShownMessageStore implements ShownMessageStore {
   @override
   Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
       _inner.isShown(community, eventId, createdAt);
+
+  @override
+  Future<ShownGroupProgress> groupProgress(String community) =>
+      _inner.groupProgress(community);
 
   @override
   Future<void> recordShown(
@@ -601,16 +628,31 @@ class FailingShownMessageStore implements ShownMessageStore {
   }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
-  Future<bool> claim(String community, String eventId, DateTime createdAt) {
+  Future<bool> claim(
+    String community,
+    String eventId,
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  }) {
     if (community == this.community && succeed-- <= 0) {
       throw const FileSystemException('No space left on device');
     }
-    return _inner.claim(community, eventId, createdAt);
+    return _inner.claim(
+      community,
+      eventId,
+      createdAt,
+      groupMention: groupMention,
+    );
   }
 
   @override
   Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
       _inner.isShown(community, eventId, createdAt);
+
+  @override
+  Future<ShownGroupProgress> groupProgress(String community) =>
+      _inner.groupProgress(community);
 
   @override
   Future<void> recordShown(
@@ -641,16 +683,31 @@ class StalledShownMessageStore implements ShownMessageStore {
   }) => _inner.recordBaseline(community, at, restart: restart);
 
   @override
-  Future<bool> claim(String community, String eventId, DateTime createdAt) {
+  Future<bool> claim(
+    String community,
+    String eventId,
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  }) {
     if (community == this.community && succeed-- <= 0) {
       return Completer<bool>().future;
     }
-    return _inner.claim(community, eventId, createdAt);
+    return _inner.claim(
+      community,
+      eventId,
+      createdAt,
+      groupMention: groupMention,
+    );
   }
 
   @override
   Future<bool> isShown(String community, String eventId, DateTime createdAt) =>
       _inner.isShown(community, eventId, createdAt);
+
+  @override
+  Future<ShownGroupProgress> groupProgress(String community) =>
+      _inner.groupProgress(community);
 
   @override
   Future<void> recordShown(

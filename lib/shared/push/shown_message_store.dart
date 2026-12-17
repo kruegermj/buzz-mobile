@@ -11,24 +11,70 @@ import 'package:path_provider/path_provider.dart';
 /// window the iOS notification cache uses (`presentationReorderWindow`).
 const shownMessageReorderWindow = Duration(minutes: 15);
 
-/// Starts [communityId]'s shown-message record at the time its Android push
-/// is set up, so a wake that comes long afterwards fetches from there and not
-/// only from its last 15 minutes. With [restart], as when the user turns push
-/// back on, it starts the record afresh even when one exists, so the first
-/// wake doesn't reach back into the time push was off. It does nothing on
-/// iOS, whose notification extension keeps its own record.
-Future<void> recordAndroidPushBaseline(
+/// How long a message's shown marker is kept: the longest look-back any wake
+/// reads, which is how long the relay keeps a wake deliverable after its
+/// message was sent (`EVENT_USEFUL_SECS` in the relay's push runtime). Group
+/// mentions are read that far back, so a message any read can still reach
+/// keeps its marker, whichever read showed it, and is never shown twice.
+const shownMessageRetention = Duration(hours: 1);
+
+/// Where a community's group mention reads start, from [ShownMessageStore.groupProgress]:
+/// the time push was last set up or turned back on ([floor]), which no shown
+/// message moves, and the newest group mention shown ([newestGroupMention]).
+typedef ShownGroupProgress = ({DateTime? floor, DateTime? newestGroupMention});
+
+/// Starts [communityId]'s shown-message record at the time its push is set
+/// up, so a wake that comes long afterwards fetches from there and not only
+/// from its last 15 minutes. With [restart], as when the user turns push back
+/// on, it starts the record afresh even when one exists, so the first wake
+/// doesn't reach back into the time push was off. Either way it writes the
+/// floor group mention reads never reach back before. On iOS only the floor
+/// is used: the app exports it to the notification extension in its snapshot
+/// (see [readPushFloors]), which keeps its own record otherwise.
+Future<void> recordPushBaseline(
   Future<ShownMessageStore> Function() openStore,
   String communityId, {
   bool restart = false,
   DateTime Function()? now,
 }) async {
-  if (defaultTargetPlatform != TargetPlatform.android) return;
-  await (await openStore()).recordBaseline(
+  Future<void> record() async => (await openStore()).recordBaseline(
     communityId,
     (now ?? DateTime.now)(),
     restart: restart,
   );
+  switch (defaultTargetPlatform) {
+    case TargetPlatform.android:
+      await record();
+    case TargetPlatform.iOS:
+      // Only the floor of group mention reads, which the extension then
+      // takes from its own first push instead, so slow or failing storage
+      // never holds up push.
+      try {
+        await record().timeout(const Duration(seconds: 2));
+      } on Object catch (error) {
+        debugPrint('Push floor not recorded: $error');
+      }
+    default:
+      return;
+  }
+}
+
+/// Each of [communityIds]' floors, the time push was last turned on for it
+/// (see [ShownGroupProgress]), for those that have one. A record that can't
+/// be read gives none.
+Future<Map<String, DateTime>> readPushFloors(
+  ShownMessageStore store,
+  Iterable<String> communityIds,
+) async {
+  final floors = <String, DateTime>{};
+  for (final id in communityIds) {
+    final floor = await store
+        .groupProgress(id)
+        .then<DateTime?>((progress) => progress.floor)
+        .catchError((Object _) => null);
+    if (floor != null) floors[id] = floor;
+  }
+  return floors;
 }
 
 /// The newest time recorded for a community, and whether that is only the
@@ -84,7 +130,25 @@ abstract interface class ShownMessageStore {
   /// than repeating it. For the same reason, a caller that stops waiting for a
   /// claim must report it as lost (`PushWakeResult.unreported`), even though
   /// the claim may yet return false and cost only a needless fallback.
-  Future<bool> claim(String community, String eventId, DateTime createdAt);
+  ///
+  /// A [groupMention] claim is the group mention reads' own: they keep their
+  /// own start ([groupProgress]), so it is not held to the reorder window of
+  /// other messages and doesn't move [newestShown]; it shares the same record
+  /// of what was shown, so an event shown either way is shown once.
+  ///
+  /// With [groupOnly], the group mention is one no ordinary read can return
+  /// (no lease's filter selects it), so its record is kept only as long as a
+  /// group read can reach it, however far back the ordinary reads start.
+  Future<bool> claim(
+    String community,
+    String eventId,
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  });
+
+  /// What a group mention read starts from: see [ShownGroupProgress].
+  Future<ShownGroupProgress> groupProgress(String community);
 
   /// Whether [eventId], created at [createdAt], is already recorded as shown
   /// (claimed or recorded). A read only: it records nothing. A wake asks it
@@ -126,6 +190,14 @@ Future<ShownMessageStore> openShownMessageStore() async {
 ///   future-dated message can't hold back later ones. Uncapped, its name is
 ///   derived from the message alone, so a later lost claim stops at it with
 ///   one exclusive create.
+/// - `g-<time>-<id>`, in the `w` subdirectory, a group mention claim's
+///   watermark: the group reads' own progress, which [newestShown] ignores.
+/// - `o-<time>-<id>`, beside a group mention's claim marker when no ordinary
+///   read can return the message, so the claim is kept only as long as a
+///   group read can reach it.
+/// - `f-<time>-<id>`, the floor: the time push was last set up or turned back
+///   on, written beside each baseline and never pruned, so no shown message
+///   moves the group reads' start before it.
 /// - `a-<time>-<id>`, written only when the watermark was capped, whose name
 ///   then depends on the clock: a wake has accounted for this message. A
 ///   later lost claim stops at it, so a future-dated message moves the
@@ -156,7 +228,9 @@ Future<ShownMessageStore> openShownMessageStore() async {
 /// follows the time in each name. For the claim and accounting markers that
 /// is the message's own time, not the capped watermark: a future-dated
 /// message still matches the fetch window after its watermark has aged out,
-/// so they must outlive that.
+/// so they must outlive that. Claim and accounting markers are also kept for
+/// [shownMessageRetention], since a group mention read reaches that far back;
+/// group watermarks follow the newest of them instead.
 class DirectoryShownMessageStore implements ShownMessageStore {
   DirectoryShownMessageStore(this._root, {DateTime Function()? now})
     : _now = now ?? DateTime.now;
@@ -223,7 +297,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
 
   static String _digits(int seconds) => seconds.toString().padLeft(12, '0');
 
-  static final _marker = RegExp(r'^([caw])-([0-9]{12})-([0-9a-f]{64})$');
+  static final _marker = RegExp(r'^([cawgfo])-([0-9]{12})-([0-9a-f]{64})$');
 
   static final _eventId = RegExp(r'^[0-9a-f]{64}$');
 
@@ -261,7 +335,9 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       );
       // Read the clock after listing the file: its writer read the clock
       // before creating it, so a valid baseline is never later than this.
-      if (_isBaseline(marker) && marker.seconds > _seconds(_now())) {
+      // The floor written beside a baseline is retired with it.
+      if ((_isBaseline(marker) || marker.kind == 'f') &&
+          marker.seconds > _seconds(_now())) {
         await _delete(entry);
         continue;
       }
@@ -301,18 +377,51 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     }
   }
 
-  /// Deletes markers of [all] older than [cutoff], as many as is left of
-  /// [community]'s budget. Failed deletes count too, so a directory where
-  /// deletes fail is still bounded.
+  /// Deletes the markers of [all] that no read can reach any more, as many
+  /// as is left of [community]'s budget. Failed deletes count too, so a
+  /// directory where deletes fail is still bounded.
+  ///
+  /// One rule: a marker goes once it is before where every read starts.
+  /// Watermarks follow [newestMessage], the newest shown message's, and group
+  /// watermarks the newest group mention's, each less the reorder window.
+  /// Claim and accounting markers, which say what was shown to every read,
+  /// stay until neither read can fetch their message: not before the ordinary
+  /// start, nor within [shownMessageRetention] (and its reorder window) of
+  /// now, which bounds the group reads and a baseline's start; one for a group
+  /// mention no ordinary read can return follows the group reads alone. The
+  /// floor stays.
   Future<void> _prune(
     String community,
-    Iterable<_Marker> all,
-    int cutoff,
-  ) async {
+    Iterable<_Marker> all, {
+    required int? newestMessage,
+  }) async {
+    final window = shownMessageReorderWindow.inSeconds;
+    final ordinary = newestMessage == null ? null : newestMessage - window;
+    final reachable =
+        _seconds(_now()) - shownMessageRetention.inSeconds - window;
+    final groups = [
+      for (final marker in all)
+        if (marker.kind == 'g') marker.seconds,
+    ];
+    final groupCutoff = groups.isEmpty ? 0 : groups.reduce(_max) - window;
+    // Group mentions no ordinary read can return.
+    final groupOnly = {
+      for (final marker in all)
+        if (marker.kind == 'o') marker.id,
+    };
     for (final marker in all) {
       final left = _pruneBudget[community] ?? maxPrunedPerWake;
       if (left <= 0) return;
-      if (marker.seconds < cutoff) {
+      final below = switch (marker.kind) {
+        'f' => 0,
+        'g' => groupCutoff,
+        'o' => reachable,
+        'c' || 'a' when groupOnly.contains(marker.id) => reachable,
+        'c' ||
+        'a' => ordinary != null && ordinary < reachable ? ordinary : reachable,
+        _ => ordinary ?? 0,
+      };
+      if (marker.seconds < below) {
         _pruneBudget[community] = left - 1;
         await _delete(marker.file);
       }
@@ -344,19 +453,13 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     final newestMessage = _newestMessage(all);
     _floor[community] = newestMessage;
     _pruneBudget[community] = maxPrunedPerWake;
-    if (newest == null) return null;
     // Every wake starts here, so a wake whose claims all lose, which never
-    // lists the directory, still cleans up. The deletes are bounded so a
-    // directory the app filled can't hold up the fetch that follows. Stale
-    // watermarks go first, since they are all a won claim lists. A baseline
-    // bounds the fetch but prunes nothing.
-    if (newestMessage != null) {
-      await _prune(
-        community,
-        all,
-        newestMessage - shownMessageReorderWindow.inSeconds,
-      );
-    }
+    // lists the directory, or that shows only group mentions, still cleans
+    // up. The deletes are bounded so a directory the app filled can't hold up
+    // the fetch that follows. Stale watermarks go first, since they are all a
+    // won claim lists. A baseline bounds the fetch but prunes nothing.
+    await _prune(community, all, newestMessage: newestMessage);
+    if (newest == null) return null;
     return (
       at: DateTime.fromMillisecondsSinceEpoch(newest * 1000, isUtc: true),
       baseline: all.every(
@@ -394,7 +497,7 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     // which reports it and lets the user retry.
     if (restart) {
       for (final marker in existing) {
-        if (!_isBaseline(marker)) continue;
+        if (!_isBaseline(marker) && marker.kind != 'f') continue;
         try {
           await marker.file.delete();
         } on PathNotFoundException {
@@ -404,20 +507,49 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     }
     final seconds = _seconds(at);
     final now = _seconds(_now());
-    await _file(
-      _watermarks(directory),
-      'w',
-      seconds < now ? seconds : now,
-      _baselineId,
-    ).create();
+    final capped = seconds < now ? seconds : now;
+    // The floor first: a baseline without one would let group reads reach
+    // back before it once a shown message passes it.
+    await _file(directory, 'f', capped, _baselineId).create();
+    await _file(_watermarks(directory), 'w', capped, _baselineId).create();
+  }
+
+  @override
+  Future<ShownGroupProgress> groupProgress(String community) async {
+    final all = await _listed(_directory(community), everything: true);
+    int? newest(String kind) {
+      final times = [
+        for (final marker in all)
+          if (marker.kind == kind) marker.seconds,
+      ];
+      return times.isEmpty ? null : times.reduce(_max);
+    }
+
+    DateTime? at(int? seconds) => seconds == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(seconds * 1000, isUtc: true);
+    // A record from before floors were written has none; its baseline, while
+    // it lasts, is the floor.
+    final baseline = [
+      for (final marker in all)
+        if (_isBaseline(marker)) marker.seconds,
+    ];
+    return (
+      floor: at(
+        newest('f') ?? (baseline.isEmpty ? null : baseline.reduce(_max)),
+      ),
+      newestGroupMention: at(newest('g')),
+    );
   }
 
   @override
   Future<bool> claim(
     String community,
     String eventId,
-    DateTime createdAt,
-  ) async {
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  }) async {
     _checkEventId(eventId);
     final directory = _directory(community);
     final watermarks = _watermarks(directory);
@@ -425,6 +557,24 @@ class DirectoryShownMessageStore implements ShownMessageStore {
     final created = _seconds(createdAt);
     final now = _seconds(_now());
     final capped = created > now;
+    if (groupMention) {
+      // The shared claim marker decides, so an event shown either way is
+      // shown once. Won, it moves only the group reads' progress, and the
+      // group reads' start has already bounded its age.
+      try {
+        await _file(directory, 'c', created, eventId).create(exclusive: true);
+      } on PathExistsException {
+        return false;
+      }
+      try {
+        await _file(watermarks, 'g', capped ? now : created, eventId).create();
+        // Without it the claim is only kept longer.
+        if (groupOnly) await _file(directory, 'o', created, eventId).create();
+      } on Object {
+        // Bookkeeping only: the group reads then start earlier.
+      }
+      return true;
+    }
     final watermark = _file(watermarks, 'w', capped ? now : created, eventId);
     final accounted = _file(directory, 'a', created, eventId);
     try {
@@ -483,8 +633,11 @@ class DirectoryShownMessageStore implements ShownMessageStore {
       final cutoff = _max(_newest(all) ?? 0, floor ?? 0) - window;
       // This claim just wrote its own watermark, so there is always a newest
       // message here, and a baseline never sets what is pruned.
-      final pruneBelow = _max(_newestMessage(all) ?? 0, floor ?? 0) - window;
-      await _prune(community, all, pruneBelow);
+      await _prune(
+        community,
+        all,
+        newestMessage: _max(_newestMessage(all) ?? 0, floor ?? 0),
+      );
       return created >= cutoff;
     } on Object {
       return true;

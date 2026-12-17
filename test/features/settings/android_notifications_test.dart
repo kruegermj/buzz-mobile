@@ -552,6 +552,10 @@ BuzzPushLeaseDescriptor _descriptorFor(String executorPubkey) =>
 /// real file I/O never completes under.
 class _MemoryShownStore implements ShownMessageStore {
   @override
+  Future<ShownGroupProgress> groupProgress(String community) async =>
+      (floor: null, newestGroupMention: null);
+
+  @override
   Future<bool> isShown(
     String community,
     String eventId,
@@ -581,8 +585,13 @@ class _MemoryShownStore implements ShownMessageStore {
   }
 
   @override
-  Future<bool> claim(String community, String eventId, DateTime createdAt) =>
-      throw UnimplementedError();
+  Future<bool> claim(
+    String community,
+    String eventId,
+    DateTime createdAt, {
+    bool groupMention = false,
+    bool groupOnly = false,
+  }) => throw UnimplementedError();
 
   @override
   Future<void> recordShown(

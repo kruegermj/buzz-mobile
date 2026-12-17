@@ -13,6 +13,7 @@ import 'android_push_gateway.dart';
 import 'android_push_keystore.dart';
 import 'push_lease_revocation_outbox.dart' show canonicalBuzzPushRelayOrigin;
 import 'push_snapshot.dart';
+import 'shown_message_store.dart';
 
 const _channel = MethodChannel('buzz/push');
 
@@ -443,6 +444,7 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   String relayUrl,
   String gatewayUrl, {
   List<Community>? communitiesForSnapshotRefresh,
+  Future<ShownMessageStore> Function() openShownStore = openShownMessageStore,
   String? relayPubkey,
   String? relayMetadataPubkey,
   bool relayMentionableGroups = false,
@@ -513,7 +515,10 @@ Future<BuzzPushEndpointGrant?> enrollBuzzPush(
   await readBuzzPushEndpointGrants();
   if (communitiesForSnapshotRefresh != null) {
     try {
-      await registerBuzzPushCommunitySnapshot(communitiesForSnapshotRefresh);
+      await registerBuzzPushCommunitySnapshot(
+        communitiesForSnapshotRefresh,
+        openStore: openShownStore,
+      );
       pushCommunitySnapshotError.value = null;
     } catch (error, stackTrace) {
       reportPushCommunitySnapshotError(error, stackTrace);
@@ -557,9 +562,21 @@ Future<void> purgeAgeRestrictedBuzzNotifications() async {
   await _channel.invokeMethod<void>('purgeAgeRestrictedNotifications');
 }
 
+/// Longest the snapshot export waits for the push floors it adds, before it
+/// exports without them.
+const pushFloorLookupDeadline = Duration(seconds: 2);
+
+/// Whether the snapshot export looks up push floors. Widget tests turn it off
+/// (see `test/flutter_test_config.dart`): fake time can't finish the file
+/// reads, so the lookup would always end at its deadline. Tests of the floors
+/// turn it back on.
+@visibleForTesting
+bool debugReadPushFloors = true;
+
 Future<void> registerBuzzPushCommunitySnapshot(
-  List<Community> communities,
-) async {
+  List<Community> communities, {
+  Future<ShownMessageStore> Function() openStore = openShownMessageStore,
+}) async {
   if (defaultTargetPlatform != TargetPlatform.iOS) return;
   try {
     // An unconfirmed opt-out stays in: until the relay confirms it,
@@ -567,6 +584,21 @@ Future<void> registerBuzzPushCommunitySnapshot(
     bool exported(Community community) =>
         community.pushNotificationsEnabled ||
         community.pushSubscriptionState.pendingTombstoneGeneration != null;
+    // When push was turned on, the floor of the extension's group mention
+    // reads. Optional: without it the extension uses its own, so the whole
+    // lookup, opening the record included, has one deadline, and a slow or
+    // failing record exports the snapshot without floors.
+    final floors = !debugReadPushFloors
+        ? <String, DateTime>{}
+        : await (() async {
+                final store = await openStore();
+                return readPushFloors(store, [
+                  for (final community in communities)
+                    if (exported(community)) community.id,
+                ]);
+              })()
+              .timeout(pushFloorLookupDeadline)
+              .catchError((Object _) => <String, DateTime>{});
     final snapshots = [
       for (final community in communities)
         if (exported(community))
@@ -576,6 +608,7 @@ Future<void> registerBuzzPushCommunitySnapshot(
             relayUrl: community.relayUrl,
             pubkey: community.pubkey ?? pubkeyFromNsec(community.nsec),
             subscriptions: community.pushSubscriptionState.authoritative,
+            pushEnabledAt: floors[community.id],
           ),
     ];
     final signingKeys = <String, String>{};

@@ -309,7 +309,8 @@ void main() {
   });
 
   group('stale records', () {
-    final stale = now.subtract(const Duration(minutes: 30));
+    // Older than any wake reads, so no read can reach them.
+    final stale = now.subtract(const Duration(minutes: 90));
     Iterable<String> files() => [
       for (final entry in directory.listSync(recursive: true))
         if (entry is File) entry.uri.pathSegments.last,
@@ -392,7 +393,11 @@ void main() {
         final later = now.add(const Duration(hours: 5));
         final wake = DirectoryShownMessageStore(directory, now: () => later);
         await wake.newestShown('community');
-        expect(left(ids), 3 * budget);
+        // With a watermark before them, the next fetch still reaches back to
+        // them, so they stay; with none, no read can reach them any more, so
+        // the wake starts pruning them, a budget at a time.
+        final kept = watermark ? 3 * budget : 2 * budget;
+        expect(left(ids), kept);
         final overrides = _StuckOverrides();
         final won = await IOOverrides.runWithIOOverrides(
           () => Future.wait([
@@ -410,7 +415,7 @@ void main() {
           overrides.listed.where((name) => name.startsWith('c-')),
           isEmpty,
         );
-        expect(left(ids), 3 * budget);
+        expect(left(ids), kept);
         // A recorded message not yet pruned still stops a claim.
         final unpruned = ids.firstWhere(
           (n) => files().any((name) => name.endsWith(_id(n))),
@@ -529,6 +534,95 @@ void main() {
         _StuckOverrides(_id(2)),
       );
       expect(won, isFalse);
+    });
+  });
+
+  group('group mentions', () {
+    Iterable<String> files() => [
+      for (final entry in directory.listSync(recursive: true))
+        if (entry is File) entry.uri.pathSegments.last,
+    ];
+
+    test('in a community that shows only them are pruned on every wake, '
+        'once no read can reach them', () async {
+      final enrolled = now.subtract(const Duration(hours: 3));
+      await DirectoryShownMessageStore(
+        directory,
+        now: () => enrolled,
+      ).recordBaseline('community', enrolled);
+      // Group mentions shown over the hours since, each as it arrived.
+      for (var n = 1; n <= 12; n++) {
+        final at = enrolled.add(Duration(minutes: 15 * n));
+        expect(
+          await DirectoryShownMessageStore(
+            directory,
+            now: () => at,
+          ).claim('community', _id(n), at, groupMention: true),
+          isTrue,
+        );
+      }
+
+      await open().newestShown('community');
+
+      final claims = files().where((name) => name.startsWith('c-')).toList()
+        ..sort();
+      // Only what a read can still reach: within the hour and its reorder
+      // window. The newest group mention is kept for the group start, and the
+      // floor stays.
+      expect(claims, [
+        for (var n = 7; n <= 12; n++)
+          'c-${_name(enrolled.add(Duration(minutes: 15 * n)), n)}',
+      ]);
+      expect(files().where((name) => name.startsWith('g-')), hasLength(2));
+      expect((await open().groupProgress('community')).floor, enrolled);
+    });
+
+    test('one no ordinary read can return follows the group reads alone; '
+        'one it can stays while the ordinary read reaches it', () async {
+      // One ordinary message long ago, so the ordinary read starts there.
+      final long = now.subtract(const Duration(hours: 4));
+      expect(
+        await DirectoryShownMessageStore(
+          directory,
+          now: () => long,
+        ).claim('community', _id(1), long),
+        isTrue,
+      );
+      final shown = now.subtract(const Duration(hours: 2));
+      final store = DirectoryShownMessageStore(directory, now: () => shown);
+      expect(
+        await store.claim(
+          'community',
+          _id(2),
+          shown,
+          groupMention: true,
+          groupOnly: true,
+        ),
+        isTrue,
+      );
+      expect(
+        await store.claim('community', _id(3), shown, groupMention: true),
+        isTrue,
+      );
+
+      await open().newestShown('community');
+
+      final claims = files().where((name) => name.startsWith('c-')).toSet();
+      expect(claims, {'c-${_name(long, 1)}', 'c-${_name(shown, 3)}'});
+      expect(files().where((name) => name.startsWith('o-')), isEmpty);
+    });
+
+    test('a floor written while the clock ran fast is retired with its '
+        'baseline', () async {
+      final fast = now.add(const Duration(hours: 2));
+      await DirectoryShownMessageStore(
+        directory,
+        now: () => fast,
+      ).recordBaseline('community', fast);
+
+      expect((await open().groupProgress('community')).floor, isNull);
+      expect(files().where((name) => name.startsWith('f-')), isEmpty);
+      expect(await open().newestShown('community'), isNull);
     });
   });
 
@@ -784,7 +878,9 @@ void main() {
       );
       expect(newest, (at: now, baseline: false));
       final baseline = sha256.convert('baseline'.codeUnits).toString();
+      // The restart's baseline, and the floor written beside it.
       expect(overrides.listed.where((name) => name.endsWith(baseline)), [
+        'f-${_name(now, 0).replaceFirst(_id(0), baseline)}',
         'w-${_name(now, 0).replaceFirst(_id(0), baseline)}',
       ]);
     });

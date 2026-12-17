@@ -86,6 +86,10 @@ public final class BuzzNotificationCache: @unchecked Sendable {
     /// Messages already shown in a notification, newest first. Optional so stores
     /// written before it existed still decode.
     var presented: [PresentedMessage]?
+    /// The first time this extension resolved a push for the scope, less the reorder
+    /// window: no shown message moves it. Group mention reads use it when the app
+    /// didn't say when push was turned on. Nil in stores written before it.
+    var floor: Int?
   }
 
   private struct PresentedMessage: Codable {
@@ -96,6 +100,10 @@ public final class BuzzNotificationCache: @unchecked Sendable {
     /// `createdAt` capped at the time it was shown, so a future-dated event can't hold
     /// back later messages.
     let watermark: Int
+    /// True for a group mention, whose newest one is where group reads continue
+    /// from. Nil for any other.
+    var group: Bool? = nil
+    var isGroup: Bool { group == true }
   }
 
   /// How far before the newest shown message a message may be and still be shown.
@@ -295,14 +303,19 @@ public final class BuzzNotificationCache: @unchecked Sendable {
   /// skipped. Broken storage must not hide messages, so a candidate whose store can't
   /// be read or written is returned without being recorded.
   ///
-  /// A candidate is recorded only through `commit`, which runs under the lock as the
-  /// very last step, after every other check, and is given the write itself: it writes
-  /// only while the claim still holds (the wake not cancelled, its session current)
-  /// and says whether it did, so a wake invalidated at any point before claims
-  /// nothing.
+  /// `groupMentions` candidates have already been bounded by ``groupStart(scope:)``, so
+  /// they are held only to what was shown, not to the reorder window of other messages,
+  /// which is measured against those messages alone; an event shown either way is never
+  /// shown again, since the shown entries are one set kept for
+  /// ``retentionSeconds``. A candidate is recorded only through `commit`, which runs under the
+  /// lock as the very last step, after every other check, and is given the write
+  /// itself: it writes only while the claim still holds (the wake not cancelled, its
+  /// session current) and says whether it did, so a wake invalidated at any point
+  /// before claims nothing.
   public func claimFirstUnpresented(
     _ candidates: [(event: VerifiedNostrEvent, scope: BuzzNotificationCacheScope)],
     scopes: [BuzzNotificationCacheScope],
+    groupMentions: Bool = false,
     commit: @escaping (Int, () throws -> Void) throws -> Bool = { _, write in
       try write()
       return true
@@ -316,8 +329,13 @@ public final class BuzzNotificationCache: @unchecked Sendable {
         shown[scope.directoryName] = result
         return result
       }
-      let newestShown = (scopes + candidates.map(\.scope))
-        .compactMap { try? presented($0).get().map(\.watermark).max() }.max()
+      let newestShown =
+        groupMentions
+        ? nil
+        : (scopes + candidates.map(\.scope))
+          .compactMap { scope in
+            try? presented(scope).get().filter { !$0.isGroup }.map(\.watermark).max()
+          }.max()
       let now = Int(now().timeIntervalSince1970)
       for (index, candidate) in candidates.enumerated() {
         let watermark = min(candidate.event.createdAt, now)
@@ -340,7 +358,8 @@ public final class BuzzNotificationCache: @unchecked Sendable {
             state.presented =
               [PresentedMessage(
                 id: candidate.event.id, createdAt: candidate.event.createdAt,
-                watermark: watermark)] + (state.presented ?? [])
+                watermark: watermark, group: groupMentions ? true : nil)]
+              + (state.presented ?? [])
           }
         } catch BuzzNotificationCacheError.revoked {
           continue
@@ -359,6 +378,40 @@ public final class BuzzNotificationCache: @unchecked Sendable {
   /// nothing, and a store that can't be read answers false.
   public func isPresented(_ event: VerifiedNostrEvent, scope: BuzzNotificationCacheScope) -> Bool {
     (try? access(scope) { $0.presented ?? [] })?.contains { $0.id == event.id } ?? false
+  }
+
+  /// How long a shown entry is kept: the longest look-back any read has, which is how
+  /// long the relay keeps a wake deliverable (`EVENT_USEFUL_SECS` in its push runtime).
+  public static let retentionSeconds = 3600
+
+  /// Records each of `scopes`' fallback floor, the first time it is seen, as now less
+  /// the reorder window. A floor dated after now, written while the clock ran fast,
+  /// is replaced. A scope that can't be written gets none.
+  public func recordFloors(_ scopes: [BuzzNotificationCacheScope]) {
+    let now = Int(now().timeIntervalSince1970)
+    for scope in scopes {
+      _ = try? locked {
+        if let floor = try unlockedAccess(scope, { $0.floor }), floor <= now { return }
+        try unlockedAccess(scope, write: true) {
+          $0.floor = Self.presentationCutoff(after: now)
+        }
+      }
+    }
+  }
+
+  /// Where group mention reads for `scope` start, besides the relay's delivery window:
+  /// the later of the floor and the newest group mention shown less the reorder
+  /// window. The floor is `enabledAt`, when the app turned push on, if it gave one,
+  /// and the scope's own otherwise; a time dated after now, written while the clock
+  /// ran fast, counts for nothing. Nil when nothing is known or the store can't be read.
+  public func groupStart(scope: BuzzNotificationCacheScope, enabledAt: Int?) -> Int? {
+    let now = Int(now().timeIntervalSince1970)
+    let state = try? access(scope) { state in
+      (floor: state.floor, newest: state.presented?.filter(\.isGroup).map(\.watermark).max())
+    }
+    func valid(_ time: Int?) -> Int? { time.flatMap { $0 <= now ? $0 : nil } }
+    let floor = valid(enabledAt) ?? valid(state?.floor)
+    return [floor, state?.newest.map(Self.presentationCutoff(after:))].compactMap { $0 }.max()
   }
 
   /// Deletes abandoned sign-ins on the extension's next execution.
@@ -441,10 +494,15 @@ public final class BuzzNotificationCache: @unchecked Sendable {
       let profileAuthors = Set(
         state.metadata.filter { $0.event.kind == 0 }.map { $0.event.pubkey })
       state.avatarRequests = state.avatarRequests?.filter { profileAuthors.contains($0.key) }
-      if let presented = state.presented, let newest = presented.map(\.watermark).max() {
+      if let presented = state.presented {
         // The age check rejects anything older than the window, so those entries can
-        // go. A future-dated entry stays while the relay may still rank it first.
-        let cutoff = Self.presentationCutoff(after: newest)
+        // go, unless a group mention read can still reach them: one set of shown
+        // entries serves both reads, and lasts as long as the longest look-back. A
+        // future-dated entry stays while the relay may still rank it first.
+        let cutoff = min(
+          presented.filter { !$0.isGroup }.map(\.watermark).max()
+            .map(Self.presentationCutoff(after:)) ?? .min,
+          Int(now().timeIntervalSince1970) - Self.retentionSeconds)
         // Entries are newest claim first, so ties keep the most recent claims.
         let current = Array(presented.filter { $0.createdAt >= cutoff }.enumerated())
         func newestIDs(by key: (PresentedMessage) -> Int) -> [String] {

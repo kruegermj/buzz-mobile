@@ -234,9 +234,9 @@ void main() {
       expect((await fixture.wake()).notifications, isEmpty);
       expect(messageQueries(relay).length - before, 1);
 
-      final cutoff =
-          pushWakeClock.millisecondsSinceEpoch ~/ 1000 -
-          shownMessageReorderWindow.inSeconds;
+      // Watermarks older than the reorder window go; what was shown stays
+      // only as long as some read can still reach it.
+      final seconds = pushWakeClock.millisecondsSinceEpoch ~/ 1000;
       final markers = [
         for (final entry in directory.listSync(recursive: true))
           if (entry is File) entry.uri.pathSegments.last,
@@ -245,7 +245,13 @@ void main() {
       for (final marker in markers) {
         expect(
           int.parse(marker.split('-')[1]),
-          greaterThanOrEqualTo(cutoff),
+          greaterThanOrEqualTo(
+            seconds -
+                (marker.startsWith('c-')
+                        ? shownMessageRetention
+                        : shownMessageReorderWindow)
+                    .inSeconds,
+          ),
           reason: marker,
         );
       }
@@ -659,6 +665,213 @@ void main() {
     final result = await fixture.wake();
 
     expect(result.notifications.map((n) => n.eventId), [wanted.id]);
+  });
+
+  test(
+    'a group mention waiting behind an ordinary message still shows',
+    () async {
+      // The phone was unreachable for half an hour: a group mention from 20
+      // minutes ago and a DM from a minute ago are both waiting.
+      final relay = fixture.addCommunity();
+      relay.groupMentions = true;
+      final room = relay.channel();
+      final dm = relay.dmChannel();
+      final friend = relay.person('Friend');
+      final eng = relay.group(
+        'eng',
+        joinedAt: pushWakeClock.subtract(const Duration(hours: 2)),
+      );
+      await fixture.openStore().recordBaseline(
+        relay.communityId,
+        pushWakeClock.subtract(const Duration(minutes: 30)),
+      );
+      final mention = relay.message(
+        room,
+        friend,
+        '@eng ship it',
+        extraTags: [
+          ['g', eng],
+        ],
+        age: const Duration(minutes: 20),
+      );
+      final direct = relay.message(
+        dm,
+        friend,
+        'hi',
+        age: const Duration(minutes: 1),
+      );
+
+      expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+        direct.id,
+      ]);
+      // The DM moved the ordinary record past the group mention's reorder
+      // window; the group mentions' own record still reaches it.
+      final second = await fixture.wake();
+      expect(second.notifications.map((n) => n.eventId), [mention.id]);
+      expect(second.incomplete, isFalse);
+      // Shown once.
+      expect((await fixture.wake()).notifications, isEmpty);
+    },
+  );
+
+  test('a direct mention that also names a group shows once, however '
+      'far ordinary messages move on', () async {
+    final relay = fixture.addCommunity();
+    relay.groupMentions = true;
+    final room = relay.channel();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    final eng = relay.group(
+      'eng',
+      joinedAt: pushWakeClock.subtract(const Duration(hours: 2)),
+    );
+    final both = relay.message(
+      room,
+      friend,
+      '@me @eng look',
+      mention: relay.me,
+      extraTags: [
+        ['g', eng],
+      ],
+      age: const Duration(minutes: 21),
+    );
+    final early = pushWakeClock.subtract(const Duration(minutes: 20));
+    expect(
+      (await fixture.wake(at: early)).notifications.map((n) => n.eventId),
+      [both.id],
+    );
+    // A DM 19 minutes later moves the ordinary messages' window past it.
+    final direct = relay.message(
+      dm,
+      friend,
+      'hi',
+      age: const Duration(minutes: 1),
+    );
+    expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+      direct.id,
+    ]);
+
+    // The group read still reaches it, and finds it shown.
+    final later = await fixture.wake(
+      at: pushWakeClock.add(const Duration(minutes: 1)),
+    );
+    expect(later.notifications, isEmpty);
+    expect(later.incomplete, isFalse);
+  });
+
+  test('hours of only group mentions after one ordinary message keep the '
+      'record bounded and show each once', () async {
+    final relay = fixture.addCommunity();
+    relay.groupMentions = true;
+    final room = relay.channel();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    final eng = relay.group(
+      'eng',
+      joinedAt: pushWakeClock.subtract(const Duration(hours: 2)),
+    );
+    final direct = relay.message(
+      dm,
+      friend,
+      'hi',
+      age: const Duration(minutes: 1),
+    );
+    expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+      direct.id,
+    ]);
+    // Then only group mentions, one every half hour for four hours. The
+    // ordinary read still starts at the DM, so it reads it on every wake.
+    for (var i = 1; i <= 8; i++) {
+      final at = pushWakeClock.add(Duration(minutes: 30 * i));
+      final mention = relay.message(
+        room,
+        friend,
+        '@eng $i',
+        extraTags: [
+          ['g', eng],
+        ],
+        at: at,
+      );
+      final woke = await fixture.wake(at: at.add(const Duration(minutes: 1)));
+      expect(woke.notifications.map((n) => n.eventId), [
+        mention.id,
+      ], reason: '$i');
+    }
+
+    // What no read can reach any more is gone: the DM's record stays while
+    // the ordinary read still starts there, and only the group mentions of
+    // the last hour and its reorder window remain.
+    final record = Directory(
+      '${directory.path}/${sha256.convert(relay.communityId.codeUnits)}',
+    );
+    final claims = [
+      for (final entry in record.listSync())
+        if (entry is File && entry.uri.pathSegments.last.startsWith('c-'))
+          entry.uri.pathSegments.last,
+    ];
+    expect(claims, hasLength(1 + 3));
+    expect(claims.where((name) => name.endsWith(direct.id)), hasLength(1));
+    // And none shows again.
+    expect(
+      (await fixture.wake(
+        at: pushWakeClock.add(const Duration(hours: 4, minutes: 2)),
+      )).notifications,
+      isEmpty,
+    );
+  });
+
+  test('turning push back on starts group mentions there too', () async {
+    final relay = fixture.addCommunity();
+    relay.groupMentions = true;
+    final room = relay.channel();
+    final dm = relay.dmChannel();
+    final friend = relay.person('Friend');
+    final eng = relay.group(
+      'eng',
+      joinedAt: pushWakeClock.subtract(const Duration(hours: 2)),
+    );
+    // Sent while push was off.
+    relay.message(
+      room,
+      friend,
+      '@eng while off',
+      extraTags: [
+        ['g', eng],
+      ],
+      age: const Duration(minutes: 40),
+    );
+    await fixture.openStore().recordBaseline(
+      relay.communityId,
+      pushWakeClock.subtract(const Duration(minutes: 5)),
+      restart: true,
+    );
+    final direct = relay.message(
+      dm,
+      friend,
+      'hi',
+      age: const Duration(minutes: 1),
+    );
+    expect((await fixture.wake()).notifications.map((n) => n.eventId), [
+      direct.id,
+    ]);
+    // The DM passed the baseline, but group mentions still start from it.
+    final next = await fixture.wake();
+    expect(next.notifications, isEmpty);
+    expect(next.incomplete, isFalse);
+
+    // So they do once a later message has moved the ordinary record past the
+    // baseline's reorder window, and the baseline itself is gone.
+    final then = pushWakeClock.add(const Duration(minutes: 12));
+    final again = relay.message(dm, friend, 'still there?', at: then);
+    expect(
+      (await fixture.wake(
+        at: then.add(const Duration(minutes: 1)),
+      )).notifications.map((n) => n.eventId),
+      [again.id],
+    );
+    final last = await fixture.wake(at: then.add(const Duration(minutes: 2)));
+    expect(last.notifications, isEmpty);
+    expect(last.incomplete, isFalse);
   });
 
   test('a busy relay on a later page of group mentions keeps the generic '

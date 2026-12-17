@@ -121,6 +121,10 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       completion(nil)
       return
     }
+    // Without the app's push enable time, the first push for a scope starts its
+    // group mention reads.
+    notificationCache?.recordFloors(
+      communities.compactMap(BuzzNotificationCacheScope.init(community:)))
     let group = DispatchGroup()
     let lock = NSLock()
     var candidates: [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)] = []
@@ -154,7 +158,8 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       // answered and offer them.
       self.groupMentions(read) { found in
         guard !self.cancelled,
-          let newest = self.firstUnpresented(Self.newestFirst(found), communities: communities)
+          let newest = self.firstUnpresented(
+            Self.newestFirst(found), communities: communities, groupMentions: true)
         else {
           completion(nil)
           return
@@ -206,9 +211,12 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
   ///
   /// A candidate is claimed only while the wake still holds: not cancelled, the same
   /// account, and its assertion still current, checked as the claim is written.
+  /// `groupMentions` candidates were bounded by where group reads start instead of
+  /// the other messages' reorder window.
   private func firstUnpresented(
     _ newestFirst: [(VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)],
-    communities: [PushLeaseCommunity]
+    communities: [PushLeaseCommunity],
+    groupMentions: Bool = false
   ) -> (VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)? {
     func holds(_ candidate: (VerifiedNostrEvent, PushLeaseCommunity, BuzzRelayAssertion?)) -> Bool {
       !cancelled && matchingPrivateKey(for: candidate.1) != nil && isCurrent(candidate.2)
@@ -225,6 +233,7 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
       return try notificationCache.claimFirstUnpresented(
         candidates.map { (event: $0.candidate.0, scope: $0.scope) },
         scopes: communities.compactMap(BuzzNotificationCacheScope.init(community:)),
+        groupMentions: groupMentions,
         commit: { index, write in
           // Under the lock cancel() takes, so a cancel lands wholly before this
           // check, and nothing is written, or after the write.
@@ -414,6 +423,9 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
   /// also short and not retried.
   static let groupReadSeconds: TimeInterval = 8
   static let groupRequestSeconds: TimeInterval = 4
+  /// How long the relay keeps a wake deliverable after its message was sent
+  /// (`EVENT_USEFUL_SECS` in its push runtime). No wake is for an older message.
+  static let deliveryWindowSeconds = 3600
 
   /// The group mentions (see PushWakeGroups) of each community in `read`
   /// whose relay offers them and publishes its key, read in their own
@@ -492,9 +504,21 @@ public final class BuzzPushNotificationResolver: BuzzPushNotificationResolving {
           return
         }
         let groups = joined.withMetadata(more, authority: authority)
+        // Group mentions keep their own start: no earlier than the relay keeps a wake
+        // deliverable, the floor, or the newest group mention shown less the reorder
+        // window. Other messages shown since don't move it.
+        // The floor is when the app turned push on, if it said; a time ahead of
+        // the clock counts for nothing.
+        let now = Int(self.now().timeIntervalSince1970)
+        let oldest = max(
+          now - Self.deliveryWindowSeconds,
+          scope.flatMap {
+            self.notificationCache?.groupStart(scope: $0, enabledAt: community.pushEnabledAt)
+          } ?? community.pushEnabledAt.flatMap { $0 <= now ? $0 : nil } ?? .min)
         let candidates = Self.messages(
           events: more.filter { event in
-            leases.contains { groups.matches(event: event, policy: $0) }
+            event.createdAt >= oldest
+              && leases.contains { groups.matches(event: event, policy: $0) }
           }, community: community
         ).filter { event in
           // A message already shown needs no rosters read again.

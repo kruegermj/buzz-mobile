@@ -27,16 +27,12 @@ void main() {
 
     test('is recorded once when Android enrolls', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
-      await recordAndroidPushBaseline(
-        () async => store,
-        'community',
-        now: () => now,
-      );
+      await recordPushBaseline(() async => store, 'community', now: () => now);
       expect((await store.newestShown('community'))?.at, now);
 
       // Enrolling again, as every renewal does, keeps the first.
       final later = now.add(const Duration(days: 20));
-      await recordAndroidPushBaseline(
+      await recordPushBaseline(
         () async => store,
         'community',
         now: () => later,
@@ -45,7 +41,7 @@ void main() {
 
       // Turning push back on starts it afresh.
       store = DirectoryShownMessageStore(directory, now: () => later);
-      await recordAndroidPushBaseline(
+      await recordPushBaseline(
         () async => store,
         'community',
         restart: true,
@@ -54,14 +50,16 @@ void main() {
       expect((await store.newestShown('community'))?.at, later);
     });
 
-    test('is not recorded on iOS', () async {
+    test('on iOS records the floor only, and never holds up push', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
-      await recordAndroidPushBaseline(
-        () async => fail('iOS never opens the record'),
+      await recordPushBaseline(() async => store, 'community', now: () => now);
+      expect((await store.groupProgress('community')).floor, now);
+      // A record that can't be opened costs only the floor.
+      await recordPushBaseline(
+        () async => throw const FileSystemException('unavailable'),
         'community',
         now: () => now,
       );
-      expect((await store.newestShown('community'))?.at, isNull);
     });
   });
 

@@ -360,6 +360,135 @@ final class BuzzPushNotificationResolverTests: XCTestCase {
     }
   }
 
+  /// Group mentions keep their own start, from one set of shown entries:
+  /// - one waiting behind an ordinary message shown first, older than that
+  ///   message's reorder window, still shows on the next push, once;
+  /// - one older than a wake can be, or than the scope's first push, never does;
+  /// - a direct mention that also names the group shows once, however far
+  ///   ordinary messages move on, since its entry lasts as long as a group read
+  ///   can reach it.
+  func testGroupMentionsKeepTheirOwnStartFromOneShownRecord() throws {
+    let relayPubkey = try Self.pubkey(for: Self.relayPrivateKey)
+    let groupID = "223e4567-e89b-42d3-a456-426614174001"
+    func relayEvent(_ kind: Int, _ tags: [[String]]) throws -> VerifiedNostrEvent {
+      try Self.signedEvent(
+        privateKey: Self.relayPrivateKey, createdAt: Self.now - 3 * 3600, kind: kind, tags: tags)
+    }
+    let groupState = [
+      try relayEvent(44100, [["p", Self.ownPubkey], ["h", groupID], ["t", "group"]]),
+      try relayEvent(
+        39000,
+        [["d", groupID], ["t", "group"], ["t", "mentionable"], ["handle", "eng"], ["mentionable"]]),
+      try relayEvent(39002, [["d", groupID], ["t", "group"], ["p", Self.ownPubkey]]),
+    ]
+    func message(_ content: String, secondsAgo: Int, tags: [[String]]) throws -> VerifiedNostrEvent {
+      try Self.signedEvent(
+        privateKey: Self.profilePrivateKey, createdAt: Self.now - secondsAgo, kind: 9,
+        tags: [["h", Self.channelID]] + tags, content: content)
+    }
+    let lock = NSLock()
+    var groupMentions: [VerifiedNostrEvent] = []
+    var directs: [VerifiedNostrEvent] = []
+    URLProtocolStub.handler = { request in
+      let body = String(decoding: Self.body(of: request), as: UTF8.self)
+      lock.lock()
+      defer { lock.unlock() }
+      let events: [VerifiedNostrEvent] =
+        body.contains("44100") ? [groupState[0]]
+        : body.contains("#g") ? [groupState[1]] + groupMentions
+        : body.contains("39002") ? groupState
+        : body.contains("#p") ? directs : []
+      return Self.response(request, status: 200, data: try JSONEncoder().encode(events))
+    }
+    func community(enabledAt: Int? = nil) -> PushLeaseCommunity {
+      PushLeaseCommunity(
+        id: "community-id", name: "Community", relayUrl: "https://relay.example",
+        relayMetadataPubkey: relayPubkey, relayMentionableGroups: true,
+        pushEnabledAt: enabledAt, pubkey: Self.ownPubkey,
+        policies: [
+          PushResolutionPolicy(
+            filter: PushLeaseFilter(kinds: [9], pTags: [Self.ownPubkey]),
+            suppress: PushLeaseSuppression(pTagsMax: 20))
+        ],
+        notificationSessionID: "test-session")
+    }
+    var snapshot = try snapshotData([community()])
+    let scope = try XCTUnwrap(BuzzNotificationCacheScope(community: community()))
+    func scenario(
+      _ name: String, mentions: [VerifiedNostrEvent], direct: [VerifiedNostrEvent] = []
+    ) {
+      lock.lock()
+      groupMentions = mentions
+      directs = direct
+      lock.unlock()
+      _ = name
+    }
+    func pusher() -> (Int) -> String? {
+      let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+      addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+      return { secondsFromNow in
+        let now = Date(timeIntervalSince1970: TimeInterval(Self.now + secondsFromNow))
+        return self.resolve(self.makeResolver(communitiesData: snapshot,
+          cacheOverride: BuzzNotificationCache(
+            directory: root, now: { now }, isCurrent: { $0 == scope }),
+          now: now))?.body
+      }
+    }
+    let ancient = try message("@eng ancient", secondsAgo: 2 * 3600, tags: [["g", groupID]])
+    let waiting = try message("@eng waiting", secondsAgo: 20 * 60, tags: [["g", groupID]])
+    let direct = try message("direct ping", secondsAgo: 60, tags: [["p", Self.ownPubkey]])
+
+    // Waiting behind a DM: the phone has been in use, and was then unreachable.
+    var push = pusher()
+    scenario("in use", mentions: [ancient])
+    XCTAssertNil(push(-40 * 60), "older than a wake can be")
+    scenario("waiting", mentions: [waiting, ancient], direct: [direct])
+    XCTAssertEqual(push(0), "direct ping")
+    XCTAssertEqual(push(0), "@eng waiting")
+    XCTAssertNil(push(0))
+
+    // When push was turned on, as the app says, starts group reads: a waiting
+    // mention after it shows even on the scope's first pushes, and one from
+    // before it, as one sent while push was off, never does.
+    snapshot = try snapshotData([community(enabledAt: Self.now - 30 * 60)])
+    push = pusher()
+    let beforeOn = try message("@eng before on", secondsAgo: 40 * 60, tags: [["g", groupID]])
+    scenario("enabled", mentions: [waiting, beforeOn], direct: [direct])
+    XCTAssertEqual(push(0), "direct ping")
+    XCTAssertEqual(push(0), "@eng waiting", "after push was turned on")
+    XCTAssertNil(push(0), "before push was turned on")
+
+    // A time the app gave from a clock running fast counts for nothing, and so
+    // does a floor the extension wrote then: its first push since corrects it.
+    snapshot = try snapshotData([community(enabledAt: Self.now + 2 * 3600)])
+    push = pusher()
+    let recent = try message("@eng recent", secondsAgo: 10 * 60, tags: [["g", groupID]])
+    scenario("fast clock", mentions: [])
+    XCTAssertNil(push(2 * 3600))
+    scenario("corrected", mentions: [recent])
+    XCTAssertEqual(push(0), "@eng recent")
+
+    // From an app that doesn't say, the scope's first push starts group reads:
+    // a mention from before it never shows.
+    snapshot = try snapshotData([community()])
+    push = pusher()
+    let whileOff = try message("@eng while off", secondsAgo: 40 * 60, tags: [["g", groupID]])
+    scenario("turned on", mentions: [whileOff], direct: [direct])
+    XCTAssertEqual(push(0), "direct ping")
+    XCTAssertNil(push(0), "sent before the first push")
+
+    // A direct mention that also names the group, shown 20 minutes before a DM
+    // moves ordinary messages on, isn't shown again through the group.
+    push = pusher()
+    let both = try message(
+      "@me @eng look", secondsAgo: 21 * 60, tags: [["p", Self.ownPubkey], ["g", groupID]])
+    scenario("both, early", mentions: [both], direct: [both])
+    XCTAssertEqual(push(-20 * 60), "@me @eng look")
+    scenario("then a DM", mentions: [both], direct: [direct, both])
+    XCTAssertEqual(push(0), "direct ping")
+    XCTAssertNil(push(60), "shown already")
+  }
+
   /// A wake cancelled during the claim, at any of the cache's scope checks up
   /// to the one just before its write, records nothing, so a later push still
   /// shows the message. The claim checks the scope as it reads what was shown
